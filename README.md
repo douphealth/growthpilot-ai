@@ -69,6 +69,7 @@ You can also supply `ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, `PERPLEXITY_API_KEY`,
 | `GP_WORKER_CONCURRENCY` | `3` | Parallel background jobs |
 | `GP_WORKER` | on | Set to `off` to run the API without the worker |
 | `GP_SESSION_TTL_HOURS` | `168` | Login session lifetime |
+| `GP_TRUST_PROXY` | `loopback` | Proxies to trust for the client IP (used by login rate limiting). Behind a hosting proxy set `1`; the Docker image does. |
 
 Everything else (approval modes, rate limits, budgets, Autopilot thresholds, scoring weights, visibility sampling, the AI model) is under **Settings** in the app.
 
@@ -79,6 +80,19 @@ Everything else (approval modes, rate limits, budgets, Autopilot thresholds, sco
 - **Rate limits** per connector, plus a cooldown before the same destination is used again.
 - **Approval by default** for every publishing connector. IndexNow, which only notifies search engines, is the one exception.
 - **No fabricated metrics**: every chart shows data that was measured, and lists what each figure counts.
+
+## Deploy
+
+GrowthPilot is one long-running Node.js process (API, dashboard and background worker) that keeps its state in a SQLite file. It needs a host that runs a container or a Node server **with a persistent disk**: Fly.io, Railway, Render, a VPS, or your own machine.
+
+```powershell
+docker build -t growthpilot-ai .
+docker run -d -p 8787:8787 -v growthpilot-data:/data -e GP_PUBLIC_URL=https://growth.example.com -e GP_MASTER_KEY=<32-byte base64 key> growthpilot-ai
+```
+
+Mount a volume at `/data`, or the database is lost when the container is replaced. Set `GP_PUBLIC_URL` to the HTTPS address and `GP_MASTER_KEY` to a key you keep elsewhere (generate one with `node -e "console.log(require('crypto').randomBytes(32).toString('base64'))"`). Run a single instance: the worker and SQLite assume one process.
+
+**Cloudflare Workers and Pages cannot run it.** Workers have no `node:sqlite`, no local disk and no long-running process, so a Cloudflare build only ships the dashboard, with no API behind it. Cloudflare Containers also lose their disk when they sleep. Running on Cloudflare would need a port to D1 or Durable Objects and Cron Triggers.
 
 ## Operations
 
@@ -116,3 +130,7 @@ test/           End-to-end and unit tests with a mock platform server
 - Results are not guaranteed. The system reports what was measured; rankings, indexing, traffic and AI citations depend on the platforms.
 - Search Console data lags 2–3 days, and AI answers vary between runs, so compare trends rather than single points.
 - Discovery quality depends on the sources you connect: without Brave Search and Reddit credentials, it relies on Hacker News, GitHub, Stack Exchange and the platform catalogue.
+
+## License
+
+MIT. See [LICENSE](LICENSE).

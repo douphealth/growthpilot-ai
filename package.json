@@ -2,6 +2,7 @@
   "name": "growthpilot-ai",
   "version": "1.0.0",
   "description": "Autonomous, policy-aware promotion and growth engine",
+  "license": "MIT",
   "type": "module",
   "private": true,
   "engines": {

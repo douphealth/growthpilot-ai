@@ -9,6 +9,8 @@ export const config = {
   host: process.env.HOST || '127.0.0.1',
   dataDir: process.env.GP_DATA_DIR || path.join(root, 'data'),
   publicUrl: (process.env.GP_PUBLIC_URL || `http://localhost:${port}`).replace(/\/$/, ''),
+  // Express 'trust proxy': hops (e.g. 1) behind a hosting proxy, 'true', or a subnet list. Default: loopback only.
+  trustProxy: parseTrustProxy(process.env.GP_TRUST_PROXY),
   workerConcurrency: Number(process.env.GP_WORKER_CONCURRENCY || 3),
   workerEnabled: process.env.GP_WORKER !== 'off',
   // Allow fetching private/loopback addresses (only for local testing fixtures).
@@ -29,3 +31,10 @@ export const config = {
   sessionTtlHours: Number(process.env.GP_SESSION_TTL_HOURS || 24 * 7),
   isTest: process.env.NODE_ENV === 'test',
 };
+
+function parseTrustProxy(v) {
+  if (!v) return 'loopback';
+  if (/^\d+$/.test(v)) return Number(v);
+  if (v === 'true' || v === 'false') return v === 'true';
+  return v;
+}
