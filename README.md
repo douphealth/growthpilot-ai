@@ -152,7 +152,7 @@ npm run dev:web
 
 CI (`.github/workflows/ci.yml`) runs on every push: `npm ci` with npm 10 (as Cloudflare's build does), the tests, the dashboard build, bundling the Worker for production and staging, and `scripts/smoke.mjs` against the app running in the Workers runtime (`wrangler dev`).
 
-`scripts/smoke.mjs <url>` checks any deployment read-only (health, dashboard, security headers, auth). With `--setup --token <setup token>` on a fresh instance it also creates the admin with a random password (saved with `--password-file`, never printed) and runs secrets, the emergency stop and a background analysis.
+`scripts/smoke.mjs <url>` checks any deployment read-only (health, dashboard, security headers, auth). With `--setup --token <setup token>` on a fresh instance it also creates the admin with a random password (saved with `--password-file`, never printed) and runs secrets, the emergency stop, a background analysis and a read of the sibling coordination files. With `--password-file` on an instance it set up earlier, it signs in and runs the same flow (use it on staging, not production).
 
 The test suite (Node's built-in runner) covers authentication and CSRF, credential encryption, analysis, discovery and scoring, the full generate → approve → publish → verify flow against mock platform APIs, quality gates, the emergency stop, rate limits, AI-visibility measurement, the learning engine and the Autopilot cycle. `npm run dev:web` starts Vite with hot reload and proxies `/api` to the server on port 8787.
 
