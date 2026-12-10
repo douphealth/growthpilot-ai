@@ -305,6 +305,33 @@ export const SOURCES = [
 ];
 
 /** Runs every source, upserts opportunities (dedupe per site), and returns a per-source report. */
+// A reply in an old thread is rarely seen, so threads expire by their own age.
+export const THREAD_MAX_AGE_DAYS = { hackernews: 14, reddit: 30, stackexchange: 365 };
+// Anything discovery has not re-confirmed for this long is treated as no longer eligible.
+export const UNCONFIRMED_MAX_DAYS = 60;
+
+/**
+ * Retires opportunities that are no longer worth acting on. Expired ones come back as new
+ * if a later discovery finds them again (their eligibility is then re-confirmed).
+ */
+export function expireOpportunities(siteId) {
+  let n = 0;
+  const ts = now();
+  for (const o of q.all(`SELECT id, channel, signals, updated_at FROM opportunities WHERE site_id = ? AND status = 'new'`, siteId)) {
+    const s = parseJson(o.signals, {});
+    const sinceSeen = daysSince(o.updated_at);
+    const limit = THREAD_MAX_AGE_DAYS[o.channel];
+    let reason = null;
+    if (limit && Number.isFinite(s.ageDays) && s.ageDays + sinceSeen > limit) reason = `Thread is ${Math.round(s.ageDays + sinceSeen)} days old (limit ${limit} for ${o.channel}); a reply there is rarely seen`;
+    else if (sinceSeen > UNCONFIRMED_MAX_DAYS) reason = `Not re-confirmed by discovery for ${Math.round(sinceSeen)} days`;
+    if (reason) {
+      q.run(`UPDATE opportunities SET status = 'expired', status_reason = ?, updated_at = ? WHERE id = ? AND status = 'new'`, reason, ts, o.id);
+      n++;
+    }
+  }
+  return n;
+}
+
 export async function discover(siteId, { signal, only } = {}) {
   const log = logger('discover', { siteId });
   const site = q.get('SELECT * FROM sites WHERE id = ?', siteId);
@@ -332,7 +359,9 @@ export async function discover(siteId, { signal, only } = {}) {
           q.run(
             `INSERT INTO opportunities (site_id, channel, kind, title, url, target, source, dedupe_key, details, signals, compliance, discovered_at, updated_at)
              VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-             ON CONFLICT(site_id, dedupe_key) DO UPDATE SET signals = excluded.signals, details = excluded.details, compliance = excluded.compliance, updated_at = excluded.updated_at`,
+             ON CONFLICT(site_id, dedupe_key) DO UPDATE SET signals = excluded.signals, details = excluded.details, compliance = excluded.compliance, updated_at = excluded.updated_at,
+               status = CASE WHEN opportunities.status = 'expired' THEN 'new' ELSE opportunities.status END,
+               status_reason = CASE WHEN opportunities.status = 'expired' THEN NULL ELSE opportunities.status_reason END`,
             siteId, o.channel, o.kind, truncate(o.title, 300), o.url, o.target, o.source, o.dedupe_key, o.details, o.signals, o.compliance, ts, ts,
           );
           if (!exists) added++;
@@ -349,8 +378,9 @@ export async function discover(siteId, { signal, only } = {}) {
   for (const l of ctx.existingListings) {
     q.run(`INSERT INTO backlinks (site_id, source_url, status, origin, first_seen, last_checked) VALUES (?, ?, 'live', 'discovered', ?, ?) ON CONFLICT(site_id, source_url) DO NOTHING`, siteId, l.url, now(), now());
   }
-  log.info(`Discovery finished: ${inserted} new opportunities`, { report });
-  return { inserted, report };
+  const expired = expireOpportunities(siteId);
+  log.info(`Discovery finished: ${inserted} new opportunities${expired ? `, ${expired} expired` : ''}`, { report });
+  return { inserted, expired, report };
 }
 
 export const opportunityText = (o) => {

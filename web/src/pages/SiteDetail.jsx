@@ -91,7 +91,7 @@ function OpportunitiesTab({ site }) {
     <div className="space-y-4">
       <div className="flex flex-wrap items-center gap-2">
         <Select value={status} onChange={(e) => setStatus(e.target.value)} className="h-9 w-auto py-1">
-          {[['new', 'Open'], ['drafted,queued', 'In progress'], ['done', 'Done'], ['blocked', 'Blocked (compliance)'], ['dismissed', 'Dismissed'], ['new,drafted,queued,done,blocked,dismissed', 'All']].map(([v, l]) => <option key={v} value={v}>{l}</option>)}
+          {[['new', 'Open'], ['drafted,queued', 'In progress'], ['done', 'Done'], ['blocked', 'Blocked (compliance)'], ['dismissed', 'Dismissed'], ['expired', 'Expired'], ['new,drafted,queued,done,blocked,dismissed,expired', 'All']].map(([v, l]) => <option key={v} value={v}>{l}</option>)}
         </Select>
         <Select value={channel} onChange={(e) => setChannel(e.target.value)} className="h-9 w-auto py-1">
           <option value="">All channels</option>
@@ -122,7 +122,7 @@ function OpportunitiesTab({ site }) {
                           {o.kind !== 'indexing' && <Button size="sm" onClick={() => setWriting(o)}>Write</Button>}{' '}
                         </>}
                         {['new', 'blocked'].includes(o.status) && <Button size="sm" variant="ghost" onClick={() => setSt(o, 'dismissed')}>Dismiss</Button>}
-                        {o.status === 'dismissed' && <Button size="sm" variant="ghost" onClick={() => setSt(o, 'new')}>Restore</Button>}
+                        {['dismissed', 'expired'].includes(o.status) && <Button size="sm" variant="ghost" onClick={() => setSt(o, 'new')}>Restore</Button>}
                       </td>
                     </tr>
                     {open === o.id && <tr><td colSpan={6} className="bg-zinc-50/70 px-4 py-4"><ScoreBreakdown o={o} /></td></tr>}

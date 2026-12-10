@@ -443,3 +443,20 @@ test('P0: channels are judged on one window, and only on publications old enough
   assert.deepEqual([compareWeeks(rows).recent, compareWeeks(rows).prior], [14, 7]);
   assert.equal(compareWeeks(rows.filter((_, i) => i !== 9)), null, 'a missing day means no comparison');
 });
+
+test('opportunities expire when their thread is old or discovery stops confirming them', async () => {
+  const { expireOpportunities } = await import('../server/engine/discover.js');
+  const add = (channel, signals, updatedDaysAgo) => Number(q.run(
+    `INSERT INTO opportunities (site_id, channel, kind, title, source, dedupe_key, signals, discovered_at, updated_at) VALUES (?, ?, 'discussion', 't', 'test', ?, ?, ?, ?)`,
+    siteId, channel, `exp:${++seq}`, JSON.stringify(signals), ts(), new Date(Date.now() - updatedDaysAgo * 86400_000).toISOString(),
+  ).lastInsertRowid);
+  const oldThread = add('hackernews', { ageDays: 13 }, 3); // 16 days old now
+  const freshThread = add('hackernews', { ageDays: 2 }, 1);
+  const stale = add('directory', {}, 70);
+  expireOpportunities(siteId);
+  const st = (id) => q.get('SELECT status, status_reason FROM opportunities WHERE id = ?', id);
+  assert.equal(st(oldThread).status, 'expired');
+  assert.match(st(oldThread).status_reason, /16 days old/);
+  assert.equal(st(freshThread).status, 'new');
+  assert.equal(st(stale).status, 'expired');
+});

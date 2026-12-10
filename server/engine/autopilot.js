@@ -66,7 +66,9 @@ export async function runCycle(siteId, { signal } = {}) {
   const paused = new Set(q.all('SELECT channel FROM channel_stats WHERE site_id = ? AND paused = 1', siteId).map((r) => r.channel));
   const cooldownSince = new Date(Date.now() - getSettings().same_target_cooldown_days * 86400_000).toISOString();
   const cooled = new Set(
-    q.all(`SELECT DISTINCT o.target FROM actions a JOIN opportunities o ON o.id = a.opportunity_id WHERE a.site_id = ? AND a.created_at > ? AND a.status != 'cancelled'`, siteId, cooldownSince).map((r) => r.target),
+    // Portfolio-wide: one owner should not pitch two of its sites to the same community,
+    // list or publication inside the cooldown.
+    q.all(`SELECT DISTINCT o.target FROM actions a JOIN opportunities o ON o.id = a.opportunity_id WHERE a.created_at > ? AND a.status != 'cancelled' AND o.target IS NOT NULL`, cooldownSince).map((r) => r.target),
   );
   const candidates = q
     .all(`SELECT * FROM opportunities WHERE site_id = ? AND status = 'new' AND score >= ? ORDER BY score DESC LIMIT 200`, siteId, s.min_score)
