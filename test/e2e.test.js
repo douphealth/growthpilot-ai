@@ -20,6 +20,7 @@ Object.assign(process.env, {
   GP_REDDIT_PUBLIC: `${mock.base}/reddit`,
   GP_DEVTO_API: `${mock.base}/devto`,
   GP_INDEXNOW_API: `${mock.base}/indexnow`,
+  GP_GITHUB_RAW: `${mock.base}/raw`,
   ANTHROPIC_BASE_URL: `${mock.base}/anthropic`,
   ANTHROPIC_API_KEY: 'test-key',
 });
@@ -191,6 +192,66 @@ test('indexnow: auto mode executes without approval; acceptance is not "publishe
   assert.equal(a.status, 'submitted');
   assert.equal(mock.state.indexnow[0].urlList[0], `${mock.base}/site`);
   assert.match(JSON.parse(a.result).note, /does not guarantee/);
+});
+
+test('siblings: IndexNow is held when a sibling already sent the exact URL after it changed', async () => {
+  const { indexnowDecision, clearSiblingCache } = await import('../server/engine/siblings.js');
+  const domain = new URL(mock.base).hostname;
+  const today = new Date().toISOString().slice(0, 10);
+  const coord = (claims) => JSON.stringify({ schema: 'portfolio-coord/1', repo: 'douphealth/aeo-optimization', domain, updated: today, acts: ['indexnow'], claims });
+  const key = `douphealth/aeo-optimization/main/data/coord/${domain}.json`;
+  const url = `${mock.base}/site`;
+
+  // No sibling files at all: go.
+  clearSiblingCache();
+  assert.equal((await indexnowDecision(domain, url)).go, true);
+  // Undated (exact: false) claims and sends from before the last change hold nothing.
+  mock.state.raw[key] = coord([{ kind: 'indexnow', url, day: today, exact: false }, { kind: 'indexnow', url, day: '2026-01-01' }]);
+  clearSiblingCache();
+  assert.equal((await indexnowDecision(domain, url, { changedAt: `${today}T00:00:00Z` })).go, true);
+  // A dated send of the same page (trailing slash, tracking parameter) after the change holds.
+  mock.state.raw[key] = coord([{ kind: 'indexnow', url: `${url}/?utm_source=x`, day: today }]);
+  clearSiblingCache();
+  const held = await indexnowDecision(domain, url, { changedAt: `${today}T00:00:00Z` });
+  assert.equal(held.go, false);
+  assert.match(held.reason, /aeo-optimization sent this URL to IndexNow/);
+
+  // End to end: the queued action is cancelled and nothing is sent.
+  const src = opp('indexnow', 'indexing');
+  const cols = q.all('PRAGMA table_info(opportunities)').map((c) => c.name).filter((c) => c !== 'id');
+  const vals = cols.map((c) => (c === 'dedupe_key' ? `${src.dedupe_key}:again` : c === 'status' ? 'new' : src[c]));
+  const oid = q.run(`INSERT INTO opportunities (${cols.join(', ')}) VALUES (${cols.map(() => '?').join(', ')})`, ...vals).lastInsertRowid;
+  const sent = mock.state.indexnow.length;
+  await call('POST', `/opportunities/${oid}/generate`);
+  await runDueJobs();
+  const content = q.get('SELECT * FROM contents WHERE opportunity_id = ?', oid);
+  const action = (await call('POST', `/contents/${content.id}/action`)).body;
+  await runDueJobs();
+  const a = q.get('SELECT * FROM actions WHERE id = ?', action.id);
+  assert.equal(a.status, 'cancelled');
+  assert.match(a.last_error, /Held to avoid a duplicate send/);
+  assert.equal(mock.state.indexnow.length, sent, 'no IndexNow request was made');
+
+  const report = (await call('GET', `/sites/${siteId}/siblings`)).body;
+  const aeo = report.siblings.find((x) => x.repo === 'douphealth/aeo-optimization');
+  assert.equal(aeo.state, 'ok');
+  assert.equal(aeo.claims30d.indexnow, 1);
+  assert.equal(report.siblings.find((x) => x.repo === 'douphealth/index-engine').state, 'none');
+  delete mock.state.raw[key];
+  clearSiblingCache();
+});
+
+test('siblings: a domain amazon-optimization lists is left to it for IndexNow', async () => {
+  const { indexnowDecision, indexnowOwner, clearSiblingCache } = await import('../server/engine/siblings.js');
+  const domain = new URL(mock.base).hostname;
+  mock.state.raw['douphealth/amazon-optimization/main/sites.yaml'] = `sites:\n  - domain: other.example\n  - domain: "${domain}"\n`;
+  clearSiblingCache();
+  assert.equal((await indexnowOwner(domain)).repo, 'douphealth/amazon-optimization');
+  const d = await indexnowDecision(domain, `${mock.base}/site`);
+  assert.equal(d.go, false);
+  assert.match(d.reason, /handled by douphealth\/amazon-optimization/);
+  delete mock.state.raw['douphealth/amazon-optimization/main/sites.yaml'];
+  clearSiblingCache();
 });
 
 test('manual task: human-written listing, completion URL verified for link + rel', async () => {

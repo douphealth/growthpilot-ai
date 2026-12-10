@@ -30,6 +30,7 @@ export const config = {
     brave: process.env.GP_BRAVE_API || 'https://api.search.brave.com/res/v1',
     hashnode: process.env.GP_HASHNODE_API || 'https://gql.hashnode.com',
     indexnow: process.env.GP_INDEXNOW_API || 'https://api.indexnow.org',
+    githubRaw: process.env.GP_GITHUB_RAW || 'https://raw.githubusercontent.com',
   },
   userAgent: 'GrowthPilotAI/1.0 (self-hosted; policy-aware promotion assistant)',
   sessionTtlHours: Number(process.env.GP_SESSION_TTL_HOURS || 24 * 7),

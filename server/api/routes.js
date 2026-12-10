@@ -13,6 +13,7 @@ import { createAction, approveAction, rejectAction, completeManual, getAction } 
 import { setAutopilot } from '../engine/autopilot.js';
 import { visibilitySummary } from '../engine/visibility.js';
 import { spentTodayUsd, llmAvailable } from '../llm/index.js';
+import { siblingReport } from '../engine/siblings.js';
 import { adminExists, setupAdmin, setupTokenRequired, login, logout, isAuthenticated, requireAuth, changePassword } from './auth.js';
 
 const h = (fn) => async (req, res) => {
@@ -164,6 +165,8 @@ export function apiRouter() {
       jobs: q.all(`SELECT id, type, status, run_at, attempts, last_error FROM jobs WHERE site_id = ? AND status IN ('queued', 'running') ORDER BY run_at LIMIT 20`, site.id),
     };
   }));
+
+  r.get('/sites/:id/siblings', h(async (req) => siblingReport(mustSite(id(req)).domain)));
 
   r.patch('/sites/:id', h((req) => {
     const site = mustSite(id(req));

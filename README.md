@@ -57,6 +57,20 @@ Credentials are encrypted at rest with AES-256-GCM and never sent back to the br
 
 You can also supply `ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, `PERPLEXITY_API_KEY`, `BRAVE_API_KEY` and `GITHUB_TOKEN` as environment variables.
 
+### Sibling engines
+
+GrowthPilot coordinates with douphealth/index-engine, aeo-optimization, backlink-command-center and
+amazon-optimization through the shared `portfolio-coord/1` files they publish at
+`data/coord/<domain>.json` in their public repositories. Before an IndexNow send it checks that:
+
+- the domain is not in amazon-optimization's `sites.yaml` (that engine owns IndexNow for its sites), and
+- no sibling sent the same page (compared after normalising the URL) within 30 days and after GrowthPilot saw the page change.
+  Claims marked `exact: false` hold nothing.
+
+A held send is cancelled with the reason, and the IndexNow opportunity is not created for domains a sibling owns.
+Files are cached for an hour; an unreadable file is shown as "Unreadable" on the site page and does not block the
+send. Change the owner, branch, repositories or turn this off under `siblings` in Settings.
+
 ## Configuration
 
 | Variable | Default | Meaning |

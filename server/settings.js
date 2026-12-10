@@ -46,6 +46,14 @@ export const DEFAULT_SETTINGS = {
     reanalyze_after_days: 14,
     visibility_every_days: 7,
   },
+  // Coordination with sibling engines that publish portfolio-coord/1 files (see README).
+  siblings: {
+    enabled: true,
+    owner: 'douphealth',
+    branch: 'main',
+    repos: ['index-engine', 'aeo-optimization', 'backlink-command-center', 'amazon-optimization'],
+    indexnow_owner: 'amazon-optimization',
+  },
   scoring: {
     weights: {
       relevance: 0.24,
@@ -110,6 +118,11 @@ export function updateSettings(patch) {
   }
   for (const [k, v] of Object.entries(next.scoring.weights)) {
     if (!(v >= 0 && v <= 1)) throw new Error(`scoring.weights.${k} must be between 0 and 1`);
+  }
+  const sib = next.siblings || {};
+  const ghName = /^[A-Za-z0-9_.-]{1,100}$/;
+  if (!ghName.test(sib.owner || '') || !ghName.test(sib.branch || '') || !Array.isArray(sib.repos) || !sib.repos.every((r) => ghName.test(r)) || !(sib.indexnow_owner === '' || ghName.test(sib.indexnow_owner || ''))) {
+    throw new Error('siblings needs a GitHub owner, branch and repository names (letters, digits, "-", "_", ".")');
   }
   if (!['low', 'medium', 'high', 'xhigh', 'max'].includes(next.llm.effort)) throw new Error('llm.effort is invalid');
   const ts = now();

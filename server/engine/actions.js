@@ -7,6 +7,7 @@ import { enqueue } from '../jobs/queue.js';
 import { checkBacklink } from '../lib/page.js';
 import { qualityOf } from './content.js';
 import { domainOf } from '../lib/text.js';
+import { indexnowDecision } from './siblings.js';
 import { logger, emit } from '../lib/log.js';
 
 /** Which opportunity types can be executed by which connector. Everything else is a manual task. */
@@ -225,6 +226,16 @@ export async function executeAction(actionId, { signal } = {}) {
     touch(actionId, { status: 'pending_approval', last_error: 'The approved text is missing or does not match its approval hash. Review it and approve again.' });
     log.warn(`Action #${actionId} sent back for approval: approval snapshot missing or altered`);
     return { needsApproval: true };
+  }
+  if (a.connector === 'indexnow') {
+    const opp = q.get('SELECT discovered_at FROM opportunities WHERE id = ?', a.opportunity_id);
+    const d = await indexnowDecision(site.domain, payload.canonical, { changedAt: opp?.discovered_at });
+    if (!d.go) {
+      touch(actionId, { status: 'cancelled', last_error: `Held to avoid a duplicate send: ${d.reason}`, finished_at: now() });
+      q.run(`UPDATE opportunities SET status = 'dismissed', updated_at = ? WHERE id = ?`, now(), a.opportunity_id);
+      log.info(`Action #${actionId} held: ${d.reason}`);
+      return { held: d.reason };
+    }
   }
   const quality = qualityOf(c, payload);
   if (!quality.passed) {

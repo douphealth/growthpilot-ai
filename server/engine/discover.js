@@ -8,6 +8,7 @@ import { CONNECTORS } from '../connectors/index.js';
 import { PLATFORMS } from './catalog.js';
 import { latestAnalysis } from './analyze.js';
 import { logger } from '../lib/log.js';
+import { indexnowOwner } from './siblings.js';
 
 const RECOMMEND_RE = /\b(recommend|recommendation|alternative|alternatives|looking for|best (tool|way|app|resource)|any (good|tools?)|suggest|which (tool|app|service)|what do you use|how do (i|you))\b/i;
 const SELF_PROMO_BAN_RE = /(no|don't|do not|zero)[^.]{0,40}(self[- ]?promo|promotion|advertis|spam|marketing|links to your own)/i;
@@ -281,7 +282,7 @@ function ownChannels(ctx) {
       compliance: { risk: 0.05, notes: ['Your own account; at most one share per page per 30 days.'] },
     });
   }
-  if (loadIntegration('indexnow')) {
+  if (loadIntegration('indexnow') && !ctx.indexnowOwner) {
     out.push({
       channel: 'indexnow', kind: 'indexing', source: 'own-channel',
       title: 'Notify search engines via IndexNow', url: null, target: site.domain,
@@ -340,7 +341,9 @@ export async function discover(siteId, { signal, only } = {}) {
   const ctx = {
     site, a: analysis.data, page: analysis.page, signal, log, existingListings: [],
     competitors: q.all('SELECT domain, name FROM competitors WHERE site_id = ?', siteId),
+    indexnowOwner: loadIntegration('indexnow') ? (await indexnowOwner(site.domain))?.repo || null : null,
   };
+  if (ctx.indexnowOwner) log.info(`IndexNow skipped: handled by ${ctx.indexnowOwner}`);
   const report = {};
   let inserted = 0;
   for (const src of SOURCES) {
