@@ -90,8 +90,13 @@ The repo deploys to Cloudflare as is. The dashboard is served as static assets. 
 - **Git integration** (Workers → Create → Import a repository): build command `npm run build`, deploy command `npx wrangler deploy`. `wrangler.jsonc` sets up the rest.
 - **From your machine:** `npm run deploy` (runs `wrangler login` the first time).
 - **Locally in the Workers runtime:** `npm run dev:cf`.
+- **Staging:** `npm run deploy:staging` deploys a separate Worker, `growthpilot-ai-staging`, with its own Durable Object and data. Check it with `npm run smoke -- https://growthpilot-ai-staging.<subdomain>.workers.dev` before deploying production.
 
-Optional settings (Worker → Settings → Variables and secrets):
+Required before first use (Worker → Settings → Variables and secrets):
+
+- `GP_SETUP_TOKEN` (secret): a long random value you keep. Creating the admin account asks for it, so nobody who finds the URL first can claim the workspace. Until it is set, setup is refused on Cloudflare.
+
+Optional settings:
 
 - `GP_MASTER_KEY` (secret): encrypts stored credentials. If it is not set, a key is generated on first start and kept in the Durable Object's storage. **Decide before you add any integration:** setting or changing it later makes credentials already saved unreadable, so you would have to enter them again.
 - `GP_PUBLIC_URL`: the address used for the Google OAuth redirect. If it is not set, the address of each request is used. Set it when you use a custom domain, so the redirect URI stays the one you registered with Google.
@@ -130,6 +135,10 @@ npm test
 ```powershell
 npm run dev:web
 ```
+
+CI (`.github/workflows/ci.yml`) runs on every push: `npm ci` with npm 10 (as Cloudflare's build does), the tests, the dashboard build, bundling the Worker for production and staging, and `scripts/smoke.mjs` against the app running in the Workers runtime (`wrangler dev`).
+
+`scripts/smoke.mjs <url>` checks any deployment read-only (health, dashboard, security headers, auth). With `--setup --token <setup token>` on a fresh instance it also creates the admin with a random password (saved with `--password-file`, never printed) and runs secrets, the emergency stop and a background analysis.
 
 The test suite (Node's built-in runner) covers authentication and CSRF, credential encryption, analysis, discovery and scoring, the full generate → approve → publish → verify flow against mock platform APIs, quality gates, the emergency stop, rate limits, AI-visibility measurement, the learning engine and the Autopilot cycle. `npm run dev:web` starts Vite with hot reload and proxies `/api` to the server on port 8787.
 

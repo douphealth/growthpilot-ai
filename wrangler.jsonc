@@ -13,5 +13,15 @@
   },
   // One Durable Object holds all state in its SQLite storage and runs the background jobs.
   "durable_objects": { "bindings": [{ "name": "APP", "class_name": "GrowthPilot" }] },
-  "migrations": [{ "tag": "v1", "new_sqlite_classes": ["GrowthPilot"] }]
+  "migrations": [{ "tag": "v1", "new_sqlite_classes": ["GrowthPilot"] }],
+  // Staging: a separate Worker with its own Durable Object, so tests never touch
+  // production data. Deploy with `npm run deploy:staging`.
+  "env": {
+    "staging": {
+      "name": "growthpilot-ai-staging",
+      "vars": { "GP_ENV": "staging" },
+      "durable_objects": { "bindings": [{ "name": "APP", "class_name": "GrowthPilot" }] },
+      "migrations": [{ "tag": "v1", "new_sqlite_classes": ["GrowthPilot"] }]
+    }
+  }
 }

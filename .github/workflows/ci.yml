@@ -1,0 +1,38 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+      # Cloudflare's build image uses npm 10; install with the same major so lock-file drift fails here first.
+      - run: npx -y npm@10 ci
+      - run: npm test
+      - run: npm run build
+      - name: Bundle the Worker (production and staging)
+        run: |
+          npx wrangler deploy --dry-run --outdir dist-worker
+          npx wrangler deploy --dry-run --env staging --outdir dist-worker-staging
+      - name: Smoke test in the Workers runtime
+        run: |
+          npx wrangler dev --port 8790 --persist-to .wrangler/smoke --var GP_SETUP_TOKEN:ci-setup-token > wrangler-dev.log 2>&1 &
+          for i in $(seq 1 60); do curl -sf http://127.0.0.1:8790/healthz && break; sleep 2; done
+          node scripts/smoke.mjs http://127.0.0.1:8790 --setup --token ci-setup-token
+      - if: failure()
+        run: tail -n 200 wrangler-dev.log || true

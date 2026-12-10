@@ -5,3 +5,5 @@ data/
 .env
 .wrangler/
 .dev.vars
+*.local
+dist-worker*/
