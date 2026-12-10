@@ -31,8 +31,8 @@ jobs:
           npx wrangler deploy --dry-run --env staging --outdir dist-worker-staging
       - name: Smoke test in the Workers runtime
         run: |
-          npx wrangler dev --port 8790 --persist-to .wrangler/smoke --var GP_SETUP_TOKEN:ci-setup-token > wrangler-dev.log 2>&1 &
+          npx wrangler dev --port 8790 --persist-to .wrangler/smoke --var GP_SETUP_TOKEN:ci-setup-token-0123456789 > wrangler-dev.log 2>&1 &
           for i in $(seq 1 60); do curl -sf http://127.0.0.1:8790/healthz && break; sleep 2; done
-          node scripts/smoke.mjs http://127.0.0.1:8790 --setup --token ci-setup-token
+          node scripts/smoke.mjs http://127.0.0.1:8790 --setup --token ci-setup-token-0123456789
       - if: failure()
         run: tail -n 200 wrangler-dev.log || true

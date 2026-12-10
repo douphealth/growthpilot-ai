@@ -42,3 +42,31 @@ function parseTrustProxy(v) {
   if (v === 'true' || v === 'false') return v === 'true';
   return v;
 }
+
+/**
+ * Fails fast on settings that would otherwise break later and quietly: a malformed
+ * public URL (OAuth redirects, Secure cookies), a short setup token, nonsense limits.
+ * Returns the list of problems; start-up throws if it is not empty.
+ */
+export function configProblems(c = config, env = process.env) {
+  const problems = [];
+  if (!Number.isInteger(c.port) || c.port < 1 || c.port > 65535) problems.push(`PORT must be 1-65535 (got ${env.PORT})`);
+  if (env.GP_PUBLIC_URL) {
+    try {
+      const u = new URL(env.GP_PUBLIC_URL);
+      if (!/^https?:$/.test(u.protocol)) problems.push('GP_PUBLIC_URL must start with http:// or https://');
+    } catch {
+      problems.push(`GP_PUBLIC_URL is not a valid URL (${env.GP_PUBLIC_URL})`);
+    }
+  }
+  if (env.GP_MASTER_KEY && Buffer.from(env.GP_MASTER_KEY, 'base64').length !== 32) problems.push('GP_MASTER_KEY must be 32 bytes, base64-encoded');
+  if (c.setupToken && c.setupToken.length < 16) problems.push('GP_SETUP_TOKEN must be at least 16 characters');
+  if (!(c.workerConcurrency >= 1 && c.workerConcurrency <= 20)) problems.push('GP_WORKER_CONCURRENCY must be 1-20');
+  if (!(c.sessionTtlHours > 0)) problems.push('GP_SESSION_TTL_HOURS must be a positive number');
+  return problems;
+}
+
+export function assertValidConfig(c = config, env = process.env) {
+  const problems = configProblems(c, env);
+  if (problems.length) throw new Error(`Invalid configuration:\n- ${problems.join('\n- ')}`);
+}

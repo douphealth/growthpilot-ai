@@ -2,7 +2,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
 import express from 'express';
-import { config } from './config.js';
+import { config, assertValidConfig } from './config.js';
 import { openDb, closeDb, q } from './db.js';
 import { loadMasterKey } from './lib/crypto.js';
 import { logger } from './lib/log.js';
@@ -44,6 +44,7 @@ export function createApp({ serveStatic = true } = {}) {
 }
 
 export async function start() {
+  assertValidConfig();
   openDb();
   loadMasterKey();
   const app = createApp();
