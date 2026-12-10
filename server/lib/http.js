@@ -117,7 +117,9 @@ export async function http(url, opts = {}) {
           res = await fetch(current, { method, headers: h, body: payload, signal: sig, redirect: publicOnly ? 'manual' : 'follow' });
         } catch (err) {
           if (signal?.aborted) throw err;
-          throw new HttpError(`Network error for ${new URL(current).host}: ${err.cause?.code || err.name || err.message}`, { url: current, network: true });
+          // Name the real cause (TLS, DNS, reset, timeout…): "Error" alone is undiagnosable.
+          const why = [err.cause?.code, err.cause?.message, err.name === 'TimeoutError' ? 'timed out' : null, err.message].filter((x) => x && x !== 'Error' && x !== 'fetch failed')[0] || 'connection failed';
+          throw new HttpError(`Network error for ${new URL(current).host}: ${why}`, { url: current, network: true });
         }
         if (publicOnly && res.status >= 300 && res.status < 400 && res.headers.get('location')) {
           if (hop >= redirects) throw new HttpError('Too many redirects', { url: current });
