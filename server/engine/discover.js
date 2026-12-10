@@ -1,0 +1,360 @@
+import { q, now, parseJson, tx } from '../db.js';
+import { config } from '../config.js';
+import { http, getJson } from '../lib/http.js';
+import { domainOf, truncate, daysSince } from '../lib/text.js';
+import { sha256 } from '../lib/crypto.js';
+import { loadIntegration } from '../integrations.js';
+import { CONNECTORS } from '../connectors/index.js';
+import { PLATFORMS } from './catalog.js';
+import { latestAnalysis } from './analyze.js';
+import { logger } from '../lib/log.js';
+
+const RECOMMEND_RE = /\b(recommend|recommendation|alternative|alternatives|looking for|best (tool|way|app|resource)|any (good|tools?)|suggest|which (tool|app|service)|what do you use|how do (i|you))\b/i;
+const SELF_PROMO_BAN_RE = /(no|don't|do not|zero)[^.]{0,40}(self[- ]?promo|promotion|advertis|spam|marketing|links to your own)/i;
+const SELF_PROMO_LIMIT_RE = /(self[- ]?promo|promotion|advertis)[^.]{0,80}(only|limit|ratio|10%|9:1|once|weekly|thread|megathread|saturday|sunday)/i;
+const BIG_PLATFORMS = /(^|\.)(youtube|facebook|twitter|x|instagram|tiktok|linkedin|pinterest|amazon|wikipedia|reddit|quora|google|apple|microsoft)\.[a-z.]+$/i;
+
+const bucket = (days) => Math.floor(Date.now() / (days * 86400_000));
+
+function intentOf(text) {
+  return RECOMMEND_RE.test(text) ? 'recommendation' : /\?\s*$/.test(String(text).trim()) ? 'question' : 'discussion';
+}
+
+// ---------------------------------------------------------------- sources
+
+async function hackerNews(ctx) {
+  const { a, site, signal } = ctx;
+  const out = [];
+  const since = Math.floor(Date.now() / 1000) - 21 * 86400;
+  const seen = new Set();
+  for (const kw of a.keywords.slice(0, 3)) {
+    const res = await getJson(`${config.apiBase.hn}/search?query=${encodeURIComponent(kw)}&tags=story&typoTolerance=false&numericFilters=created_at_i>${since},points>5&hitsPerPage=8`, { signal });
+    for (const h of res.hits || []) {
+      if (seen.has(h.objectID) || domainOf(h.url || '') === site.domain) continue;
+      seen.add(h.objectID);
+      out.push({
+        channel: 'hackernews', kind: 'discussion', source: 'hn-algolia',
+        title: h.title, url: `https://news.ycombinator.com/item?id=${h.objectID}`, target: 'news.ycombinator.com',
+        dedupe_key: `hn:item:${h.objectID}`,
+        details: { story_url: h.url, author: h.author, created_at: h.created_at, matched_keyword: kw, text: truncate(h.story_text || '', 1500) },
+        signals: { audience: h.points, audienceRef: 300, comments: h.num_comments, ageDays: daysSince(h.created_at), intent: intentOf(h.title) },
+        compliance: { risk: 0.45, notes: ['HN guidelines: comment only with substantive, on-topic contributions; disclose affiliation; no marketing language.'] },
+      });
+    }
+  }
+  if (['saas', 'tool', 'app', 'open_source', 'article', 'blog'].includes(a.site_type)) {
+    const prior = await getJson(`${config.apiBase.hn}/search?query=${encodeURIComponent(site.domain)}&restrictSearchableAttributes=url&tags=story&hitsPerPage=5`, { signal });
+    const recent = (prior.hits || []).filter((h) => domainOf(h.url || '') === site.domain && daysSince(h.created_at) < 365);
+    if (!recent.length) {
+      const isShow = ['saas', 'tool', 'app', 'open_source'].includes(a.site_type);
+      out.push({
+        channel: 'hackernews', kind: isShow ? 'launch' : 'link_submission', source: 'hn-algolia',
+        title: isShow ? `Show HN: ${a.name}` : `Submit "${truncate(ctx.page.title, 70)}" to Hacker News`,
+        url: 'https://news.ycombinator.com/submit', target: 'news.ycombinator.com',
+        dedupe_key: `hn:${isShow ? 'show' : 'submit'}:${site.domain}`,
+        details: { guidelines: isShow ? 'https://news.ycombinator.com/showhn.html' : 'https://news.ycombinator.com/newsguidelines.html' },
+        signals: { audiencePrior: 0.8, intent: 'launch' },
+        compliance: {
+          risk: isShow ? 0.2 : 0.35,
+          notes: isShow
+            ? ['Show HN must be something people can try now; no signup-walled landing pages.', 'Never solicit upvotes or comments.']
+            : ['Self-submission is allowed sparingly; use the original title; do not ask for votes.'],
+        },
+      });
+    } else {
+      ctx.log.info(`Domain already submitted to HN ${recent.length}x in the last year — skipping launch suggestion`);
+    }
+  }
+  return out;
+}
+
+async function reddit(ctx) {
+  const { a, signal, log } = ctx;
+  const integ = loadIntegration('reddit');
+  const cfg = integ?.config;
+  const api = CONNECTORS.reddit;
+  const out = [];
+  const subs = new Map();
+  const queries = [...new Set([...(a.communities || []).slice(0, 4), ...a.topics.slice(0, 2)])];
+  for (const term of queries) {
+    let res;
+    try {
+      res = await api.get(cfg, `/subreddits/search?q=${encodeURIComponent(term)}&limit=6`, signal);
+    } catch (err) {
+      if (!cfg && [401, 403, 429].includes(err.status)) {
+        log.info(`Reddit refused unauthenticated access (HTTP ${err.status})`);
+        return { unavailable: 'Reddit refuses unauthenticated requests from servers — add the Reddit integration (a free "script" app) to enable this source' };
+      }
+      throw err;
+    }
+    for (const c of res.data?.children || []) {
+      const s = c.data;
+      if (s.over18 || s.subreddit_type !== 'public' || subs.has(s.display_name.toLowerCase())) continue;
+      subs.set(s.display_name.toLowerCase(), s);
+    }
+  }
+  const ranked = [...subs.values()].sort((x, y) => (y.subscribers || 0) - (x.subscribers || 0)).slice(0, 8);
+  for (const s of ranked) {
+    let rulesText = '';
+    let rules = [];
+    try {
+      const r = await api.get(cfg, `/r/${s.display_name}/about/rules`, signal);
+      rules = (r.rules || []).map((x) => `${x.short_name}: ${truncate(x.description || '', 300)}`);
+      rulesText = rules.join('\n');
+    } catch (err) {
+      log.debug(`Could not read rules for r/${s.display_name}: ${err.message}`);
+    }
+    const banned = SELF_PROMO_BAN_RE.test(rulesText);
+    const limited = SELF_PROMO_LIMIT_RE.test(rulesText);
+    out.push({
+      channel: 'reddit', kind: 'community', source: 'reddit-api',
+      title: `r/${s.display_name} — ${truncate(s.public_description || s.title || '', 120)}`,
+      url: `https://www.reddit.com/r/${s.display_name}/`, target: `r/${s.display_name}`,
+      dedupe_key: `reddit:sub:${s.display_name.toLowerCase()}`,
+      details: { description: truncate(s.public_description || '', 600), rules, subscribers: s.subscribers },
+      signals: { audience: s.subscribers, audienceRef: 300000, intent: 'community' },
+      compliance: {
+        risk: banned ? 0.92 : limited ? 0.6 : rules.length ? 0.4 : 0.55,
+        rules,
+        notes: [
+          banned ? 'Rules prohibit self-promotion here — do not post your link.' : limited ? 'Self-promotion is restricted (ratio, dedicated threads or specific days). Follow the rule exactly.' : 'No explicit self-promotion rule found; Reddit-wide guidance still applies (participate genuinely, disclose affiliation).',
+          rules.length ? null : 'Rules could not be read — check the sidebar before posting.',
+        ].filter(Boolean),
+      },
+    });
+  }
+  // Recent threads where people ask for recommendations.
+  for (const kw of a.keywords.slice(0, 2)) {
+    const res = await api.get(cfg, `/search?q=${encodeURIComponent(`${kw} (recommend OR alternative OR "looking for")`)}&sort=relevance&t=month&limit=8&type=link`, signal);
+    for (const c of res.data?.children || []) {
+      const p = c.data;
+      if (p.over_18 || p.locked || p.archived) continue;
+      const sub = subs.get(String(p.subreddit).toLowerCase());
+      out.push({
+        channel: 'reddit', kind: 'discussion', source: 'reddit-api',
+        title: p.title, url: `https://www.reddit.com${p.permalink}`, target: `r/${p.subreddit}`,
+        dedupe_key: `reddit:post:${p.id}`,
+        details: { subreddit: p.subreddit, text: truncate(p.selftext || '', 1500), created_utc: p.created_utc, matched_keyword: kw },
+        signals: { audience: p.score + p.num_comments * 2, audienceRef: 400, comments: p.num_comments, ageDays: daysSince(p.created_utc * 1000), intent: intentOf(`${p.title} ${p.selftext || ''}`) },
+        compliance: { risk: sub && SELF_PROMO_BAN_RE.test(JSON.stringify(sub)) ? 0.9 : 0.5, notes: ['Reply only if you can genuinely answer the question; disclose that you made the site.'] },
+      });
+    }
+  }
+  if (!cfg) log.info('Reddit discovery ran unauthenticated — add the Reddit integration for reliable access');
+  return out;
+}
+
+async function github(ctx) {
+  const { a, site, signal, competitors } = ctx;
+  const cfg = loadIntegration('github')?.config;
+  const headers = CONNECTORS.github.headers(cfg);
+  const out = [];
+  const seen = new Set();
+  for (const topic of [...new Set([...a.topics.slice(0, 2), a.keywords[0]].filter(Boolean))].slice(0, 3)) {
+    const res = await getJson(`${config.apiBase.github}/search/repositories?q=${encodeURIComponent(`awesome ${topic} in:name,description`)}&sort=stars&order=desc&per_page=5`, { headers, signal });
+    for (const r of res.items || []) {
+      if (seen.has(r.full_name) || r.archived || r.stargazers_count < 40 || daysSince(r.pushed_at) > 365) continue;
+      seen.add(r.full_name);
+      let readme = '';
+      try {
+        readme = (await http(`${config.apiBase.github}/repos/${r.full_name}/readme`, { headers: { ...headers, accept: 'application/vnd.github.raw+json' }, signal, maxBytes: 1_500_000 })).text;
+      } catch {
+        continue;
+      }
+      const lower = readme.toLowerCase();
+      if (lower.includes(site.domain)) {
+        ctx.existingListings.push({ url: r.html_url, name: r.full_name });
+        continue;
+      }
+      const listed = competitors.filter((c) => lower.includes(c.domain));
+      const sample = readme.split('\n').find((l) => /^\s*[-*]\s+\[[^\]]+\]\(https?:/.test(l)) || '';
+      out.push({
+        channel: 'github', kind: 'listing', source: 'github-api',
+        title: `${r.full_name} — ${truncate(r.description || '', 140)}`,
+        url: r.html_url, target: r.full_name,
+        dedupe_key: `github:repo:${r.full_name.toLowerCase()}`,
+        details: { description: r.description, stars: r.stargazers_count, pushed_at: r.pushed_at, entry_format_example: sample.trim().slice(0, 300), competitors_listed: listed.map((c) => c.domain), contributing: `${r.html_url}/blob/HEAD/CONTRIBUTING.md` },
+        signals: { audience: r.stargazers_count, audienceRef: 8000, ageDays: daysSince(r.pushed_at), intent: 'listing', competitorsListed: listed.length },
+        compliance: { risk: 0.15, notes: ['Read CONTRIBUTING.md and match the list\'s format and inclusion criteria exactly.', 'One entry per PR; explain why it belongs.'] },
+      });
+    }
+  }
+  return out;
+}
+
+async function stackExchange(ctx) {
+  const { a, signal } = ctx;
+  const sites = (a.stackexchange_sites || []).slice(0, 2);
+  if (!sites.length) return [];
+  const key = loadIntegration('stackexchange')?.config?.key;
+  const out = [];
+  const from = Math.floor(Date.now() / 1000) - 120 * 86400;
+  for (const s of sites) {
+    for (const kw of a.keywords.slice(0, 2)) {
+      const res = await getJson(`${config.apiBase.stackexchange}/search/advanced?order=desc&sort=relevance&q=${encodeURIComponent(kw)}&accepted=False&closed=False&fromdate=${from}&pagesize=6&site=${encodeURIComponent(s)}${key ? `&key=${encodeURIComponent(key)}` : ''}`, { signal });
+      for (const it of res.items || []) {
+        out.push({
+          channel: 'stackexchange', kind: 'discussion', source: 'stackexchange-api',
+          title: it.title.replace(/&#39;/g, "'").replace(/&quot;/g, '"').replace(/&amp;/g, '&'),
+          url: it.link, target: s,
+          dedupe_key: `se:${s}:${it.question_id}`,
+          details: { tags: it.tags, answer_count: it.answer_count, matched_keyword: kw },
+          signals: { audience: it.view_count, audienceRef: 3000, comments: it.answer_count, ageDays: daysSince(it.creation_date * 1000), intent: 'question' },
+          compliance: { risk: 0.5, notes: ['Answers must fully solve the question on their own.', 'Disclose affiliation whenever you link your own site (required by Stack Exchange).'] },
+        });
+      }
+    }
+  }
+  return out;
+}
+
+const WEB_QUERIES = [
+  { kind: 'resource_page', q: (a) => `${a.keywords[0]} "useful resources" OR "resources list"`, risk: 0.2 },
+  { kind: 'newsletter', q: (a) => `${a.niche} newsletter`, risk: 0.25 },
+  { kind: 'directory', q: (a) => `${a.niche} directory "submit"`, risk: 0.2 },
+  { kind: 'editorial', q: (a) => `${a.niche} "write for us" OR "contribute"`, risk: 0.3 },
+  { kind: 'podcast', q: (a) => `${a.niche} podcast "be a guest"`, risk: 0.25 },
+];
+
+async function webSearch(ctx) {
+  const integ = loadIntegration('brave');
+  if (!integ) return null;
+  const { a, site, signal, competitors } = ctx;
+  const out = [];
+  const seenDomains = new Set([site.domain, ...competitors.map((c) => c.domain)]);
+  for (const wq of WEB_QUERIES) {
+    const results = await CONNECTORS.brave.search(integ.config, wq.q(a), { count: 10, signal });
+    for (const r of results.slice(0, 6)) {
+      const d = domainOf(r.url);
+      if (!d || seenDomains.has(d) || BIG_PLATFORMS.test(d)) continue;
+      seenDomains.add(d);
+      out.push({
+        channel: 'web', kind: wq.kind, source: 'brave-search',
+        title: r.title, url: r.url, target: d,
+        dedupe_key: `web:${wq.kind}:${d}`,
+        details: { description: truncate(r.description?.replace(/<[^>]+>/g, '') || '', 400), query: wq.q(a), age: r.age },
+        signals: { audiencePrior: 0.4, intent: wq.kind },
+        compliance: { risk: wq.risk, notes: ['Personal, relevant outreach only; one follow-up at most; honour opt-outs.'] },
+      });
+    }
+  }
+  return out;
+}
+
+function catalog(ctx) {
+  const { a } = ctx;
+  return PLATFORMS.filter((p) => p.types.includes(a.site_type) && (!p.aiOnly || a.is_ai_product) && (!p.technicalOnly || a.technical)).map((p) => ({
+    channel: 'directory', kind: 'listing', source: 'catalog',
+    title: `List on ${p.name}`, url: p.url, target: p.id,
+    dedupe_key: `directory:${p.id}`,
+    details: { platform: p.name, rules: p.rules },
+    signals: { audiencePrior: p.prior.audience, credibilityPrior: p.prior.credibility, aiPrior: p.prior.ai, intent: 'listing', relevancePrior: 0.7 },
+    compliance: { risk: p.risk, notes: p.rules },
+  }));
+}
+
+function ownChannels(ctx) {
+  const { a, site, page } = ctx;
+  const out = [];
+  const articleish = ['article', 'blog', 'docs'].includes(a.site_type);
+  for (const ch of ['devto', 'hashnode']) {
+    if (!loadIntegration(ch) || !(a.technical || articleish)) continue;
+    out.push({
+      channel: ch, kind: 'publish', source: 'own-channel',
+      title: articleish ? `Republish "${truncate(page.title, 80)}" on ${CONNECTORS[ch].name} with canonical link` : `Publish an original how-to article on ${CONNECTORS[ch].name}`,
+      url: null, target: ch,
+      dedupe_key: `${ch}:article:${site.id}:${bucket(90)}`,
+      details: { mode: articleish ? 'syndicate' : 'original', canonical: site.url },
+      signals: { audiencePrior: 0.5, relevancePrior: 0.85, intent: 'publish' },
+      compliance: { risk: 0.1, notes: ['Must be useful on its own; canonical URL points to your page.'] },
+    });
+  }
+  for (const ch of ['bluesky', 'mastodon']) {
+    if (!loadIntegration(ch)) continue;
+    out.push({
+      channel: ch, kind: 'social', source: 'own-channel',
+      title: `Share on your ${CONNECTORS[ch].name} account`,
+      url: null, target: ch,
+      dedupe_key: `${ch}:share:${site.id}:${bucket(30)}`,
+      details: {},
+      signals: { audiencePrior: 0.3, relevancePrior: 0.9, intent: 'social' },
+      compliance: { risk: 0.05, notes: ['Your own account; at most one share per page per 30 days.'] },
+    });
+  }
+  if (loadIntegration('indexnow')) {
+    out.push({
+      channel: 'indexnow', kind: 'indexing', source: 'own-channel',
+      title: 'Notify search engines via IndexNow', url: null, target: site.domain,
+      dedupe_key: `indexnow:${site.id}:${sha256(page.text || '').slice(0, 16)}`,
+      details: { note: 'Submitted when page content changes.' },
+      signals: { audiencePrior: 0.2, relevancePrior: 1, intent: 'indexing' },
+      compliance: { risk: 0, notes: ['Requires the key file hosted on your domain.'] },
+    });
+  }
+  return out;
+}
+
+export const SOURCES = [
+  { id: 'hackernews', fn: hackerNews },
+  { id: 'reddit', fn: reddit },
+  { id: 'github', fn: github },
+  { id: 'stackexchange', fn: stackExchange },
+  { id: 'web', fn: webSearch },
+  { id: 'catalog', fn: catalog },
+  { id: 'own-channels', fn: ownChannels },
+];
+
+/** Runs every source, upserts opportunities (dedupe per site), and returns a per-source report. */
+export async function discover(siteId, { signal, only } = {}) {
+  const log = logger('discover', { siteId });
+  const site = q.get('SELECT * FROM sites WHERE id = ?', siteId);
+  const analysis = latestAnalysis(siteId);
+  if (!site || !analysis) throw Object.assign(new Error('Analyze the site before discovery'), { permanent: true });
+  const ctx = {
+    site, a: analysis.data, page: analysis.page, signal, log, existingListings: [],
+    competitors: q.all('SELECT domain, name FROM competitors WHERE site_id = ?', siteId),
+  };
+  const report = {};
+  let inserted = 0;
+  for (const src of SOURCES) {
+    if (only && !only.includes(src.id)) continue;
+    try {
+      const items = await src.fn(ctx);
+      if (items === null || items?.unavailable) {
+        report[src.id] = { status: 'unavailable', found: 0, ...(items?.unavailable ? { error: items.unavailable } : {}) };
+        continue;
+      }
+      let added = 0;
+      tx(() => {
+        const ts = now();
+        for (const o of items) {
+          const exists = q.get('SELECT id FROM opportunities WHERE site_id = ? AND dedupe_key = ?', siteId, o.dedupe_key);
+          q.run(
+            `INSERT INTO opportunities (site_id, channel, kind, title, url, target, source, dedupe_key, details, signals, compliance, discovered_at, updated_at)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+             ON CONFLICT(site_id, dedupe_key) DO UPDATE SET signals = excluded.signals, details = excluded.details, compliance = excluded.compliance, updated_at = excluded.updated_at`,
+            siteId, o.channel, o.kind, truncate(o.title, 300), o.url, o.target, o.source, o.dedupe_key, o.details, o.signals, o.compliance, ts, ts,
+          );
+          if (!exists) added++;
+        }
+      });
+      inserted += added;
+      report[src.id] = { status: 'ok', found: items.length, new: added };
+    } catch (err) {
+      if (signal?.aborted) throw err;
+      report[src.id] = { status: 'error', error: err.message };
+      log.warn(`Source ${src.id} failed: ${err.message}`);
+    }
+  }
+  for (const l of ctx.existingListings) {
+    q.run(`INSERT INTO backlinks (site_id, source_url, status, origin, first_seen, last_checked) VALUES (?, ?, 'live', 'discovered', ?, ?) ON CONFLICT(site_id, source_url) DO NOTHING`, siteId, l.url, now(), now());
+  }
+  log.info(`Discovery finished: ${inserted} new opportunities`, { report });
+  return { inserted, report };
+}
+
+export const opportunityText = (o) => {
+  const d = typeof o.details === 'string' ? parseJson(o.details, {}) : o.details || {};
+  // Never include the search query that produced the result: it would make every hit "match".
+  return [o.title, d.description, d.text, (d.tags || []).join(' ')].filter(Boolean).join(' ');
+};

@@ -1,0 +1,160 @@
+import os from 'node:os';
+import { q, now } from '../db.js';
+import { config } from '../config.js';
+import { isKilled } from '../settings.js';
+import { claim, complete, fail, defer, recoverStale, pruneJobs, enqueue } from './queue.js';
+import { logger, bus } from '../lib/log.js';
+import { analyzeSite } from '../engine/analyze.js';
+import { discover } from '../engine/discover.js';
+import { scoreSite } from '../engine/score.js';
+import { generateContent } from '../engine/content.js';
+import { executeAction, verifyAction, DeferError, HaltedError } from '../engine/actions.js';
+import { syncGsc, syncGa4, scanMentions, recheckBacklinks } from '../engine/monitor.js';
+import { runVisibility } from '../engine/visibility.js';
+import { optimizeSite } from '../engine/optimize.js';
+import { runCycle, scheduleMonitors } from '../engine/autopilot.js';
+import { BudgetExceededError } from '../llm/index.js';
+
+const log = logger('worker');
+
+export const HANDLERS = {
+  analyze_site: ({ siteId }, ctx) => analyzeSite(siteId, ctx),
+  discover: async ({ siteId, only }, ctx) => {
+    const r = await discover(siteId, { ...ctx, only });
+    scoreSite(siteId);
+    return r;
+  },
+  score: ({ siteId }) => scoreSite(siteId),
+  generate_content: ({ opportunityId }, ctx) => generateContent(opportunityId, ctx).then((id) => ({ contentId: id })),
+  execute_action: ({ actionId }, ctx) => executeAction(actionId, ctx),
+  verify_action: ({ actionId }, ctx) => verifyAction(actionId, ctx),
+  monitor_site: async ({ siteId }, ctx) => {
+    const out = {};
+    for (const [k, fn] of Object.entries({ mentions: scanMentions, backlinks: recheckBacklinks, gsc: syncGsc, ga4: syncGa4 })) {
+      try {
+        out[k] = await fn(siteId, ctx);
+      } catch (err) {
+        if (ctx.signal.aborted) throw err;
+        out[k] = { error: err.message };
+        logger('monitor', { siteId }).warn(`${k} failed: ${err.message}`);
+      }
+    }
+    optimizeSite(siteId);
+    return out;
+  },
+  sync_analytics: async ({ siteId }) => ({ gsc: await syncGsc(siteId), ga4: await syncGa4(siteId), optimize: optimizeSite(siteId) }),
+  visibility_run: ({ siteId, promptIds }, ctx) => runVisibility(siteId, { ...ctx, promptIds }),
+  optimize: ({ siteId }) => optimizeSite(siteId),
+  autopilot_cycle: ({ siteId }, ctx) => runCycle(siteId, ctx),
+};
+
+const workerId = `${os.hostname()}:${process.pid}`;
+const inflight = new Map();
+let timer;
+let schedTimer;
+let running = false;
+
+async function runJob(job) {
+  const ac = new AbortController();
+  inflight.set(job.id, ac);
+  const jlog = logger('worker', { jobId: job.id, siteId: job.site_id });
+  const started = Date.now();
+  try {
+    const handler = HANDLERS[job.type];
+    if (!handler) throw Object.assign(new Error(`Unknown job type ${job.type}`), { permanent: true });
+    const result = await handler(job.payload, { signal: ac.signal, jobId: job.id });
+    complete(job, result ?? null);
+    jlog.debug(`Job ${job.type}#${job.id} done in ${Date.now() - started}ms`);
+  } catch (err) {
+    if (err instanceof DeferError) {
+      defer(job, err.untilMs, err.message);
+      jlog.info(`Job ${job.type}#${job.id} deferred: ${err.message}`);
+    } else if (err instanceof HaltedError || (ac.signal.aborted && isKilled())) {
+      defer(job, Date.now() + 60_000, 'Emergency stop active');
+      jlog.warn(`Job ${job.type}#${job.id} halted by emergency stop`);
+    } else if (err instanceof BudgetExceededError) {
+      const midnight = new Date();
+      midnight.setUTCHours(24, 5, 0, 0);
+      defer(job, midnight.getTime(), err.message);
+      jlog.warn(`Job ${job.type}#${job.id} deferred to next budget window`);
+    } else {
+      const dead = fail(job, err, { permanent: Boolean(err.permanent) });
+      jlog[dead ? 'error' : 'warn'](`Job ${job.type}#${job.id} ${dead ? 'failed permanently' : 'failed, will retry'}: ${err.message}`);
+    }
+  } finally {
+    inflight.delete(job.id);
+  }
+}
+
+function tick() {
+  if (!running || isKilled()) return;
+  while (inflight.size < config.workerConcurrency) {
+    const job = claim(workerId);
+    if (!job) break;
+    runJob(job);
+  }
+}
+
+let lastMaintenance = 0;
+function schedule() {
+  if (isKilled()) return;
+  const ts = now();
+  // Due autopilot cycles. next_cycle_at is pushed ahead so a slow cycle isn't queued twice.
+  for (const s of q.all(`SELECT id FROM sites WHERE autopilot = 1 AND (next_cycle_at IS NULL OR next_cycle_at <= ?)`, ts)) {
+    enqueue('autopilot_cycle', { siteId: s.id }, { dedupeKey: `cycle:${s.id}`, siteId: s.id, maxAttempts: 3 });
+    q.run('UPDATE sites SET next_cycle_at = ? WHERE id = ?', new Date(Date.now() + 3600_000).toISOString(), s.id);
+  }
+  // Daily monitoring for every analysed site that has activity, even without autopilot.
+  for (const s of q.all(`SELECT DISTINCT s.id FROM sites s JOIN actions a ON a.site_id = s.id WHERE s.status = 'ready' AND s.autopilot = 0`)) scheduleMonitors(s.id);
+  if (Date.now() - lastMaintenance > 3600_000) {
+    lastMaintenance = Date.now();
+    const n = recoverStale();
+    if (n) log.warn(`Recovered ${n} stale jobs`);
+    pruneJobs();
+  }
+}
+
+export function startWorker() {
+  if (running) return;
+  running = true;
+  const n = recoverStale(0);
+  if (n) log.warn(`Re-queued ${n} jobs left running by a previous process`);
+  timer = setInterval(tick, 1000);
+  schedTimer = setInterval(schedule, 30_000);
+  setTimeout(schedule, 2000);
+  bus.on('kill', abortAll);
+  log.info(`Worker started (${workerId}, concurrency ${config.workerConcurrency})`);
+}
+
+export function abortAll() {
+  for (const ac of inflight.values()) ac.abort(new Error('Emergency stop'));
+}
+
+export async function stopWorker(timeoutMs = 10000) {
+  running = false;
+  clearInterval(timer);
+  clearInterval(schedTimer);
+  const deadline = Date.now() + timeoutMs;
+  while (inflight.size && Date.now() < deadline) await new Promise((r) => setTimeout(r, 100));
+  if (inflight.size) abortAll();
+}
+
+/** Runs queued jobs until idle — used by tests and the CLI. */
+export async function drain({ maxMs = 60000, types } = {}) {
+  const deadline = Date.now() + maxMs;
+  for (;;) {
+    const job = claim(`${workerId}:drain`);
+    if (!job) {
+      if (!inflight.size) return;
+      await new Promise((r) => setTimeout(r, 50));
+    } else if (types && !types.includes(job.type)) {
+      defer(job, Date.now() + 1, 'skipped by drain filter');
+      return;
+    } else {
+      await runJob(job);
+    }
+    if (Date.now() > deadline) throw new Error('drain timeout');
+  }
+}
+
+export const inflightCount = () => inflight.size;

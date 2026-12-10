@@ -1,0 +1,277 @@
+import { q, now, parseJson, tx } from '../db.js';
+import { getSettings, isKilled } from '../settings.js';
+import { loadIntegration, setIntegrationStatus } from '../integrations.js';
+import { CONNECTORS } from '../connectors/index.js';
+import { enqueue } from '../jobs/queue.js';
+import { checkBacklink } from '../lib/page.js';
+import { domainOf } from '../lib/text.js';
+import { logger, emit } from '../lib/log.js';
+
+/** Which opportunity types can be executed by which connector. Everything else is a manual task. */
+export const EXECUTABLE = {
+  'devto:publish': 'devto',
+  'hashnode:publish': 'hashnode',
+  'bluesky:social': 'bluesky',
+  'mastodon:social': 'mastodon',
+  'indexnow:indexing': 'indexnow',
+};
+
+export class DeferError extends Error {
+  constructor(untilMs, reason) {
+    super(reason);
+    this.name = 'DeferError';
+    this.untilMs = untilMs;
+  }
+}
+
+export class HaltedError extends Error {
+  constructor() {
+    super('Emergency stop is active');
+    this.name = 'HaltedError';
+  }
+}
+
+const permanent = (msg) => Object.assign(new Error(msg), { permanent: true });
+
+function touch(id, fields) {
+  const keys = Object.keys(fields);
+  q.run(`UPDATE actions SET ${keys.map((k) => `${k} = ?`).join(', ')}, updated_at = ? WHERE id = ?`, ...keys.map((k) => fields[k]), now(), id);
+  emit('action', { id, ...fields });
+}
+
+export function getAction(id) {
+  const a = q.get('SELECT * FROM actions WHERE id = ?', id);
+  return a ? { ...a, result: parseJson(a.result, {}) } : null;
+}
+
+/** Plans an action for approved content: picks connector + mode from integrations and the approval policy. */
+export function createAction(contentId, { createdBy = 'user' } = {}) {
+  const c = q.get('SELECT * FROM contents WHERE id = ?', contentId);
+  if (!c) throw permanent('Content not found');
+  if (['blocked', 'rejected'].includes(c.status)) throw permanent('Content must pass quality checks (edit it first) and not be rejected');
+  const o = c.opportunity_id ? q.get('SELECT * FROM opportunities WHERE id = ?', c.opportunity_id) : null;
+  if (!o) throw permanent('Content has no opportunity');
+  const settings = getSettings();
+  let connector = EXECUTABLE[`${o.channel}:${o.kind}`];
+  const integ = connector ? loadIntegration(connector) : null;
+  let mode = connector && integ ? settings.approval[connector] || 'approval' : 'manual';
+  if (mode === 'manual' || !integ) connector = 'manual';
+  if (connector === 'manual') mode = 'manual';
+  const status = mode === 'manual' ? 'manual_todo' : mode === 'approval' ? 'pending_approval' : 'approved';
+  const type = connector === 'manual' ? (o.channel === 'web' ? 'outreach' : 'manual') : connector === 'indexnow' ? 'ping' : 'publish';
+  const ts = now();
+  const id = tx(() => {
+    const r = q.run(
+      `INSERT INTO actions (site_id, opportunity_id, content_id, connector, integration_id, channel, type, mode, status, idempotency_key, created_by, created_at, updated_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(idempotency_key) DO NOTHING`,
+      c.site_id, o.id, c.id, connector, integ?.id ?? null, o.channel, type, mode, status, `content:${c.id}`, createdBy, ts, ts,
+    );
+    const row = q.get('SELECT id FROM actions WHERE idempotency_key = ?', `content:${c.id}`);
+    if (r.changes) {
+      q.run(`UPDATE contents SET status = 'queued', updated_at = ? WHERE id = ?`, ts, c.id);
+      q.run(`UPDATE opportunities SET status = 'queued', updated_at = ? WHERE id = ?`, ts, o.id);
+    }
+    return { id: row.id, created: r.changes > 0 };
+  });
+  if (id.created) {
+    logger('actions', { siteId: c.site_id, actionId: id.id }).info(`Action #${id.id} created: ${type} via ${connector} (${status})`);
+    if (status === 'approved') enqueue('execute_action', { actionId: id.id }, { dedupeKey: `exec:${id.id}`, siteId: c.site_id, maxAttempts: 4 });
+    emit('action', { id: id.id, status });
+  }
+  return id.id;
+}
+
+export function approveAction(id, { body, title } = {}) {
+  const a = getAction(id);
+  if (!a || a.status !== 'pending_approval') throw permanent('Only actions awaiting approval can be approved');
+  if (body !== undefined || title !== undefined) {
+    q.run('UPDATE contents SET body = COALESCE(?, body), title = COALESCE(?, title), updated_at = ? WHERE id = ?', body ?? null, title ?? null, now(), a.content_id);
+  }
+  q.run(`UPDATE contents SET status = 'approved', updated_at = ? WHERE id = ?`, now(), a.content_id);
+  touch(id, { status: 'approved' });
+  enqueue('execute_action', { actionId: id }, { dedupeKey: `exec:${id}`, siteId: a.site_id, maxAttempts: 4 });
+  logger('actions', { siteId: a.site_id, actionId: id }).info(`Action #${id} approved`);
+}
+
+export function rejectAction(id, reason = 'Rejected by reviewer') {
+  const a = getAction(id);
+  if (!a || !['pending_approval', 'manual_todo', 'approved', 'needs_review'].includes(a.status)) throw permanent('Action cannot be rejected in its current state');
+  touch(id, { status: 'cancelled', last_error: reason, finished_at: now() });
+  q.run(`UPDATE contents SET status = 'rejected', updated_at = ? WHERE id = ?`, now(), a.content_id);
+  q.run(`UPDATE opportunities SET status = 'dismissed', status_reason = ?, updated_at = ? WHERE id = ?`, reason, now(), a.opportunity_id);
+  q.run(`UPDATE jobs SET status = 'cancelled', finished_at = ? WHERE dedupe_key = ? AND status = 'queued'`, now(), `exec:${id}`);
+  logger('actions', { siteId: a.site_id, actionId: id }).info(`Action #${id} cancelled: ${reason}`);
+}
+
+/** A human completed a manual task and reports where it went live. */
+export function completeManual(id, url) {
+  const a = getAction(id);
+  if (!a || !['manual_todo', 'needs_review'].includes(a.status)) throw permanent('Only manual or needs-review actions can be completed by hand');
+  let parsed;
+  try {
+    parsed = new URL(url);
+  } catch {
+    throw permanent('A valid URL of the live post/listing is required');
+  }
+  touch(id, { status: 'submitted', external_url: parsed.toString(), finished_at: now(), result: { ...a.result, reported_by: 'user' } });
+  q.run(`UPDATE contents SET status = 'used', updated_at = ? WHERE id = ?`, now(), a.content_id);
+  q.run(`UPDATE opportunities SET status = 'done', updated_at = ? WHERE id = ?`, now(), a.opportunity_id);
+  enqueue('verify_action', { actionId: id }, { dedupeKey: `verify:${id}`, siteId: a.site_id, runAt: Date.now() + 5000 });
+}
+
+/** Milliseconds to wait before this connector may act again under the configured limits (0 = go). */
+export function rateLimitDelay(connector) {
+  const s = getSettings();
+  const t = Date.now();
+  const lim = s.rate_limits[connector];
+  const since = (ms) => new Date(t - ms).toISOString();
+  if (lim) {
+    const day = q.all(`SELECT started_at FROM actions WHERE connector = ? AND started_at > ? ORDER BY started_at`, connector, since(86400_000));
+    if (day.length >= lim.per_day) return Date.parse(day[day.length - lim.per_day].started_at) + 86400_000 - t + 1000;
+    const hour = day.filter((r) => Date.parse(r.started_at) > t - 3600_000);
+    if (hour.length >= lim.per_hour) return Date.parse(hour[hour.length - lim.per_hour].started_at) + 3600_000 - t + 1000;
+  }
+  const midnight = new Date();
+  midnight.setUTCHours(0, 0, 0, 0);
+  const today = q.get(`SELECT COUNT(*) AS n FROM actions WHERE connector != 'manual' AND started_at >= ?`, midnight.toISOString()).n;
+  if (today >= s.budgets.max_actions_per_day) return midnight.getTime() + 86400_000 - t + 1000;
+  return 0;
+}
+
+export async function executeAction(actionId, { signal } = {}) {
+  const a = getAction(actionId);
+  if (!a) throw permanent('Action not found');
+  const log = logger('execute', { siteId: a.site_id, actionId });
+  if (['submitted', 'published', 'verified', 'cancelled', 'failed'].includes(a.status)) return { skipped: a.status };
+  if (['pending_approval', 'manual_todo'].includes(a.status)) throw permanent(`Action is ${a.status}; it cannot run`);
+  const def = CONNECTORS[a.connector];
+  if (!def?.publish) throw permanent(`Connector ${a.connector} cannot publish`);
+
+  if (a.status === 'running' && a.external_id) {
+    touch(actionId, { status: 'submitted' });
+    enqueue('verify_action', { actionId }, { dedupeKey: `verify:${actionId}`, siteId: a.site_id });
+    return { recovered: true };
+  }
+  if (a.status === 'running' || a.status === 'needs_review') {
+    const idempotent = a.connector === 'mastodon';
+    if (!idempotent) {
+      touch(actionId, { status: 'needs_review', last_error: 'A previous attempt was interrupted after the request was sent. Check the platform for a duplicate before retrying.' });
+      log.warn(`Action #${actionId} needs review: interrupted mid-publish`);
+      return { needsReview: true };
+    }
+  }
+  if (isKilled()) throw new HaltedError();
+  const wait = rateLimitDelay(a.connector);
+  if (wait > 0) throw new DeferError(Date.now() + wait, `Rate limit for ${a.connector}; retry in ${Math.ceil(wait / 60000)} min`);
+
+  const integ = loadIntegration(a.connector, a.integration_id || undefined) || loadIntegration(a.connector);
+  if (!integ) throw permanent(`No ${def.name} integration configured`);
+  const c = q.get('SELECT * FROM contents WHERE id = ?', a.content_id);
+  const site = q.get('SELECT * FROM sites WHERE id = ?', a.site_id);
+  const meta = parseJson(c.meta, {});
+  touch(actionId, { status: 'running', started_at: now(), attempts: a.attempts + 1, last_error: null });
+  log.info(`Executing action #${actionId} via ${def.name}`);
+  try {
+    const res = await def.publish(
+      integ.config,
+      { title: c.title, body: c.body, link: c.link_url || site.url, canonical: site.url, tags: meta.tags || [], description: meta.description, displayLink: `${site.domain}${new URL(site.url).pathname === '/' ? '' : new URL(site.url).pathname}` },
+      { signal, idempotencyKey: a.idempotency_key },
+    );
+    const status = res.state === 'published' && !res.terminal ? 'published' : 'submitted';
+    touch(actionId, { status, external_id: res.externalId, external_url: res.url, finished_at: now(), result: { ...a.result, note: res.note || null, terminal: Boolean(res.terminal) } });
+    q.run(`UPDATE contents SET status = 'used', updated_at = ? WHERE id = ?`, now(), c.id);
+    q.run(`UPDATE opportunities SET status = 'done', updated_at = ? WHERE id = ?`, now(), a.opportunity_id);
+    setIntegrationStatus(integ.id, 'ok');
+    log.info(`Action #${actionId} ${status === 'published' ? 'published' : 'submitted'}${res.url ? `: ${res.url}` : ''}${res.note ? ` — ${res.note}` : ''}`);
+    if (!res.terminal) enqueue('verify_action', { actionId }, { dedupeKey: `verify:${actionId}`, siteId: a.site_id, runAt: Date.now() + 60_000 });
+    return { status, url: res.url };
+  } catch (err) {
+    if (signal?.aborted) {
+      touch(actionId, { status: 'needs_review', last_error: 'Aborted by emergency stop while the request was in flight' });
+      throw err;
+    }
+    if (err.status === 401 || err.status === 403) setIntegrationStatus(integ.id, 'error', err.message);
+    if (err.network && a.connector !== 'mastodon') {
+      touch(actionId, { status: 'needs_review', last_error: `Outcome unknown (${err.message}). Check the platform before retrying.` });
+      log.warn(`Action #${actionId}: outcome unknown after network error — marked for review`);
+      return { needsReview: true };
+    }
+    if (err.retryable && !err.permanent) {
+      touch(actionId, { status: 'approved', last_error: err.message });
+      throw err;
+    }
+    touch(actionId, { status: 'failed', last_error: err.message, finished_at: now() });
+    log.error(`Action #${actionId} failed: ${err.message}`);
+    throw permanent(err.message);
+  }
+}
+
+function recordBacklink(a, sourceUrl, link) {
+  const ts = now();
+  q.run(
+    `INSERT INTO backlinks (site_id, action_id, source_url, target_url, anchor, rel, status, origin, first_seen, last_checked)
+     VALUES (?, ?, ?, ?, ?, ?, 'live', 'action', ?, ?)
+     ON CONFLICT(site_id, source_url) DO UPDATE SET target_url = excluded.target_url, anchor = excluded.anchor, rel = excluded.rel, status = 'live', last_checked = excluded.last_checked`,
+    a.site_id, a.id, sourceUrl, link?.href || null, link?.anchor || null, link?.rel || null, ts, ts,
+  );
+}
+
+/** Confirms an action really went live (and links to the site). Distinguishes submitted vs published vs verified. */
+export async function verifyAction(actionId, { signal } = {}) {
+  const a = getAction(actionId);
+  if (!a || !['submitted', 'published'].includes(a.status)) return { skipped: a?.status };
+  const log = logger('verify', { siteId: a.site_id, actionId });
+  const site = q.get('SELECT * FROM sites WHERE id = ?', a.site_id);
+  const attempts = (a.result.verify_attempts || 0) + 1;
+  const result = { ...a.result, verify_attempts: attempts, last_verified_at: now() };
+
+  if (a.connector === 'manual') {
+    const chk = await checkBacklink(a.external_url, site.domain, { signal });
+    if (chk.reachable && chk.found) {
+      recordBacklink(a, a.external_url, chk.link);
+      touch(actionId, { status: 'verified', result: { ...result, link: chk.link } });
+      log.info(`Verified: ${a.external_url} is live and links to ${site.domain}${chk.link?.rel ? ` (rel="${chk.link.rel}")` : ''}`);
+    } else if (chk.reachable) {
+      touch(actionId, { status: 'published', result: { ...result, note: 'Page is live but no link to your site was found in its HTML (it may be rendered by JavaScript or removed).' } });
+      log.info(`Page live but link not found: ${a.external_url}`);
+    } else {
+      touch(actionId, { result: { ...result, note: `Could not reach the URL: ${chk.error}` } });
+      if (attempts < 4) enqueue('verify_action', { actionId }, { dedupeKey: `verify:${actionId}`, siteId: a.site_id, runAt: Date.now() + attempts * 6 * 3600_000 });
+    }
+    return { status: getAction(actionId).status };
+  }
+
+  const def = CONNECTORS[a.connector];
+  if (!def?.verify) return { skipped: 'no-verify' };
+  const integ = loadIntegration(a.connector, a.integration_id || undefined) || loadIntegration(a.connector);
+  if (!integ) throw permanent('Integration removed; cannot verify');
+  const v = await def.verify(integ.config, a, { domain: site.domain, signal });
+  if (!v.exists) {
+    touch(actionId, { status: 'failed', last_error: 'The post no longer exists on the platform (deleted or removed by moderators).', result });
+    log.warn(`Action #${actionId}: post not found on platform`);
+    return { status: 'failed' };
+  }
+  if (!v.live) {
+    touch(actionId, { status: 'submitted', result: { ...result, note: 'Exists as a draft/unpublished item' } });
+    if (attempts < 6) enqueue('verify_action', { actionId }, { dedupeKey: `verify:${actionId}`, siteId: a.site_id, runAt: Date.now() + 12 * 3600_000 });
+    return { status: 'submitted' };
+  }
+  let found = v.linkFound;
+  let link = v.link;
+  if (v.checkHtml && v.url) {
+    const chk = await checkBacklink(v.url, site.domain, { signal });
+    found = chk.found;
+    link = chk.link;
+  }
+  if (found) {
+    recordBacklink(a, v.url || a.external_url, link);
+    touch(actionId, { status: 'verified', external_url: v.url || a.external_url, result: { ...result, link } });
+    log.info(`Verified live with link to ${site.domain}: ${v.url || a.external_url}`);
+  } else {
+    touch(actionId, { status: 'published', external_url: v.url || a.external_url, result: { ...result, note: 'Live, but the link to your site could not be confirmed' } });
+    log.info(`Published (link not confirmed): ${v.url || a.external_url}`);
+  }
+  return { status: getAction(actionId).status };
+}
+
+export const actionDomain = (a) => domainOf(a.external_url || '');

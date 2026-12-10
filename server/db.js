@@ -1,0 +1,379 @@
+import fs from 'node:fs';
+import path from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
+import { config } from './config.js';
+
+const MIGRATIONS = [
+  // v1 — initial schema
+  `
+  CREATE TABLE settings (key TEXT PRIMARY KEY, value TEXT NOT NULL, updated_at TEXT NOT NULL);
+  CREATE TABLE admin (id INTEGER PRIMARY KEY CHECK (id = 1), password_hash TEXT NOT NULL, created_at TEXT NOT NULL);
+  CREATE TABLE sessions (id TEXT PRIMARY KEY, created_at TEXT NOT NULL, expires_at TEXT NOT NULL, ip TEXT, ua TEXT);
+
+  CREATE TABLE sites (
+    id INTEGER PRIMARY KEY,
+    url TEXT NOT NULL UNIQUE,
+    domain TEXT NOT NULL,
+    name TEXT,
+    status TEXT NOT NULL DEFAULT 'new',
+    autopilot INTEGER NOT NULL DEFAULT 0,
+    autopilot_state TEXT NOT NULL DEFAULT '{}',
+    next_cycle_at TEXT,
+    last_cycle_at TEXT,
+    gsc_property TEXT,
+    ga4_property TEXT,
+    brand_terms TEXT NOT NULL DEFAULT '[]',
+    insights TEXT NOT NULL DEFAULT '[]',
+    last_error TEXT,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+  );
+
+  CREATE TABLE analyses (
+    id INTEGER PRIMARY KEY,
+    site_id INTEGER NOT NULL REFERENCES sites(id) ON DELETE CASCADE,
+    method TEXT NOT NULL,
+    data TEXT NOT NULL,
+    page TEXT NOT NULL,
+    created_at TEXT NOT NULL
+  );
+  CREATE INDEX analyses_site ON analyses(site_id, id);
+
+  CREATE TABLE competitors (
+    id INTEGER PRIMARY KEY,
+    site_id INTEGER NOT NULL REFERENCES sites(id) ON DELETE CASCADE,
+    domain TEXT NOT NULL,
+    name TEXT,
+    source TEXT NOT NULL DEFAULT 'user',
+    created_at TEXT NOT NULL,
+    UNIQUE (site_id, domain)
+  );
+
+  CREATE TABLE opportunities (
+    id INTEGER PRIMARY KEY,
+    site_id INTEGER NOT NULL REFERENCES sites(id) ON DELETE CASCADE,
+    channel TEXT NOT NULL,
+    kind TEXT NOT NULL,
+    title TEXT NOT NULL,
+    url TEXT,
+    target TEXT,
+    source TEXT NOT NULL,
+    dedupe_key TEXT NOT NULL,
+    details TEXT NOT NULL DEFAULT '{}',
+    signals TEXT NOT NULL DEFAULT '{}',
+    compliance TEXT NOT NULL DEFAULT '{}',
+    score REAL NOT NULL DEFAULT 0,
+    score_breakdown TEXT NOT NULL DEFAULT '{}',
+    status TEXT NOT NULL DEFAULT 'new',
+    status_reason TEXT,
+    discovered_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    UNIQUE (site_id, dedupe_key)
+  );
+  CREATE INDEX opp_site_status ON opportunities(site_id, status, score DESC);
+
+  CREATE TABLE contents (
+    id INTEGER PRIMARY KEY,
+    site_id INTEGER NOT NULL REFERENCES sites(id) ON DELETE CASCADE,
+    opportunity_id INTEGER REFERENCES opportunities(id) ON DELETE SET NULL,
+    channel TEXT NOT NULL,
+    format TEXT NOT NULL,
+    title TEXT,
+    body TEXT NOT NULL,
+    link_url TEXT,
+    angle TEXT,
+    meta TEXT NOT NULL DEFAULT '{}',
+    quality TEXT NOT NULL DEFAULT '{}',
+    status TEXT NOT NULL DEFAULT 'draft',
+    model TEXT,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+  );
+  CREATE INDEX contents_site ON contents(site_id, id);
+
+  CREATE TABLE actions (
+    id INTEGER PRIMARY KEY,
+    site_id INTEGER NOT NULL REFERENCES sites(id) ON DELETE CASCADE,
+    opportunity_id INTEGER REFERENCES opportunities(id) ON DELETE SET NULL,
+    content_id INTEGER REFERENCES contents(id) ON DELETE SET NULL,
+    connector TEXT NOT NULL,
+    integration_id INTEGER,
+    channel TEXT NOT NULL,
+    type TEXT NOT NULL,
+    mode TEXT NOT NULL,
+    status TEXT NOT NULL,
+    idempotency_key TEXT NOT NULL UNIQUE,
+    scheduled_at TEXT,
+    started_at TEXT,
+    finished_at TEXT,
+    attempts INTEGER NOT NULL DEFAULT 0,
+    external_id TEXT,
+    external_url TEXT,
+    last_error TEXT,
+    result TEXT NOT NULL DEFAULT '{}',
+    created_by TEXT NOT NULL DEFAULT 'user',
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+  );
+  CREATE INDEX actions_site_status ON actions(site_id, status);
+  CREATE INDEX actions_connector_started ON actions(connector, started_at);
+
+  CREATE TABLE jobs (
+    id INTEGER PRIMARY KEY,
+    type TEXT NOT NULL,
+    payload TEXT NOT NULL DEFAULT '{}',
+    status TEXT NOT NULL DEFAULT 'queued',
+    priority INTEGER NOT NULL DEFAULT 0,
+    run_at TEXT NOT NULL,
+    attempts INTEGER NOT NULL DEFAULT 0,
+    max_attempts INTEGER NOT NULL DEFAULT 5,
+    locked_by TEXT,
+    locked_at TEXT,
+    last_error TEXT,
+    result TEXT,
+    dedupe_key TEXT,
+    site_id INTEGER,
+    created_at TEXT NOT NULL,
+    finished_at TEXT
+  );
+  CREATE INDEX jobs_claim ON jobs(status, run_at, priority);
+  CREATE UNIQUE INDEX jobs_dedupe ON jobs(dedupe_key) WHERE dedupe_key IS NOT NULL AND status IN ('queued', 'running');
+
+  CREATE TABLE logs (
+    id INTEGER PRIMARY KEY,
+    ts TEXT NOT NULL,
+    level TEXT NOT NULL,
+    scope TEXT NOT NULL,
+    message TEXT NOT NULL,
+    site_id INTEGER,
+    action_id INTEGER,
+    job_id INTEGER,
+    data TEXT
+  );
+  CREATE INDEX logs_ts ON logs(id DESC);
+  CREATE INDEX logs_site ON logs(site_id, id DESC);
+
+  CREATE TABLE integrations (
+    id INTEGER PRIMARY KEY,
+    connector TEXT NOT NULL,
+    label TEXT,
+    secret TEXT NOT NULL,
+    public TEXT NOT NULL DEFAULT '{}',
+    status TEXT NOT NULL DEFAULT 'unverified',
+    last_checked_at TEXT,
+    last_error TEXT,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+  );
+
+  CREATE TABLE oauth_states (state TEXT PRIMARY KEY, connector TEXT NOT NULL, integration_id INTEGER NOT NULL, created_at TEXT NOT NULL);
+
+  CREATE TABLE metrics (
+    id INTEGER PRIMARY KEY,
+    site_id INTEGER NOT NULL REFERENCES sites(id) ON DELETE CASCADE,
+    source TEXT NOT NULL,
+    metric TEXT NOT NULL,
+    dim TEXT NOT NULL DEFAULT '',
+    date TEXT NOT NULL,
+    value REAL NOT NULL,
+    collected_at TEXT NOT NULL,
+    UNIQUE (site_id, source, metric, dim, date)
+  );
+  CREATE INDEX metrics_lookup ON metrics(site_id, source, metric, date);
+
+  CREATE TABLE backlinks (
+    id INTEGER PRIMARY KEY,
+    site_id INTEGER NOT NULL REFERENCES sites(id) ON DELETE CASCADE,
+    action_id INTEGER,
+    source_url TEXT NOT NULL,
+    target_url TEXT,
+    anchor TEXT,
+    rel TEXT,
+    status TEXT NOT NULL,
+    http_status INTEGER,
+    origin TEXT NOT NULL DEFAULT 'action',
+    first_seen TEXT NOT NULL,
+    last_checked TEXT NOT NULL,
+    UNIQUE (site_id, source_url)
+  );
+
+  CREATE TABLE mentions (
+    id INTEGER PRIMARY KEY,
+    site_id INTEGER NOT NULL REFERENCES sites(id) ON DELETE CASCADE,
+    source TEXT NOT NULL,
+    kind TEXT NOT NULL,
+    competitor_domain TEXT,
+    url TEXT NOT NULL,
+    title TEXT,
+    snippet TEXT,
+    author TEXT,
+    published_at TEXT,
+    engagement TEXT NOT NULL DEFAULT '{}',
+    found_at TEXT NOT NULL,
+    UNIQUE (site_id, url, kind, competitor_domain)
+  );
+
+  CREATE TABLE visibility_prompts (
+    id INTEGER PRIMARY KEY,
+    site_id INTEGER NOT NULL REFERENCES sites(id) ON DELETE CASCADE,
+    prompt TEXT NOT NULL,
+    active INTEGER NOT NULL DEFAULT 1,
+    created_at TEXT NOT NULL,
+    UNIQUE (site_id, prompt)
+  );
+
+  CREATE TABLE visibility_runs (
+    id INTEGER PRIMARY KEY,
+    site_id INTEGER NOT NULL REFERENCES sites(id) ON DELETE CASCADE,
+    prompt_id INTEGER,
+    provider TEXT NOT NULL,
+    model TEXT NOT NULL,
+    prompt TEXT NOT NULL,
+    prompt_hash TEXT NOT NULL,
+    params TEXT NOT NULL,
+    samples INTEGER NOT NULL,
+    mentioned INTEGER NOT NULL,
+    cited INTEGER NOT NULL,
+    competitor_hits TEXT NOT NULL DEFAULT '{}',
+    cited_domains TEXT NOT NULL DEFAULT '{}',
+    responses TEXT NOT NULL,
+    error TEXT,
+    created_at TEXT NOT NULL
+  );
+  CREATE INDEX vis_site ON visibility_runs(site_id, created_at);
+
+  CREATE TABLE channel_stats (
+    site_id INTEGER NOT NULL REFERENCES sites(id) ON DELETE CASCADE,
+    channel TEXT NOT NULL,
+    attempts INTEGER NOT NULL DEFAULT 0,
+    published INTEGER NOT NULL DEFAULT 0,
+    verified INTEGER NOT NULL DEFAULT 0,
+    failures INTEGER NOT NULL DEFAULT 0,
+    sessions REAL NOT NULL DEFAULT 0,
+    key_events REAL NOT NULL DEFAULT 0,
+    revenue REAL NOT NULL DEFAULT 0,
+    historical REAL NOT NULL DEFAULT 0.5,
+    paused INTEGER NOT NULL DEFAULT 0,
+    pause_reason TEXT,
+    manual_override INTEGER NOT NULL DEFAULT 0,
+    updated_at TEXT NOT NULL,
+    PRIMARY KEY (site_id, channel)
+  );
+
+  CREATE TABLE llm_usage (
+    id INTEGER PRIMARY KEY,
+    ts TEXT NOT NULL,
+    provider TEXT NOT NULL,
+    model TEXT NOT NULL,
+    purpose TEXT NOT NULL,
+    site_id INTEGER,
+    input_tokens INTEGER NOT NULL DEFAULT 0,
+    output_tokens INTEGER NOT NULL DEFAULT 0,
+    cost_usd REAL NOT NULL DEFAULT 0
+  );
+  CREATE INDEX llm_usage_ts ON llm_usage(ts);
+  `,
+];
+
+let db;
+
+export function openDb(file = path.join(config.dataDir, 'growthpilot.db')) {
+  if (file !== ':memory:') fs.mkdirSync(path.dirname(file), { recursive: true });
+  db = new DatabaseSync(file);
+  db.exec('PRAGMA journal_mode = WAL; PRAGMA foreign_keys = ON; PRAGMA busy_timeout = 5000; PRAGMA synchronous = NORMAL;');
+  migrate();
+  return db;
+}
+
+function migrate() {
+  const current = db.prepare('PRAGMA user_version').get().user_version;
+  for (let v = current; v < MIGRATIONS.length; v++) {
+    db.exec('BEGIN');
+    try {
+      db.exec(MIGRATIONS[v]);
+      db.exec(`PRAGMA user_version = ${v + 1}`);
+      db.exec('COMMIT');
+    } catch (err) {
+      db.exec('ROLLBACK');
+      throw err;
+    }
+  }
+}
+
+export function getDb() {
+  if (!db) throw new Error('Database not opened');
+  return db;
+}
+
+export function closeDb() {
+  cache.clear();
+  if (db) db.close();
+  db = undefined;
+}
+
+// node:sqlite only binds null/number/bigint/string/Uint8Array — normalize everything else.
+function norm(v) {
+  if (v === undefined) return null;
+  if (typeof v === 'boolean') return v ? 1 : 0;
+  if (v instanceof Date) return v.toISOString();
+  if (v !== null && typeof v === 'object' && !(v instanceof Uint8Array)) return JSON.stringify(v);
+  return v;
+}
+
+function bind(params) {
+  if (params.length === 1 && params[0] !== null && typeof params[0] === 'object' && !Array.isArray(params[0]) && !(params[0] instanceof Uint8Array) && !(params[0] instanceof Date)) {
+    const out = {};
+    for (const [k, v] of Object.entries(params[0])) out[k] = norm(v);
+    return [out];
+  }
+  return params.map(norm);
+}
+
+const cache = new Map();
+function stmt(sql) {
+  let s = cache.get(sql);
+  if (!s) {
+    s = getDb().prepare(sql);
+    cache.set(sql, s);
+  }
+  return s;
+}
+
+export const q = {
+  all: (sql, ...p) => stmt(sql).all(...bind(p)),
+  get: (sql, ...p) => stmt(sql).get(...bind(p)),
+  run: (sql, ...p) => stmt(sql).run(...bind(p)),
+};
+
+let txDepth = 0;
+export function tx(fn) {
+  if (txDepth > 0) return fn();
+  txDepth++;
+  getDb().exec('BEGIN IMMEDIATE');
+  try {
+    const r = fn();
+    getDb().exec('COMMIT');
+    return r;
+  } catch (err) {
+    getDb().exec('ROLLBACK');
+    throw err;
+  } finally {
+    txDepth--;
+  }
+}
+
+export function parseJson(v, fallback) {
+  if (v == null || v === '') return fallback;
+  try {
+    return JSON.parse(v);
+  } catch {
+    return fallback;
+  }
+}
+
+export const now = () => new Date().toISOString();
+
+// Clear the statement cache when the database is swapped (tests).
+export function resetStatementCache() {
+  cache.clear();
+}

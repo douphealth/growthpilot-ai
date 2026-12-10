@@ -1,0 +1,446 @@
+import express from 'express';
+import { q, now, parseJson } from '../db.js';
+import { config } from '../config.js';
+import { getSettings, updateSettings, isKilled } from '../settings.js';
+import { randomToken } from '../lib/crypto.js';
+import { bus, logger, emit } from '../lib/log.js';
+import { enqueue, queueStats, retryJob, cancelJob } from '../jobs/queue.js';
+import { connectorCatalog, CONNECTORS } from '../connectors/index.js';
+import { listIntegrations, saveIntegration, deleteIntegration, loadIntegration, setIntegrationStatus, mergeSecret } from '../integrations.js';
+import { addSites, latestAnalysis } from '../engine/analyze.js';
+import { recheckContent, specFor, createManualContent } from '../engine/content.js';
+import { createAction, approveAction, rejectAction, completeManual, getAction } from '../engine/actions.js';
+import { setAutopilot } from '../engine/autopilot.js';
+import { visibilitySummary } from '../engine/visibility.js';
+import { spentTodayUsd, llmAvailable } from '../llm/index.js';
+import { adminExists, setupAdmin, login, logout, isAuthenticated, requireAuth, changePassword } from './auth.js';
+
+const h = (fn) => async (req, res) => {
+  try {
+    const out = await fn(req, res);
+    if (!res.headersSent) res.json(out ?? { ok: true });
+  } catch (err) {
+    const status = err.status || (err.permanent ? 400 : 500);
+    if (status >= 500) logger('api').error(`${req.method} ${req.path}: ${err.message}`);
+    if (!res.headersSent) res.status(status).json({ error: err.message });
+  }
+};
+const bad = (msg, status = 400) => Object.assign(new Error(msg), { status });
+const id = (req, k = 'id') => {
+  const n = Number(req.params[k]);
+  if (!Number.isInteger(n) || n <= 0) throw bad('Invalid id');
+  return n;
+};
+const mustSite = (siteId) => {
+  const s = q.get('SELECT * FROM sites WHERE id = ?', siteId);
+  if (!s) throw bad('Site not found', 404);
+  return s;
+};
+const siteOut = (s) => ({ ...s, autopilot: Boolean(s.autopilot), autopilot_state: parseJson(s.autopilot_state, {}), brand_terms: parseJson(s.brand_terms, []), insights: parseJson(s.insights, []) });
+const oppOut = (o) => ({ ...o, details: parseJson(o.details, {}), signals: parseJson(o.signals, {}), compliance: parseJson(o.compliance, {}), score_breakdown: parseJson(o.score_breakdown, {}) });
+const contentOut = (c) => ({ ...c, meta: parseJson(c.meta, {}), quality: parseJson(c.quality, {}) });
+const actionOut = (a) => ({ ...a, result: parseJson(a.result, {}) });
+
+export function apiRouter() {
+  const r = express.Router();
+  r.use(express.json({ limit: '1mb' }));
+
+  // ---------- public
+  r.get('/auth/status', h((req) => ({ setup_required: !adminExists(), authenticated: isAuthenticated(req) })));
+  r.post('/auth/setup', h((req, res) => {
+    if (req.headers['x-gp-csrf'] !== '1') throw bad('Missing CSRF header', 403);
+    setupAdmin(req.body?.password);
+    login(req, res, req.body.password);
+    return { ok: true };
+  }));
+  r.post('/auth/login', h((req, res) => {
+    if (req.headers['x-gp-csrf'] !== '1') throw bad('Missing CSRF header', 403);
+    login(req, res, req.body?.password);
+    return { ok: true };
+  }));
+  r.post('/auth/logout', h((req, res) => logout(req, res)));
+
+  // Google redirects here; the state token (single use, 15 min) binds the callback to our request.
+  r.get('/oauth/google/callback', async (req, res) => {
+    const back = (msg, ok) => res.redirect(`/#/integrations?oauth=${ok ? 'ok' : 'error'}&msg=${encodeURIComponent(msg)}`);
+    try {
+      const st = q.get('SELECT * FROM oauth_states WHERE state = ?', String(req.query.state || ''));
+      q.run('DELETE FROM oauth_states WHERE state = ? OR created_at < ?', String(req.query.state || ''), new Date(Date.now() - 15 * 60_000).toISOString());
+      if (!st || st.created_at < new Date(Date.now() - 15 * 60_000).toISOString()) return back('OAuth state invalid or expired — try again', false);
+      if (req.query.error) return back(`Google returned: ${req.query.error}`, false);
+      const integ = loadIntegration('google', st.integration_id);
+      const tokens = await CONNECTORS.google.exchangeCode(integ.config, String(req.query.code || ''));
+      mergeSecret(st.integration_id, tokens);
+      setIntegrationStatus(st.integration_id, 'ok');
+      logger('integrations').info('Google account connected (read-only Search Console + Analytics)');
+      return back('Google connected', true);
+    } catch (err) {
+      logger('integrations').error(`Google OAuth failed: ${err.message}`);
+      return back(err.message, false);
+    }
+  });
+
+  r.use(requireAuth);
+
+  r.post('/auth/password', h((req) => changePassword(req.body?.current, req.body?.next)));
+
+  // ---------- live events (SSE)
+  r.get('/events', (req, res) => {
+    res.writeHead(200, { 'content-type': 'text/event-stream', 'cache-control': 'no-cache, no-transform', connection: 'keep-alive', 'x-accel-buffering': 'no' });
+    res.write(`event: hello\ndata: ${JSON.stringify({ kill_switch: isKilled() })}\n\n`);
+    const onEvent = (e) => res.write(`event: ${e.type}\ndata: ${JSON.stringify(e.payload)}\n\n`);
+    bus.on('event', onEvent);
+    const ping = setInterval(() => res.write(': ping\n\n'), 25000);
+    req.on('close', () => {
+      clearInterval(ping);
+      bus.off('event', onEvent);
+    });
+  });
+
+  // ---------- overview
+  r.get('/overview', h(() => {
+    const since30 = new Date(Date.now() - 30 * 86400_000).toISOString();
+    const count = (sql, ...p) => q.get(sql, ...p).n;
+    const actionsByStatus = Object.fromEntries(q.all('SELECT status, COUNT(*) AS n FROM actions WHERE created_at > ? GROUP BY status', since30).map((x) => [x.status, x.n]));
+    const daily = q.all(
+      `SELECT substr(updated_at, 1, 10) AS date, SUM(status IN ('published', 'verified')) AS live, SUM(status = 'submitted') AS submitted, SUM(status = 'failed') AS failed
+       FROM actions WHERE updated_at > ? GROUP BY date ORDER BY date`, since30,
+    );
+    const s = getSettings();
+    return {
+      kill_switch: isKilled(),
+      llm_configured: llmAvailable(),
+      sites: count('SELECT COUNT(*) AS n FROM sites'),
+      autopilot_on: count('SELECT COUNT(*) AS n FROM sites WHERE autopilot = 1'),
+      opportunities_open: count(`SELECT COUNT(*) AS n FROM opportunities WHERE status = 'new'`),
+      approvals_pending: count(`SELECT COUNT(*) AS n FROM actions WHERE status = 'pending_approval'`),
+      manual_pending: count(`SELECT COUNT(*) AS n FROM actions WHERE status = 'manual_todo'`),
+      needs_review: count(`SELECT COUNT(*) AS n FROM actions WHERE status = 'needs_review'`),
+      actions_30d: actionsByStatus,
+      backlinks_live: count(`SELECT COUNT(*) AS n FROM backlinks WHERE status = 'live'`),
+      mentions_30d: count(`SELECT COUNT(*) AS n FROM mentions WHERE kind != 'competitor' AND found_at > ?`, since30),
+      llm: { spent_today: spentTodayUsd(), budget: s.budgets.llm_daily_usd },
+      queue: queueStats(),
+      integrations_ok: count(`SELECT COUNT(*) AS n FROM integrations WHERE status = 'ok'`),
+      daily,
+      recent: q.all(`SELECT * FROM logs WHERE level IN ('info', 'warn', 'error') ORDER BY id DESC LIMIT 25`).map((l) => ({ ...l, data: parseJson(l.data, null) })),
+    };
+  }));
+
+  // ---------- sites
+  r.get('/sites', h(() => q.all(`
+    SELECT s.*,
+      (SELECT COUNT(*) FROM opportunities o WHERE o.site_id = s.id AND o.status = 'new') AS open_opportunities,
+      (SELECT COUNT(*) FROM actions a WHERE a.site_id = s.id AND a.status IN ('published', 'verified')) AS live_actions,
+      (SELECT COUNT(*) FROM actions a WHERE a.site_id = s.id AND a.status = 'pending_approval') AS pending_approvals,
+      (SELECT COUNT(*) FROM backlinks b WHERE b.site_id = s.id AND b.status = 'live') AS backlinks
+    FROM sites s ORDER BY s.id DESC`).map(siteOut)));
+
+  r.post('/sites', h((req) => {
+    const raw = Array.isArray(req.body?.urls) ? req.body.urls : String(req.body?.urls || req.body?.url || '').split(/[\s,]+/);
+    const urls = raw.map((u) => String(u).trim()).filter(Boolean);
+    if (!urls.length) throw bad('Provide at least one URL');
+    if (urls.length > 200) throw bad('At most 200 URLs per request');
+    const results = addSites(urls);
+    for (const x of results) if (x.created) enqueue('analyze_site', { siteId: x.id }, { dedupeKey: `analyze:${x.id}`, siteId: x.id, priority: 5, maxAttempts: 3 });
+    if (req.body?.autopilot) for (const x of results) if (x.id) setAutopilot(x.id, true);
+    return results;
+  }));
+
+  r.get('/sites/:id', h((req) => {
+    const site = mustSite(id(req));
+    return {
+      site: siteOut(site),
+      analysis: latestAnalysis(site.id),
+      competitors: q.all('SELECT * FROM competitors WHERE site_id = ? ORDER BY id', site.id),
+      channel_stats: q.all('SELECT * FROM channel_stats WHERE site_id = ? ORDER BY historical DESC', site.id),
+      counts: {
+        opportunities: Object.fromEntries(q.all('SELECT status, COUNT(*) AS n FROM opportunities WHERE site_id = ? GROUP BY status', site.id).map((x) => [x.status, x.n])),
+        actions: Object.fromEntries(q.all('SELECT status, COUNT(*) AS n FROM actions WHERE site_id = ? GROUP BY status', site.id).map((x) => [x.status, x.n])),
+      },
+      jobs: q.all(`SELECT id, type, status, run_at, attempts, last_error FROM jobs WHERE site_id = ? AND status IN ('queued', 'running') ORDER BY run_at LIMIT 20`, site.id),
+    };
+  }));
+
+  r.patch('/sites/:id', h((req) => {
+    const site = mustSite(id(req));
+    const b = req.body || {};
+    if ('autopilot' in b) setAutopilot(site.id, Boolean(b.autopilot));
+    const fields = {};
+    if ('name' in b) fields.name = String(b.name).slice(0, 200);
+    if ('gsc_property' in b) fields.gsc_property = b.gsc_property || null;
+    if ('ga4_property' in b) {
+      if (b.ga4_property && !/^properties\/\d+$/.test(b.ga4_property)) throw bad('GA4 property must look like properties/123456');
+      fields.ga4_property = b.ga4_property || null;
+    }
+    if ('brand_terms' in b) fields.brand_terms = (Array.isArray(b.brand_terms) ? b.brand_terms : String(b.brand_terms).split(',')).map((x) => String(x).trim()).filter(Boolean).slice(0, 10);
+    const keys = Object.keys(fields);
+    if (keys.length) q.run(`UPDATE sites SET ${keys.map((k) => `${k} = ?`).join(', ')}, updated_at = ? WHERE id = ?`, ...keys.map((k) => fields[k]), now(), site.id);
+    return siteOut(q.get('SELECT * FROM sites WHERE id = ?', site.id));
+  }));
+
+  r.delete('/sites/:id', h((req) => {
+    const site = mustSite(id(req));
+    q.run(`UPDATE jobs SET status = 'cancelled' WHERE site_id = ? AND status = 'queued'`, site.id);
+    q.run('DELETE FROM sites WHERE id = ?', site.id);
+    logger('sites').info(`Site ${site.url} deleted`);
+  }));
+
+  const siteJob = (type, opts = {}) => h((req) => {
+    const site = mustSite(id(req));
+    const job = enqueue(type, { siteId: site.id, ...(opts.payload?.(req) || {}) }, { dedupeKey: `${opts.key || type}:${site.id}`, siteId: site.id, priority: 10, maxAttempts: opts.maxAttempts || 3 });
+    return job;
+  });
+  r.post('/sites/:id/analyze', siteJob('analyze_site', { key: 'analyze' }));
+  r.post('/sites/:id/discover', siteJob('discover'));
+  r.post('/sites/:id/cycle', h((req) => {
+    const site = mustSite(id(req));
+    if (!site.autopilot) throw bad('Enable autopilot first (or use Discover / Generate manually)');
+    return enqueue('autopilot_cycle', { siteId: site.id }, { dedupeKey: `cycle:${site.id}`, siteId: site.id, priority: 10, maxAttempts: 3 });
+  }));
+  r.post('/sites/:id/monitor', siteJob('monitor_site', { key: 'monitor' }));
+  r.post('/sites/:id/visibility', siteJob('visibility_run', { key: 'visibility', maxAttempts: 2 }));
+  r.post('/sites/:id/optimize', siteJob('optimize'));
+
+  // ---------- competitors
+  r.post('/sites/:id/competitors', h((req) => {
+    const site = mustSite(id(req));
+    const domain = String(req.body?.domain || '').toLowerCase().replace(/^https?:\/\//, '').replace(/^www\./, '').replace(/\/.*$/, '');
+    if (!/^[a-z0-9.-]+\.[a-z]{2,}$/.test(domain)) throw bad('Enter a valid domain like example.com');
+    q.run('INSERT INTO competitors (site_id, domain, name, source, created_at) VALUES (?, ?, ?, ?, ?) ON CONFLICT(site_id, domain) DO NOTHING', site.id, domain, req.body?.name || null, 'user', now());
+    return q.all('SELECT * FROM competitors WHERE site_id = ?', site.id);
+  }));
+  r.delete('/competitors/:id', h((req) => q.run('DELETE FROM competitors WHERE id = ?', id(req)) && undefined));
+
+  // ---------- opportunities
+  r.get('/sites/:id/opportunities', h((req) => {
+    const site = mustSite(id(req));
+    const status = req.query.status ? String(req.query.status).split(',') : null;
+    const rows = q.all('SELECT * FROM opportunities WHERE site_id = ? ORDER BY score DESC, id DESC LIMIT 500', site.id);
+    return rows.filter((o) => !status || status.includes(o.status)).filter((o) => !req.query.channel || o.channel === req.query.channel).map(oppOut);
+  }));
+  r.patch('/opportunities/:id', h((req) => {
+    const oid = id(req);
+    const st = req.body?.status;
+    if (!['new', 'dismissed'].includes(st)) throw bad('Status must be new or dismissed');
+    q.run('UPDATE opportunities SET status = ?, status_reason = ?, updated_at = ? WHERE id = ?', st, st === 'dismissed' ? 'Dismissed by user' : null, now(), oid);
+    return oppOut(q.get('SELECT * FROM opportunities WHERE id = ?', oid));
+  }));
+  r.post('/opportunities/:id/generate', h((req) => {
+    const o = q.get('SELECT * FROM opportunities WHERE id = ?', id(req));
+    if (!o) throw bad('Opportunity not found', 404);
+    if (!llmAvailable()) throw bad('AI writing needs Anthropic — connect it on the Integrations page, or use Write to write this yourself');
+    return enqueue('generate_content', { opportunityId: o.id }, { dedupeKey: `gen:${o.id}`, siteId: o.site_id, priority: 10, maxAttempts: 2 });
+  }));
+
+  r.post('/opportunities/:id/content', h((req) => {
+    const cid = createManualContent(id(req), { title: req.body?.title, body: req.body?.body });
+    return contentOut(q.get('SELECT * FROM contents WHERE id = ?', cid));
+  }));
+
+  // ---------- content
+  r.get('/sites/:id/contents', h((req) => {
+    const site = mustSite(id(req));
+    return q.all(`SELECT c.*, o.title AS opportunity_title, o.url AS opportunity_url, o.kind AS opportunity_kind, o.target AS opportunity_target
+      FROM contents c LEFT JOIN opportunities o ON o.id = c.opportunity_id WHERE c.site_id = ? ORDER BY c.id DESC LIMIT 300`, site.id).map(contentOut);
+  }));
+  r.patch('/contents/:id', h((req) => {
+    const cid = id(req);
+    const c = q.get('SELECT * FROM contents WHERE id = ?', cid);
+    if (!c) throw bad('Content not found', 404);
+    if (['used'].includes(c.status)) throw bad('Content already used — it cannot be edited');
+    const b = req.body || {};
+    if ('body' in b || 'title' in b) {
+      q.run('UPDATE contents SET body = COALESCE(?, body), title = COALESCE(?, title), updated_at = ? WHERE id = ?', b.body ?? null, b.title ?? null, now(), cid);
+      const quality = recheckContent(cid);
+      const status = quality.passed ? (c.status === 'blocked' ? 'draft' : c.status) : 'blocked';
+      q.run('UPDATE contents SET quality = ?, status = ? WHERE id = ?', quality, status, cid);
+    }
+    if (b.status === 'rejected') q.run(`UPDATE contents SET status = 'rejected', updated_at = ? WHERE id = ?`, now(), cid);
+    return contentOut(q.get('SELECT * FROM contents WHERE id = ?', cid));
+  }));
+  r.post('/contents/:id/action', h((req) => {
+    const actionId = createAction(id(req), { createdBy: 'user' });
+    return actionOut(getAction(actionId));
+  }));
+
+  // ---------- actions & approvals
+  r.get('/actions', h((req) => {
+    const where = [];
+    const params = [];
+    if (req.query.site_id) {
+      where.push('a.site_id = ?');
+      params.push(Number(req.query.site_id));
+    }
+    if (req.query.status) {
+      const sts = String(req.query.status).split(',');
+      where.push(`a.status IN (${sts.map(() => '?').join(',')})`);
+      params.push(...sts);
+    }
+    return q.all(`SELECT a.*, c.title AS content_title, c.body AS content_body, c.link_url, c.quality AS content_quality, c.meta AS content_meta, c.format,
+        o.title AS opportunity_title, o.url AS opportunity_url, o.target, o.kind, o.compliance, o.score, s.url AS site_url, s.name AS site_name
+      FROM actions a LEFT JOIN contents c ON c.id = a.content_id LEFT JOIN opportunities o ON o.id = a.opportunity_id JOIN sites s ON s.id = a.site_id
+      ${where.length ? `WHERE ${where.join(' AND ')}` : ''} ORDER BY a.updated_at DESC LIMIT 300`, ...params)
+      .map((a) => ({ ...actionOut(a), content_quality: parseJson(a.content_quality, {}), content_meta: parseJson(a.content_meta, {}), compliance: parseJson(a.compliance, {}), spec: specFor(a.channel, a.kind)?.label }));
+  }));
+  r.post('/actions/:id/approve', h((req) => approveAction(id(req), { body: req.body?.body, title: req.body?.title })));
+  r.post('/actions/:id/reject', h((req) => rejectAction(id(req), req.body?.reason || 'Rejected by reviewer')));
+  r.post('/actions/:id/complete', h((req) => completeManual(id(req), req.body?.url)));
+  r.post('/actions/:id/retry', h((req) => {
+    const a = getAction(id(req));
+    if (!a || !['failed', 'needs_review'].includes(a.status)) throw bad('Only failed or needs-review actions can be retried');
+    if (a.connector === 'manual') throw bad('Manual actions are completed by hand');
+    q.run(`UPDATE actions SET status = 'approved', last_error = NULL, updated_at = ? WHERE id = ?`, now(), a.id);
+    logger('actions', { siteId: a.site_id, actionId: a.id }).info(`Action #${a.id} retry requested by user (user confirmed no duplicate exists)`);
+    return enqueue('execute_action', { actionId: a.id }, { dedupeKey: `exec:${a.id}`, siteId: a.site_id, priority: 10, maxAttempts: 4 });
+  }));
+  r.post('/actions/:id/verify', h((req) => {
+    const a = getAction(id(req));
+    if (!a) throw bad('Action not found', 404);
+    return enqueue('verify_action', { actionId: a.id }, { dedupeKey: `verify:${a.id}`, siteId: a.site_id, priority: 10 });
+  }));
+
+  // ---------- performance
+  r.get('/sites/:id/performance', h((req) => {
+    const site = mustSite(id(req));
+    const since = new Date(Date.now() - 90 * 86400_000).toISOString().slice(0, 10);
+    const series = q.all(`SELECT source, metric, date, SUM(value) AS value FROM metrics WHERE site_id = ? AND date >= ? AND dim = '' AND source IN ('gsc', 'ga4', 'internal') GROUP BY source, metric, date ORDER BY date`, site.id, since);
+    const attribution = q.all(`SELECT dim, metric, SUM(value) AS value FROM metrics WHERE site_id = ? AND source = 'ga4_utm' AND date >= ? GROUP BY dim, metric`, site.id, since);
+    const referrals = q.all(`SELECT dim AS source, SUM(value) AS sessions FROM metrics WHERE site_id = ? AND source = 'ga4_referral' AND date >= ? GROUP BY dim ORDER BY sessions DESC LIMIT 25`, site.id, since);
+    return {
+      series,
+      attribution,
+      referrals,
+      channel_stats: q.all('SELECT * FROM channel_stats WHERE site_id = ? ORDER BY historical DESC', site.id),
+      insights: parseJson(site.insights, []),
+      ga4_property: site.ga4_property,
+      gsc_property: site.gsc_property,
+    };
+  }));
+  r.patch('/sites/:id/channels/:channel', h((req) => {
+    const site = mustSite(id(req));
+    const paused = req.body?.paused ? 1 : 0;
+    q.run(`INSERT INTO channel_stats (site_id, channel, paused, pause_reason, manual_override, updated_at) VALUES (?, ?, ?, ?, 1, ?)
+      ON CONFLICT(site_id, channel) DO UPDATE SET paused = excluded.paused, pause_reason = excluded.pause_reason, manual_override = 1, updated_at = excluded.updated_at`,
+    site.id, req.params.channel, paused, paused ? 'Paused by user' : null, now());
+  }));
+
+  r.get('/sites/:id/backlinks', h((req) => q.all('SELECT * FROM backlinks WHERE site_id = ? ORDER BY last_checked DESC', mustSite(id(req)).id)));
+  r.get('/sites/:id/mentions', h((req) => q.all('SELECT * FROM mentions WHERE site_id = ? ORDER BY COALESCE(published_at, found_at) DESC LIMIT 300', mustSite(id(req)).id).map((m) => ({ ...m, engagement: parseJson(m.engagement, {}) }))));
+
+  // ---------- AI visibility
+  r.get('/sites/:id/visibility', h((req) => {
+    const site = mustSite(id(req));
+    return { prompts: q.all('SELECT * FROM visibility_prompts WHERE site_id = ? ORDER BY id', site.id), ...visibilitySummary(site.id) };
+  }));
+  r.post('/sites/:id/visibility/prompts', h((req) => {
+    const site = mustSite(id(req));
+    const p = String(req.body?.prompt || '').trim();
+    if (p.length < 8 || p.length > 500) throw bad('Prompt must be 8–500 characters');
+    q.run('INSERT INTO visibility_prompts (site_id, prompt, created_at) VALUES (?, ?, ?) ON CONFLICT(site_id, prompt) DO UPDATE SET active = 1', site.id, p, now());
+  }));
+  r.patch('/visibility/prompts/:id', h((req) => q.run('UPDATE visibility_prompts SET active = ? WHERE id = ?', req.body?.active ? 1 : 0, id(req)) && undefined));
+  r.delete('/visibility/prompts/:id', h((req) => q.run('DELETE FROM visibility_prompts WHERE id = ?', id(req)) && undefined));
+  r.get('/visibility/runs/:id', h((req) => {
+    const run = q.get('SELECT * FROM visibility_runs WHERE id = ?', id(req));
+    if (!run) throw bad('Run not found', 404);
+    return { ...run, params: parseJson(run.params, {}), responses: parseJson(run.responses, []), competitor_hits: parseJson(run.competitor_hits, {}), cited_domains: parseJson(run.cited_domains, {}) };
+  }));
+
+  // ---------- integrations
+  r.get('/integrations', h(() => ({
+    catalog: connectorCatalog(),
+    configured: listIntegrations(),
+    env: Object.fromEntries(['anthropic', 'openai', 'perplexity', 'brave', 'github'].map((c) => [c, loadIntegration(c)?.status === 'env'])),
+    google_redirect_uri: `${config.publicUrl}/api/oauth/google/callback`,
+  })));
+  r.post('/integrations', h((req) => {
+    const b = req.body || {};
+    const def = CONNECTORS[b.connector];
+    if (!def) throw bad('Unknown connector');
+    const values = { ...(b.values || {}) };
+    for (const f of def.fields) if (f.generate === 'hex32' && !values[f.key] && !b.id) values[f.key] = randomToken(24).replace(/[^a-zA-Z0-9]/g, '').slice(0, 32);
+    const iid = saveIntegration({ id: b.id, connector: b.connector, label: b.label, values });
+    logger('integrations').info(`${def.name} integration ${b.id ? 'updated' : 'added'}`);
+    return { id: iid };
+  }));
+  r.delete('/integrations/:id', h((req) => deleteIntegration(id(req))));
+  r.post('/integrations/:id/test', h(async (req) => {
+    const row = q.get('SELECT connector FROM integrations WHERE id = ?', id(req));
+    if (!row) throw bad('Integration not found', 404);
+    const integ = loadIntegration(row.connector, id(req));
+    try {
+      const detail = await CONNECTORS[row.connector].test(integ.config, integ);
+      setIntegrationStatus(integ.id, 'ok');
+      return { ok: true, detail };
+    } catch (err) {
+      setIntegrationStatus(integ.id, 'error', err.message);
+      return { ok: false, detail: err.message };
+    }
+  }));
+  r.post('/integrations/:id/oauth', h((req) => {
+    const integ = loadIntegration('google', id(req));
+    if (!integ) throw bad('Google integration not found', 404);
+    const state = randomToken(24);
+    q.run('INSERT INTO oauth_states (state, connector, integration_id, created_at) VALUES (?, ?, ?, ?)', state, 'google', integ.id, now());
+    return { url: CONNECTORS.google.authUrl(integ.config, state) };
+  }));
+  r.get('/google/properties', h(async () => {
+    const integ = loadIntegration('google');
+    if (!integ?.config?.refreshToken) return { connected: false, gsc: [], ga4: [] };
+    const [gsc, ga4] = await Promise.all([CONNECTORS.google.listGscSites(integ), CONNECTORS.google.listGa4Properties(integ)]);
+    return { connected: true, gsc, ga4 };
+  }));
+
+  // ---------- settings & controls
+  r.get('/settings', h(() => getSettings()));
+  r.put('/settings', h((req) => {
+    const patch = req.body || {};
+    delete patch.kill_switch;
+    const out = updateSettings(patch);
+    logger('settings').info(`Settings updated: ${Object.keys(patch).join(', ')}`);
+    return out;
+  }));
+  r.post('/kill-switch', h((req) => {
+    const on = Boolean(req.body?.on);
+    updateSettings({ kill_switch: on });
+    if (on) bus.emit('kill');
+    emit('kill_switch', { on });
+    logger('controls')[on ? 'warn' : 'info'](on ? 'EMERGENCY STOP activated — all jobs halted, in-flight work aborted' : 'Emergency stop released — processing resumed');
+    return { kill_switch: on };
+  }));
+
+  // ---------- operations
+  r.get('/jobs', h((req) => {
+    const st = req.query.status ? String(req.query.status).split(',') : ['queued', 'running', 'dead'];
+    return { stats: queueStats(), jobs: q.all(`SELECT * FROM jobs WHERE status IN (${st.map(() => '?').join(',')}) ORDER BY id DESC LIMIT 200`, ...st).map((j) => ({ ...j, payload: parseJson(j.payload, {}), result: parseJson(j.result, null) })) };
+  }));
+  r.post('/jobs/:id/retry', h((req) => retryJob(id(req))));
+  r.post('/jobs/:id/cancel', h((req) => cancelJob(id(req))));
+  r.get('/logs', h((req) => {
+    const where = [];
+    const params = [];
+    if (req.query.level) {
+      const lv = String(req.query.level).split(',');
+      where.push(`level IN (${lv.map(() => '?').join(',')})`);
+      params.push(...lv);
+    }
+    if (req.query.site_id) {
+      where.push('site_id = ?');
+      params.push(Number(req.query.site_id));
+    }
+    if (req.query.q) {
+      where.push('(message LIKE ? OR scope LIKE ?)');
+      params.push(`%${req.query.q}%`, `%${req.query.q}%`);
+    }
+    if (req.query.before) {
+      where.push('id < ?');
+      params.push(Number(req.query.before));
+    }
+    return q.all(`SELECT * FROM logs ${where.length ? `WHERE ${where.join(' AND ')}` : ''} ORDER BY id DESC LIMIT 200`, ...params).map((l) => ({ ...l, data: parseJson(l.data, null) }));
+  }));
+  r.get('/usage', h(() => q.all(`SELECT substr(ts, 1, 10) AS date, provider, model, purpose, SUM(input_tokens) AS input_tokens, SUM(output_tokens) AS output_tokens, SUM(cost_usd) AS cost_usd FROM llm_usage WHERE ts > ? GROUP BY date, provider, model, purpose ORDER BY date DESC`, new Date(Date.now() - 30 * 86400_000).toISOString())));
+
+  r.use((req, res) => res.status(404).json({ error: 'Not found' }));
+  return r;
+}

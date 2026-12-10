@@ -1,0 +1,172 @@
+import { useMemo, useState } from 'react';
+import { api, useApi } from '../api.js';
+import { Button, Card, Badge, Select, Input, Spinner, Stat, StatusBadge, Tabs, timeAgo, fmt, usd, cx, useAction } from '../components/ui.jsx';
+import { BarChart } from '../components/charts.jsx';
+
+const LEVEL_TONE = { debug: 'gray', info: 'blue', warn: 'amber', error: 'red' };
+
+function JobsView() {
+  const [status, setStatus] = useState('queued,running,dead');
+  const { data, loading, reload } = useApi(`/jobs?status=${status}`, { live: ['job'] });
+  const [busy, run] = useAction();
+  const [open, setOpen] = useState(null);
+  const st = data?.stats || {};
+  return (
+    <div className="space-y-4">
+      <div className="grid grid-cols-2 gap-3 md:grid-cols-4">
+        <Stat label="Queued" value={fmt(st.queued || 0)} />
+        <Stat label="Running" value={fmt(st.running || 0)} />
+        <Stat label="Dead (retries exhausted)" value={fmt(st.dead || 0)} tone={st.dead ? 'red' : undefined} />
+        <Stat label="Completed (30 days)" value={fmt(st.done || 0)} />
+      </div>
+      <Select value={status} onChange={(e) => setStatus(e.target.value)} className="h-9 w-auto py-1">
+        <option value="queued,running,dead">Active & dead</option>
+        <option value="queued">Queued</option>
+        <option value="running">Running</option>
+        <option value="dead">Dead</option>
+        <option value="done">Done</option>
+        <option value="cancelled">Cancelled</option>
+      </Select>
+      {loading && !data ? <div className="flex justify-center py-10"><Spinner /></div> : (
+        <Card pad={false}>
+          {!data.jobs.length ? <p className="p-5 text-sm text-zinc-500">No jobs in this state.</p> : (
+            <div className="overflow-x-auto scroll-thin">
+              <table className="w-full text-sm">
+                <thead className="border-b border-zinc-100 text-left text-xs text-zinc-500"><tr>{['#', 'Type', 'Site', 'Status', 'Attempts', 'Run at', 'Error', ''].map((h) => <th key={h} className="px-3 py-2 font-medium">{h}</th>)}</tr></thead>
+                <tbody className="divide-y divide-zinc-100">
+                  {data.jobs.map((j) => (
+                    <tr key={j.id} className="align-top">
+                      <td className="tnum px-3 py-2 text-zinc-400">{j.id}</td>
+                      <td className="px-3 py-2 font-medium"><button className="hover:underline" onClick={() => setOpen(open === j.id ? null : j.id)}>{j.type}</button>{open === j.id && <pre className="mt-1 max-w-md whitespace-pre-wrap break-all rounded bg-zinc-50 p-2 text-[11px] font-normal text-zinc-600">{JSON.stringify({ payload: j.payload, result: j.result }, null, 2)}</pre>}</td>
+                      <td className="px-3 py-2">{j.site_id ? <a className="text-[#1b64be] hover:underline" href={`#/sites/${j.site_id}`}>#{j.site_id}</a> : '—'}</td>
+                      <td className="px-3 py-2"><StatusBadge status={j.status} /></td>
+                      <td className="tnum px-3 py-2">{j.attempts}/{j.max_attempts}</td>
+                      <td className="whitespace-nowrap px-3 py-2 text-xs text-zinc-500">{timeAgo(j.run_at)}</td>
+                      <td className="max-w-xs px-3 py-2 text-xs text-[#b92e2f]">{j.last_error}</td>
+                      <td className="whitespace-nowrap px-3 py-2 text-right">
+                        {['dead', 'cancelled'].includes(j.status) && <Button size="sm" loading={busy === `r${j.id}`} onClick={() => run(`r${j.id}`, () => api(`/jobs/${j.id}/retry`, { method: 'POST' }).then(reload), 'Job re-queued')}>Retry</Button>}
+                        {j.status === 'queued' && <Button size="sm" variant="ghost" loading={busy === `c${j.id}`} onClick={() => run(`c${j.id}`, () => api(`/jobs/${j.id}/cancel`, { method: 'POST' }).then(reload), 'Job cancelled')}>Cancel</Button>}
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          )}
+        </Card>
+      )}
+    </div>
+  );
+}
+
+function LogsView() {
+  const [level, setLevel] = useState('info,warn,error');
+  const [text, setText] = useState('');
+  const [query, setQuery] = useState('');
+  const [older, setOlder] = useState([]);
+  const path = `/logs?level=${level}${query ? `&q=${encodeURIComponent(query)}` : ''}`;
+  const { data, loading } = useApi(path, { live: ['log', 'action', 'job'] });
+  const [more, setMore] = useState(false);
+  const rows = [...(data || []), ...older];
+  const loadMore = async () => {
+    setMore(true);
+    try {
+      const last = rows.at(-1);
+      setOlder([...older, ...(await api(`${path}&before=${last.id}`))]);
+    } finally {
+      setMore(false);
+    }
+  };
+  return (
+    <div className="space-y-4">
+      <form className="flex flex-wrap gap-2" onSubmit={(e) => { e.preventDefault(); setOlder([]); setQuery(text); }}>
+        <Select value={level} onChange={(e) => { setOlder([]); setLevel(e.target.value); }} className="h-9 w-auto py-1">
+          <option value="info,warn,error">Info and above</option>
+          <option value="warn,error">Warnings and errors</option>
+          <option value="error">Errors only</option>
+          <option value="debug,info,warn,error">Everything (debug)</option>
+        </Select>
+        <Input className="h-9 max-w-xs py-1" placeholder="Search messages…" value={text} onChange={(e) => setText(e.target.value)} />
+        <Button type="submit">Search</Button>
+      </form>
+      {loading && !data ? <div className="flex justify-center py-10"><Spinner /></div> : (
+        <Card pad={false}>
+          {!rows.length ? <p className="p-5 text-sm text-zinc-500">No log entries match.</p> : (
+            <ul className="divide-y divide-zinc-100 font-mono text-[12px]">
+              {rows.map((l) => (
+                <li key={l.id} className="flex flex-wrap items-start gap-x-3 gap-y-1 px-4 py-2">
+                  <span className="w-36 shrink-0 text-zinc-400" title={l.ts}>{new Date(l.ts).toLocaleString()}</span>
+                  <Badge tone={LEVEL_TONE[l.level]} className="w-12 justify-center">{l.level}</Badge>
+                  <span className="w-24 shrink-0 truncate text-zinc-500">{l.scope}</span>
+                  <span className={cx('min-w-0 flex-1 break-words font-sans text-[13px]', l.level === 'error' ? 'text-[#b92e2f]' : 'text-zinc-800')}>
+                    {l.message}
+                    {(l.site_id || l.action_id || l.job_id) && <span className="ml-2 text-[11px] text-zinc-400">{[l.site_id && `site ${l.site_id}`, l.action_id && `action ${l.action_id}`, l.job_id && `job ${l.job_id}`].filter(Boolean).join(' · ')}</span>}
+                  </span>
+                </li>
+              ))}
+            </ul>
+          )}
+          {rows.length >= 200 && <div className="border-t border-zinc-100 p-3 text-center"><Button size="sm" loading={more} onClick={loadMore}>Load older</Button></div>}
+        </Card>
+      )}
+    </div>
+  );
+}
+
+function UsageView() {
+  const { data, loading } = useApi('/usage', { live: [] });
+  const daily = useMemo(() => {
+    const by = {};
+    for (const r of data || []) by[r.date] = (by[r.date] || 0) + r.cost_usd;
+    const out = [];
+    for (let i = 29; i >= 0; i--) {
+      const d = new Date(Date.now() - i * 86400_000).toISOString().slice(0, 10);
+      out.push({ x: d.slice(5), y: by[d] || 0 });
+    }
+    return out;
+  }, [data]);
+  const byPurpose = useMemo(() => {
+    const by = {};
+    for (const r of data || []) {
+      const k = `${r.purpose}|${r.model}`;
+      by[k] = by[k] || { purpose: r.purpose, model: r.model, input: 0, output: 0, cost: 0 };
+      by[k].input += r.input_tokens;
+      by[k].output += r.output_tokens;
+      by[k].cost += r.cost_usd;
+    }
+    return Object.values(by).sort((a, b) => b.cost - a.cost);
+  }, [data]);
+  if (loading && !data) return <div className="flex justify-center py-10"><Spinner /></div>;
+  const total = byPurpose.reduce((a, b) => a + b.cost, 0);
+  return (
+    <div className="space-y-4">
+      <Card><BarChart title={`AI spend per day — ${usd(total)} over 30 days`} data={daily} label="Spend" yFormat={(v) => `$${v.toFixed(2)}`} caption="Metered from token counts reported by each API and the prices in Settings." /></Card>
+      <Card title="By purpose and model" pad={false}>
+        {!byPurpose.length ? <p className="p-5 text-sm text-zinc-500">No AI usage recorded yet.</p> : (
+          <table className="w-full text-sm">
+            <thead className="border-b border-zinc-100 text-left text-xs text-zinc-500"><tr>{['Purpose', 'Model', 'Input tokens', 'Output tokens', 'Cost'].map((h) => <th key={h} className="px-4 py-2 font-medium">{h}</th>)}</tr></thead>
+            <tbody className="divide-y divide-zinc-100">
+              {byPurpose.map((r) => <tr key={`${r.purpose}|${r.model}`}><td className="px-4 py-2">{r.purpose}</td><td className="px-4 py-2 text-zinc-600">{r.model}</td><td className="tnum px-4 py-2">{fmt(r.input)}</td><td className="tnum px-4 py-2">{fmt(r.output)}</td><td className="tnum px-4 py-2">{usd(r.cost)}</td></tr>)}
+            </tbody>
+          </table>
+        )}
+      </Card>
+    </div>
+  );
+}
+
+export default function Operations() {
+  const [tab, setTab] = useState('jobs');
+  return (
+    <div className="mx-auto max-w-6xl space-y-5">
+      <div>
+        <h1 className="text-xl font-semibold tracking-tight">Operations</h1>
+        <p className="text-sm text-zinc-500">Background jobs, the execution log and AI spend.</p>
+      </div>
+      <Tabs tabs={[{ id: 'jobs', label: 'Jobs' }, { id: 'logs', label: 'Activity log' }, { id: 'usage', label: 'AI usage' }]} active={tab} onChange={setTab} />
+      {tab === 'jobs' && <JobsView />}
+      {tab === 'logs' && <LogsView />}
+      {tab === 'usage' && <UsageView />}
+    </div>
+  );
+}

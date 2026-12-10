@@ -1,0 +1,31 @@
+import path from 'node:path';
+
+const root = path.resolve(import.meta.dirname, '..');
+const port = Number(process.env.PORT || 8787);
+
+export const config = {
+  root,
+  port,
+  host: process.env.HOST || '127.0.0.1',
+  dataDir: process.env.GP_DATA_DIR || path.join(root, 'data'),
+  publicUrl: (process.env.GP_PUBLIC_URL || `http://localhost:${port}`).replace(/\/$/, ''),
+  workerConcurrency: Number(process.env.GP_WORKER_CONCURRENCY || 3),
+  workerEnabled: process.env.GP_WORKER !== 'off',
+  // Allow fetching private/loopback addresses (only for local testing fixtures).
+  allowPrivateFetch: process.env.GP_ALLOW_PRIVATE_FETCH === '1',
+  // Base URL overrides exist only so tests can point connectors at local mock servers.
+  apiBase: {
+    devto: process.env.GP_DEVTO_API || 'https://dev.to/api',
+    hn: process.env.GP_HN_API || 'https://hn.algolia.com/api/v1',
+    github: process.env.GP_GITHUB_API || 'https://api.github.com',
+    stackexchange: process.env.GP_SE_API || 'https://api.stackexchange.com/2.3',
+    reddit: process.env.GP_REDDIT_API || 'https://oauth.reddit.com',
+    redditPublic: process.env.GP_REDDIT_PUBLIC || 'https://www.reddit.com',
+    brave: process.env.GP_BRAVE_API || 'https://api.search.brave.com/res/v1',
+    hashnode: process.env.GP_HASHNODE_API || 'https://gql.hashnode.com',
+    indexnow: process.env.GP_INDEXNOW_API || 'https://api.indexnow.org',
+  },
+  userAgent: 'GrowthPilotAI/1.0 (self-hosted; policy-aware promotion assistant)',
+  sessionTtlHours: Number(process.env.GP_SESSION_TTL_HOURS || 24 * 7),
+  isTest: process.env.NODE_ENV === 'test',
+};

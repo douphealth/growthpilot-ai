@@ -1,0 +1,16 @@
+@import "tailwindcss";
+
+@theme {
+  --font-sans: "Inter", ui-sans-serif, system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+  --color-series-1: #257de0;
+  --color-series-2: #f47230;
+  --color-good: #0aac23;
+  --color-critical: #dc3c3d;
+}
+
+html, body, #root { height: 100%; }
+body { background: #f6f7f9; color: #191919; font-feature-settings: "tnum" 1; }
+.tnum { font-variant-numeric: tabular-nums; }
+.scroll-thin::-webkit-scrollbar { width: 8px; height: 8px; }
+.scroll-thin::-webkit-scrollbar-thumb { background: #d4d4d8; border-radius: 4px; }
+.prose-pre { white-space: pre-wrap; word-break: break-word; }
