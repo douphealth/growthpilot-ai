@@ -5,7 +5,11 @@
  *   node scripts/smoke.mjs <base-url>                      read-only checks (safe on production)
  *   node scripts/smoke.mjs <base-url> --setup [--token T]  also creates the admin on a FRESH
  *        instance with a random password (written to --password-file, never printed) and runs
- *        an end-to-end flow: secrets, emergency stop, a site analysed by the background worker.
+ *        an end-to-end flow: secrets, emergency stop, a site analysed by the background worker,
+ *        sibling coordination files read from GitHub.
+ *   node scripts/smoke.mjs <base-url> --password-file F    signs in to an instance this script set
+ *        up earlier and runs the same flow (turns the emergency stop on and off; removes the test
+ *        site unless it was already there). Use on staging, not production.
  *
  * Exits non-zero on the first failed check. Prints one line per check.
  */
@@ -79,58 +83,89 @@ await check('API refuses unauthenticated and CSRF-less requests', async () => {
   expect([401, 403].includes((await req('POST', '/api/kill-switch', { body: { on: true }, csrf: false })).status), 'POST without CSRF header must be refused');
 });
 
-if (flag('--setup')) {
-  if (!status?.setup_required) {
-    console.log('skip setup flow: the instance already has an admin');
-  } else {
-    const password = crypto.randomBytes(18).toString('base64url');
-    await check('setup (random admin password)', async () => {
-      if (status.setup_token_required && !opt('--token')) {
-        const r = await req('POST', '/api/auth/setup', { body: { password } });
-        expect(r.status >= 400, 'setup without the token must be refused');
-        throw new Error('this deployment requires --token <setup token>');
-      }
-      if (status.setup_token_required) {
-        const wrong = await req('POST', '/api/auth/setup', { body: { password, setup_token: 'wrong' } });
-        expect(wrong.status === 403, `a wrong setup token must be refused (got ${wrong.status})`);
-      }
-      const r = await req('POST', '/api/auth/setup', { body: { password, setup_token: opt('--token') } });
-      expect(r.status === 200, `setup ${r.status} ${r.text.slice(0, 200)}`);
-      const file = opt('--password-file');
-      if (file) fs.writeFileSync(file, `${base}\n${password}\n`, { mode: 0o600 });
-      return file ? `password saved to ${file}` : 'password discarded';
+async function signedInChecks() {
+  await check('session works', async () => {
+    const r = await req('GET', '/api/overview');
+    expect(r.status === 200, `overview ${r.status}`);
+  });
+  await check('credentials are encrypted and never returned', async () => {
+    const secret = `smoke-${crypto.randomBytes(6).toString('hex')}`;
+    const r = await req('POST', '/api/integrations', { body: { connector: 'brave', label: 'smoke', values: { apiKey: secret } } });
+    expect(r.status === 200, `save ${r.status}`);
+    const list = await req('GET', '/api/integrations');
+    expect(!list.text.includes(secret), 'secret leaked in /api/integrations');
+    expect(list.json.configured.some((i) => i.id === r.json.id && i.secrets_set.includes('apiKey')), 'secret not stored');
+    await req('DELETE', `/api/integrations/${r.json.id}`);
+  });
+  await check('emergency stop on/off', async () => {
+    expect((await req('POST', '/api/kill-switch', { body: { on: true } })).json?.kill_switch === true, 'stop');
+    expect((await req('POST', '/api/kill-switch', { body: { on: false } })).json?.kill_switch === false, 'resume');
+  });
+  const site = opt('--site') || 'https://example.com/';
+  let siteId = null;
+  let existed = false;
+  await check(`background worker analyses ${site}`, async () => {
+    const before = (await req('GET', '/api/sites')).json;
+    existed = JSON.stringify(before || '').includes(new URL(site).hostname);
+    const added = await req('POST', '/api/sites', { body: { urls: [site] } });
+    expect(added.status === 200 && added.json[0]?.id, `add ${added.status} ${added.text.slice(0, 200)}`);
+    siteId = added.json[0].id;
+    for (let i = 0; i < 45; i++) {
+      const s = (await req('GET', `/api/sites/${siteId}`)).json?.site;
+      if (s?.status === 'ready') return `ready after ~${i * 2}s`;
+      if (s?.status === 'error') throw new Error(`analysis failed: ${s.last_error || 'error'}`);
+      await new Promise((r) => setTimeout(r, 2000));
+    }
+    throw new Error('analysis did not finish within 90s');
+  });
+  if (siteId) {
+    await check('sibling coordination files are readable', async () => {
+      const r = await req('GET', `/api/sites/${siteId}/siblings`);
+      expect(r.status === 200 && Array.isArray(r.json?.siblings), `siblings ${r.status}`);
+      if (!r.json.enabled) return 'coordination is off';
+      const unreadable = r.json.siblings.filter((x) => x.state === 'unknown').map((x) => x.repo);
+      expect(!unreadable.length && !r.json.indexnowOwnerUnknown, `unreadable: ${unreadable.join(', ') || 'IndexNow owner list'}`);
+      return r.json.siblings.map((x) => `${x.repo.split('/')[1]}=${x.state}`).join(' ');
     });
-    await check('session works', async () => {
-      const r = await req('GET', '/api/overview');
-      expect(r.status === 200, `overview ${r.status}`);
-    });
-    await check('credentials are encrypted and never returned', async () => {
-      const secret = `smoke-${crypto.randomBytes(6).toString('hex')}`;
-      const r = await req('POST', '/api/integrations', { body: { connector: 'brave', label: 'smoke', values: { apiKey: secret } } });
-      expect(r.status === 200, `save ${r.status}`);
-      const list = await req('GET', '/api/integrations');
-      expect(!list.text.includes(secret), 'secret leaked in /api/integrations');
-      expect(list.json.configured.some((i) => i.id === r.json.id && i.secrets_set.includes('apiKey')), 'secret not stored');
-      await req('DELETE', `/api/integrations/${r.json.id}`);
-    });
-    await check('emergency stop on/off', async () => {
-      expect((await req('POST', '/api/kill-switch', { body: { on: true } })).json?.kill_switch === true, 'stop');
-      expect((await req('POST', '/api/kill-switch', { body: { on: false } })).json?.kill_switch === false, 'resume');
-    });
-    const site = opt('--site') || 'https://example.com/';
-    await check(`background worker analyses ${site}`, async () => {
-      const added = await req('POST', '/api/sites', { body: { urls: [site] } });
-      expect(added.status === 200 && added.json[0]?.id, `add ${added.status} ${added.text.slice(0, 200)}`);
-      const id = added.json[0].id;
-      for (let i = 0; i < 45; i++) {
-        const s = (await req('GET', `/api/sites/${id}`)).json?.site;
-        if (s?.status === 'ready') return `ready after ~${i * 2}s`;
-        if (s?.status === 'error') throw new Error(`analysis failed: ${s.last_error || 'error'}`);
-        await new Promise((r) => setTimeout(r, 2000));
-      }
-      throw new Error('analysis did not finish within 90s');
-    });
+    // Leave an existing instance as it was found.
+    if (!existed) await req('DELETE', `/api/sites/${siteId}`);
   }
+}
+
+if (flag('--setup') && status?.setup_required) {
+  const password = crypto.randomBytes(18).toString('base64url');
+  let ok = false;
+  await check('setup (random admin password)', async () => {
+    if (status.setup_token_required && !opt('--token')) {
+      const r = await req('POST', '/api/auth/setup', { body: { password } });
+      expect(r.status >= 400, 'setup without the token must be refused');
+      throw new Error('this deployment requires --token <setup token>');
+    }
+    if (status.setup_token_required) {
+      const wrong = await req('POST', '/api/auth/setup', { body: { password, setup_token: 'wrong' } });
+      expect(wrong.status === 403, `a wrong setup token must be refused (got ${wrong.status})`);
+    }
+    const r = await req('POST', '/api/auth/setup', { body: { password, setup_token: opt('--token') } });
+    expect(r.status === 200, `setup ${r.status} ${r.text.slice(0, 200)}`);
+    ok = true;
+    const file = opt('--password-file');
+    if (file) fs.writeFileSync(file, `${base}\n${password}\n`, { mode: 0o600 });
+    return file ? `password saved to ${file}` : 'password discarded';
+  });
+  if (ok) await signedInChecks();
+} else if (opt('--password-file') && status && !status.setup_required) {
+  // An instance set up earlier by this script: sign in with the password it saved (never printed).
+  let ok = false;
+  await check('sign in with the saved password', async () => {
+    const [savedBase, password] = fs.readFileSync(opt('--password-file'), 'utf8').split('\n');
+    expect(savedBase === base, `the password file belongs to ${savedBase}, not ${base}`);
+    const r = await req('POST', '/api/auth/login', { body: { password } });
+    expect(r.status === 200, `login ${r.status}`);
+    ok = true;
+  });
+  if (ok) await signedInChecks();
+} else if (flag('--setup')) {
+  console.log('skip setup flow: the instance already has an admin (pass --password-file to sign in)');
 }
 
 console.log(failures ? `\n${failures} check(s) failed` : '\nall checks passed');
