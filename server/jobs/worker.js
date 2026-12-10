@@ -55,11 +55,31 @@ let timer;
 let schedTimer;
 let running = false;
 
-async function runJob(job) {
+// Longest a job may run before it is aborted and retried later. Network calls inside a
+// job have their own timeouts; this bounds the whole job (and keeps Durable Object alarm
+// passes inside their 15-minute wall-clock limit).
+export const JOB_DEADLINE_MS = {
+  default: 10 * 60_000,
+  execute_action: 3 * 60_000,
+  verify_action: 2 * 60_000,
+  analyze_site: 5 * 60_000,
+  visibility_run: 12 * 60_000,
+};
+
+class DeadlineError extends Error {
+  constructor(ms) {
+    super(`Exceeded its ${Math.round(ms / 1000)}s deadline`);
+    this.name = 'DeadlineError';
+  }
+}
+
+async function runJob(job, { hardDeadlineAt = Infinity } = {}) {
   const ac = new AbortController();
   inflight.set(job.id, ac);
   const jlog = logger('worker', { jobId: job.id, siteId: job.site_id });
   const started = Date.now();
+  const limit = Math.max(1000, Math.min(JOB_DEADLINE_MS[job.type] || JOB_DEADLINE_MS.default, hardDeadlineAt - started));
+  const deadline = setTimeout(() => ac.abort(new DeadlineError(limit)), limit);
   try {
     const handler = HANDLERS[job.type];
     if (!handler) throw Object.assign(new Error(`Unknown job type ${job.type}`), { permanent: true });
@@ -70,6 +90,9 @@ async function runJob(job) {
     if (err instanceof DeferError) {
       defer(job, err.untilMs, err.message);
       jlog.info(`Job ${job.type}#${job.id} deferred: ${err.message}`);
+    } else if (ac.signal.reason instanceof DeadlineError) {
+      const dead = fail(job, ac.signal.reason);
+      jlog.warn(`Job ${job.type}#${job.id} ${ac.signal.reason.message}; ${dead ? 'giving up' : 'will retry'}`);
     } else if (err instanceof HaltedError || (ac.signal.aborted && isKilled())) {
       defer(job, Date.now() + 60_000, 'Emergency stop active');
       jlog.warn(`Job ${job.type}#${job.id} halted by emergency stop`);
@@ -83,6 +106,7 @@ async function runJob(job) {
       jlog[dead ? 'error' : 'warn'](`Job ${job.type}#${job.id} ${dead ? 'failed permanently' : 'failed, will retry'}: ${err.message}`);
     }
   } finally {
+    clearTimeout(deadline);
     inflight.delete(job.id);
   }
 }
@@ -145,15 +169,16 @@ export async function stopWorker(timeoutMs = 10000) {
  * schedules due work, then runs jobs at the configured concurrency until none are due
  * or the time budget is spent. Jobs already started are always awaited.
  */
-export async function runSlice({ budgetMs = 10 * 60_000 } = {}) {
+export async function runSlice({ budgetMs = 10 * 60_000, hardLimitMs = 14 * 60_000 } = {}) {
   schedule();
   const deadline = Date.now() + budgetMs;
+  const hardDeadlineAt = Date.now() + hardLimitMs;
   const active = new Set();
   for (;;) {
     while (!isKilled() && Date.now() < deadline && active.size < config.workerConcurrency) {
       const job = claim(workerId());
       if (!job) break;
-      const p = runJob(job).finally(() => active.delete(p));
+      const p = runJob(job, { hardDeadlineAt }).finally(() => active.delete(p));
       active.add(p);
     }
     if (!active.size) return;

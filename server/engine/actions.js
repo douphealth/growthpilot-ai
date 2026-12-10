@@ -246,7 +246,7 @@ export async function executeAction(actionId, { signal } = {}) {
     return { status, url: res.url };
   } catch (err) {
     if (signal?.aborted) {
-      touch(actionId, { status: 'needs_review', last_error: 'Aborted by emergency stop while the request was in flight' });
+      touch(actionId, { status: 'needs_review', last_error: `Aborted while the request was in flight (${signal.reason?.message || 'emergency stop'}). Check the platform for the post before retrying.` });
       throw err;
     }
     if (err.status === 401 || err.status === 403) setIntegrationStatus(integ.id, 'error', err.message);
