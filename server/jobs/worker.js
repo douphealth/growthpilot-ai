@@ -1,4 +1,3 @@
-import os from 'node:os';
 import { q, now } from '../db.js';
 import { config } from '../config.js';
 import { isKilled } from '../settings.js';
@@ -48,7 +47,9 @@ export const HANDLERS = {
   autopilot_cycle: ({ siteId }, ctx) => runCycle(siteId, ctx),
 };
 
-const workerId = `${os.hostname()}:${process.pid}`;
+// Created on first use: Workers forbid generating random values while a module loads.
+let id;
+const workerId = () => (id ??= `worker:${crypto.randomUUID().slice(0, 8)}`);
 const inflight = new Map();
 let timer;
 let schedTimer;
@@ -89,7 +90,7 @@ async function runJob(job) {
 function tick() {
   if (!running || isKilled()) return;
   while (inflight.size < config.workerConcurrency) {
-    const job = claim(workerId);
+    const job = claim(workerId());
     if (!job) break;
     runJob(job);
   }
@@ -123,7 +124,7 @@ export function startWorker() {
   schedTimer = setInterval(schedule, 30_000);
   setTimeout(schedule, 2000);
   bus.on('kill', abortAll);
-  log.info(`Worker started (${workerId}, concurrency ${config.workerConcurrency})`);
+  log.info(`Worker started (${workerId()}, concurrency ${config.workerConcurrency})`);
 }
 
 export function abortAll() {
@@ -139,11 +140,40 @@ export async function stopWorker(timeoutMs = 10000) {
   if (inflight.size) abortAll();
 }
 
+/**
+ * One bounded pass for hosts without a long-running process (a Durable Object alarm):
+ * schedules due work, then runs jobs at the configured concurrency until none are due
+ * or the time budget is spent. Jobs already started are always awaited.
+ */
+export async function runSlice({ budgetMs = 10 * 60_000 } = {}) {
+  schedule();
+  const deadline = Date.now() + budgetMs;
+  const active = new Set();
+  for (;;) {
+    while (!isKilled() && Date.now() < deadline && active.size < config.workerConcurrency) {
+      const job = claim(workerId());
+      if (!job) break;
+      const p = runJob(job).finally(() => active.delete(p));
+      active.add(p);
+    }
+    if (!active.size) return;
+    await Promise.race(active);
+  }
+}
+
+/** When the next job or Autopilot cycle is due (ms), capped so schedules are re-checked regularly. */
+export function nextWakeAt(maxWaitMs = 5 * 60_000) {
+  const job = q.get(`SELECT MIN(run_at) AS t FROM jobs WHERE status = 'queued'`)?.t;
+  const cycle = q.get(`SELECT MIN(next_cycle_at) AS t FROM sites WHERE autopilot = 1`)?.t;
+  const times = [Date.now() + maxWaitMs, job && Date.parse(job), cycle && Date.parse(cycle)].filter(Number.isFinite);
+  return Math.max(Date.now() + 1000, Math.min(...times));
+}
+
 /** Runs queued jobs until idle — used by tests and the CLI. */
 export async function drain({ maxMs = 60000, types } = {}) {
   const deadline = Date.now() + maxMs;
   for (;;) {
-    const job = claim(`${workerId}:drain`);
+    const job = claim(`${workerId()}:drain`);
     if (!job) {
       if (!inflight.size) return;
       await new Promise((r) => setTimeout(r, 50));

@@ -83,16 +83,36 @@ Everything else (approval modes, rate limits, budgets, Autopilot thresholds, sco
 
 ## Deploy
 
-GrowthPilot is one long-running Node.js process (API, dashboard and background worker) that keeps its state in a SQLite file. It needs a host that runs a container or a Node server **with a persistent disk**: Fly.io, Railway, Render, a VPS, or your own machine.
+### Cloudflare Workers
+
+The repo deploys to Cloudflare as is. The dashboard is served as static assets. Every API request goes to a single Durable Object, which runs the same Express app against its built-in SQLite storage and runs background jobs and Autopilot from its alarm.
+
+- **Git integration** (Workers → Create → Import a repository): build command `npm run build`, deploy command `npx wrangler deploy`. `wrangler.jsonc` sets up the rest.
+- **From your machine:** `npm run deploy` (runs `wrangler login` the first time).
+- **Locally in the Workers runtime:** `npm run dev:cf`.
+
+Optional settings (Worker → Settings → Variables and secrets):
+
+- `GP_MASTER_KEY` (secret): encrypts stored credentials. If it is not set, a key is generated on first start and kept in the Durable Object's storage. **Decide before you add any integration:** setting or changing it later makes credentials already saved unreadable, so you would have to enter them again.
+- `GP_PUBLIC_URL`: the address used for the Google OAuth redirect. If it is not set, the address of each request is used. Set it when you use a custom domain, so the redirect URI stays the one you registered with Google.
+
+Things to know about the Cloudflare version:
+
+- Everything lives in one Durable Object, in one location. That suits one workspace, which is what GrowthPilot is.
+- An open dashboard tab keeps a live-update connection to the Durable Object, which counts as active time on your bill. Close the tab when you don't need it.
+- Each alarm pass runs jobs for up to 10 minutes. Jobs cut off by a restart go back in the queue.
+- The Workers Free plan's CPU limits may be too tight for login (password hashing) or analysing large pages. If requests fail with CPU-limit errors, move to Workers Paid.
+
+### Docker or any Node.js host
+
+A single long-running Node.js process with its state in a SQLite file. It runs on Fly.io, Railway, Render, a VPS or your own machine, as long as the host has **a persistent disk**.
 
 ```powershell
 docker build -t growthpilot-ai .
 docker run -d -p 8787:8787 -v growthpilot-data:/data -e GP_PUBLIC_URL=https://growth.example.com -e GP_MASTER_KEY=<32-byte base64 key> growthpilot-ai
 ```
 
-Mount a volume at `/data`, or the database is lost when the container is replaced. Set `GP_PUBLIC_URL` to the HTTPS address and `GP_MASTER_KEY` to a key you keep elsewhere (generate one with `node -e "console.log(require('crypto').randomBytes(32).toString('base64'))"`). Run a single instance: the worker and SQLite assume one process.
-
-**Cloudflare Workers and Pages cannot run it.** Workers have no `node:sqlite`, no local disk and no long-running process, so a Cloudflare build only ships the dashboard, with no API behind it. Cloudflare Containers also lose their disk when they sleep. Running on Cloudflare would need a port to D1 or Durable Objects and Cron Triggers.
+Mount a volume at `/data`, or the database is lost when the container is replaced. Set `GP_PUBLIC_URL` to the HTTPS address. Set `GP_MASTER_KEY` to a key you keep somewhere else; you can generate one with `node -e "console.log(require('crypto').randomBytes(32).toString('base64'))"`. Run only one instance, because the worker and SQLite assume a single process.
 
 ## Operations
 

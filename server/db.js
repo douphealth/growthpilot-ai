@@ -1,6 +1,5 @@
 import fs from 'node:fs';
 import path from 'node:path';
-import { DatabaseSync } from 'node:sqlite';
 import { config } from './config.js';
 
 const MIGRATIONS = [
@@ -276,29 +275,71 @@ const MIGRATIONS = [
 ];
 
 let db;
+// Set when running inside a Cloudflare Durable Object (see server/cloudflare.js).
+let durable;
 
+/** Node.js: a SQLite file through the built-in node:sqlite module. */
 export function openDb(file = path.join(config.dataDir, 'growthpilot.db')) {
   if (file !== ':memory:') fs.mkdirSync(path.dirname(file), { recursive: true });
+  // Loaded lazily so the module also imports on Cloudflare, where node:sqlite does not exist.
+  const { DatabaseSync } = process.getBuiltinModule('node:sqlite');
   db = new DatabaseSync(file);
+  durable = undefined;
   db.exec('PRAGMA journal_mode = WAL; PRAGMA foreign_keys = ON; PRAGMA busy_timeout = 5000; PRAGMA synchronous = NORMAL;');
   migrate();
   return db;
 }
 
+/**
+ * Cloudflare: the Durable Object's built-in SQLite storage. Its API is synchronous like
+ * node:sqlite, so everything above this layer runs unchanged. Differences handled here:
+ * no BEGIN/COMMIT (transactions go through transactionSync) and no PRAGMA user_version.
+ */
+export function openDurableDb(storage) {
+  const sql = storage.sql;
+  const rows = (text, params) => sql.exec(text, ...params).toArray();
+  durable = storage;
+  db = {
+    prepare: (text) => ({
+      all: (...p) => rows(text, p),
+      get: (...p) => rows(text, p)[0],
+      run: (...p) => {
+        rows(text, p);
+        return sql.exec('SELECT changes() AS changes, last_insert_rowid() AS lastInsertRowid').one();
+      },
+    }),
+    exec: (text) => void sql.exec(text),
+    close() {},
+  };
+  cache.clear();
+  migrate();
+  return db;
+}
+
+function schemaVersion(set) {
+  if (!durable) {
+    if (set === undefined) return db.prepare('PRAGMA user_version').get().user_version;
+    return db.exec(`PRAGMA user_version = ${set}`);
+  }
+  db.exec('CREATE TABLE IF NOT EXISTS gp_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)');
+  if (set === undefined) return Number(db.prepare(`SELECT value FROM gp_meta WHERE key = 'schema_version'`).get()?.value || 0);
+  db.prepare(`INSERT INTO gp_meta (key, value) VALUES ('schema_version', ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value`).run(String(set));
+}
+
 function migrate() {
-  const current = db.prepare('PRAGMA user_version').get().user_version;
-  for (let v = current; v < MIGRATIONS.length; v++) {
-    db.exec('BEGIN');
-    try {
+  for (let v = schemaVersion(); v < MIGRATIONS.length; v++) {
+    tx(() => {
       db.exec(MIGRATIONS[v]);
-      db.exec(`PRAGMA user_version = ${v + 1}`);
-      db.exec('COMMIT');
-    } catch (err) {
-      db.exec('ROLLBACK');
-      throw err;
-    }
+      schemaVersion(v + 1);
+    });
   }
 }
+
+/** Small key/value store in the database (the Durable Object keeps its master key here). */
+export const meta = {
+  get: (key) => q.get('SELECT value FROM gp_meta WHERE key = ?', key)?.value,
+  set: (key, value) => q.run('INSERT INTO gp_meta (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value', key, value),
+};
 
 export function getDb() {
   if (!db) throw new Error('Database not opened');
@@ -348,6 +389,14 @@ export const q = {
 let txDepth = 0;
 export function tx(fn) {
   if (txDepth > 0) return fn();
+  if (durable) {
+    txDepth++;
+    try {
+      return durable.transactionSync(fn);
+    } finally {
+      txDepth--;
+    }
+  }
   txDepth++;
   getDb().exec('BEGIN IMMEDIATE');
   try {

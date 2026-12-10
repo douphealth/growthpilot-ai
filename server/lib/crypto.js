@@ -4,6 +4,12 @@ import path from 'node:path';
 import { config } from '../config.js';
 
 let masterKey;
+// Optional { get(), set(value) } replacing the key file (the Durable Object stores it in its database).
+let keyStore;
+export function setMasterKeyStore(store) {
+  keyStore = store;
+  masterKey = undefined;
+}
 
 /**
  * Master key for credential encryption: GP_MASTER_KEY (base64, 32 bytes) or a
@@ -15,6 +21,13 @@ export function loadMasterKey() {
     const k = Buffer.from(process.env.GP_MASTER_KEY, 'base64');
     if (k.length !== 32) throw new Error('GP_MASTER_KEY must be 32 bytes, base64-encoded');
     masterKey = k;
+    return masterKey;
+  }
+  if (keyStore) {
+    const saved = keyStore.get();
+    masterKey = saved ? Buffer.from(saved, 'base64') : crypto.randomBytes(32);
+    if (!saved) keyStore.set(masterKey.toString('base64'));
+    if (masterKey.length !== 32) throw new Error('Stored master key is corrupt (expected 32 bytes)');
     return masterKey;
   }
   const file = path.join(config.dataDir, 'master.key');

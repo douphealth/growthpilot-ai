@@ -1,0 +1,17 @@
+{
+  "$schema": "node_modules/wrangler/config-schema.json",
+  "name": "growthpilot-ai",
+  "main": "server/cloudflare.js",
+  "compatibility_date": "2026-12-01",
+  "compatibility_flags": ["nodejs_compat"],
+  "observability": { "enabled": true },
+  // The dashboard; /api/* and /healthz go to the Worker, other unknown paths get index.html.
+  "assets": {
+    "directory": "web/dist",
+    "not_found_handling": "single-page-application",
+    "run_worker_first": ["/api/*", "/healthz"]
+  },
+  // One Durable Object holds all state in its SQLite storage and runs the background jobs.
+  "durable_objects": { "bindings": [{ "name": "APP", "class_name": "GrowthPilot" }] },
+  "migrations": [{ "tag": "v1", "new_sqlite_classes": ["GrowthPilot"] }]
+}

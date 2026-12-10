@@ -1,0 +1,87 @@
+// The Cloudflare storage path (openDurableDb), run against a stand-in that enforces the
+// Durable Object SQL rules: no BEGIN/SAVEPOINT, no PRAGMA user_version, transactions
+// only through transactionSync. The real runtime is exercised with `npx wrangler dev`.
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import { DatabaseSync } from 'node:sqlite';
+
+process.env.NODE_ENV = 'test';
+const { openDurableDb, q, tx, meta } = await import('../server/db.js');
+const { setMasterKeyStore, loadMasterKey, encrypt, decrypt } = await import('../server/lib/crypto.js');
+const queue = await import('../server/jobs/queue.js');
+const { nextWakeAt } = await import('../server/jobs/worker.js');
+
+function fakeStorage(file = new DatabaseSync(':memory:')) {
+  file.exec('PRAGMA foreign_keys = ON');
+  const cursor = (rows) => ({
+    toArray: () => rows,
+    one: () => {
+      if (rows.length !== 1) throw new Error(`Expected exactly one result, got ${rows.length}`);
+      return rows[0];
+    },
+  });
+  return {
+    file,
+    sql: {
+      exec(text, ...params) {
+        if (/^\s*(BEGIN|COMMIT|ROLLBACK|SAVEPOINT)\b|PRAGMA\s+user_version/im.test(text)) throw new Error('not authorized: SQLITE_AUTH');
+        if (!params.length && /;\s*\S/.test(text)) {
+          file.exec(text);
+          return cursor([]);
+        }
+        return cursor(file.prepare(text).all(...params));
+      },
+    },
+    transactionSync(fn) {
+      file.exec('BEGIN');
+      try {
+        const r = fn();
+        file.exec('COMMIT');
+        return r;
+      } catch (err) {
+        file.exec('ROLLBACK');
+        throw err;
+      }
+    },
+  };
+}
+
+test('durable storage: migrates, writes, reports ids/changes and rolls back', () => {
+  const storage = fakeStorage();
+  openDurableDb(storage);
+  assert.ok(Number(meta.get('schema_version')) > 0);
+
+  const r = q.run('INSERT INTO sites (url, domain, created_at, updated_at) VALUES (?, ?, ?, ?)', 'https://a.test/', 'a.test', 'now', 'now');
+  assert.equal(r.changes, 1);
+  assert.equal(Number(r.lastInsertRowid), q.get('SELECT id FROM sites').id);
+
+  assert.throws(() => tx(() => {
+    q.run('INSERT INTO sites (url, domain, created_at, updated_at) VALUES (?, ?, ?, ?)', 'https://b.test/', 'b.test', 'now', 'now');
+    throw new Error('boom');
+  }), /boom/);
+  assert.equal(q.get('SELECT COUNT(*) AS n FROM sites').n, 1);
+
+  // Reopening the same storage keeps the data and does not re-run migrations.
+  openDurableDb(fakeStorage(storage.file));
+  assert.equal(q.get('SELECT COUNT(*) AS n FROM sites').n, 1);
+});
+
+test('durable storage: master key is generated once and persisted', () => {
+  openDurableDb(fakeStorage());
+  const store = { get: () => meta.get('master_key'), set: (v) => meta.set('master_key', v) };
+  setMasterKeyStore(store);
+  const k1 = loadMasterKey();
+  const sealed = encrypt({ token: 'x' });
+  setMasterKeyStore(store); // as after a restart
+  assert.deepEqual(loadMasterKey(), k1);
+  assert.deepEqual(decrypt(sealed), { token: 'x' });
+});
+
+test('alarm scheduling: wakes for due jobs, otherwise within the cap', () => {
+  openDurableDb(fakeStorage());
+  const soon = nextWakeAt(60_000);
+  assert.ok(soon > Date.now() && soon <= Date.now() + 60_000);
+  queue.enqueue('optimize', { siteId: null }, { runAt: Date.now() + 5_000 });
+  const t = nextWakeAt(60_000);
+  assert.ok(Math.abs(t - (Date.now() + 5_000)) < 1500, `expected ~5s, got ${t - Date.now()}ms`);
+});

@@ -11,7 +11,7 @@ import { startWorker, stopWorker } from './jobs/worker.js';
 
 const log = logger('server');
 
-export function createApp() {
+export function createApp({ serveStatic = true } = {}) {
   const app = express();
   app.disable('x-powered-by');
   app.set('trust proxy', config.trustProxy);
@@ -32,7 +32,9 @@ export function createApp() {
   });
   app.use('/api', apiRouter());
   const dist = path.join(config.root, 'web', 'dist');
-  if (fs.existsSync(dist)) {
+  if (!serveStatic) {
+    // Static files are served by the host (Cloudflare assets).
+  } else if (fs.existsSync(dist)) {
     app.use(express.static(dist, { index: false, maxAge: '1h' }));
     app.get(/^\/(?!api\/).*/, (req, res) => res.sendFile(path.join(dist, 'index.html')));
   } else {
