@@ -113,7 +113,7 @@ export default function App() {
     else disconnectEvents();
   }, [auth?.authenticated]);
   if (!auth) return <div className="flex h-full items-center justify-center text-zinc-400"><Spinner /></div>;
-  if (!auth.authenticated) return <Login setupRequired={auth.setup_required} onDone={check} />;
+  if (!auth.authenticated) return <Login setupRequired={auth.setup_required} tokenRequired={auth.setup_token_required} onDone={check} />;
   const [p0, p1, p2] = route.parts;
   let page;
   if (!p0) page = <Overview />;

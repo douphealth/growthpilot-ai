@@ -13,6 +13,10 @@ export const config = {
   trustProxy: parseTrustProxy(process.env.GP_TRUST_PROXY),
   workerConcurrency: Number(process.env.GP_WORKER_CONCURRENCY || 3),
   workerEnabled: process.env.GP_WORKER !== 'off',
+  // First-time setup must present this token when set. Public deployments (Cloudflare)
+  // require one, so nobody who finds the URL first can claim the workspace.
+  setupToken: process.env.GP_SETUP_TOKEN || '',
+  requireSetupToken: process.env.GP_REQUIRE_SETUP_TOKEN === '1',
   // Allow fetching private/loopback addresses (only for local testing fixtures).
   allowPrivateFetch: process.env.GP_ALLOW_PRIVATE_FETCH === '1',
   // Base URL overrides exist only so tests can point connectors at local mock servers.

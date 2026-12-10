@@ -13,7 +13,7 @@ import { createAction, approveAction, rejectAction, completeManual, getAction } 
 import { setAutopilot } from '../engine/autopilot.js';
 import { visibilitySummary } from '../engine/visibility.js';
 import { spentTodayUsd, llmAvailable } from '../llm/index.js';
-import { adminExists, setupAdmin, login, logout, isAuthenticated, requireAuth, changePassword } from './auth.js';
+import { adminExists, setupAdmin, setupTokenRequired, login, logout, isAuthenticated, requireAuth, changePassword } from './auth.js';
 
 const h = (fn) => async (req, res) => {
   try {
@@ -46,10 +46,13 @@ export function apiRouter() {
   r.use(express.json({ limit: '1mb' }));
 
   // ---------- public
-  r.get('/auth/status', h((req) => ({ setup_required: !adminExists(), authenticated: isAuthenticated(req) })));
+  r.get('/auth/status', h((req) => {
+    const setupRequired = !adminExists();
+    return { setup_required: setupRequired, setup_token_required: setupRequired && setupTokenRequired(), authenticated: isAuthenticated(req) };
+  }));
   r.post('/auth/setup', h((req, res) => {
     if (req.headers['x-gp-csrf'] !== '1') throw bad('Missing CSRF header', 403);
-    setupAdmin(req.body?.password);
+    setupAdmin(req.body?.password, req.body?.setup_token);
     login(req, res, req.body.password);
     return { ok: true };
   }));

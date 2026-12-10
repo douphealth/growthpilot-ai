@@ -23,6 +23,8 @@ export class GrowthPilot extends DurableObject {
     super(ctx, env);
     // The Worker in front sets X-Forwarded-For from CF-Connecting-IP, replacing anything the client sent.
     config.trustProxy = true;
+    config.requireSetupToken = true;
+    config.setupToken = process.env.GP_SETUP_TOKEN || '';
     openDurableDb(ctx.storage);
     if (!process.env.GP_MASTER_KEY) setMasterKeyStore({ get: () => meta.get('master_key'), set: (v) => meta.set('master_key', v) });
     loadMasterKey();

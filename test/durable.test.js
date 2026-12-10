@@ -95,3 +95,24 @@ test('alarm scheduling: an active emergency stop does not re-fire the alarm for 
   assert.ok(nextWakeAt(60_000) >= Date.now() + 59_000, 'stopped: wait the full interval instead of looping');
   updateSettings({ kill_switch: false });
 });
+
+test('setup token: public deployments refuse setup without it, and a wrong one is rejected', async () => {
+  const { config } = await import('../server/config.js');
+  const auth = await import('../server/api/auth.js');
+  openDurableDb(fakeStorage());
+  const saved = { require: config.requireSetupToken, token: config.setupToken };
+  try {
+    config.requireSetupToken = true;
+    config.setupToken = '';
+    assert.throws(() => auth.setupAdmin('a-long-password'), (e) => e.status === 503);
+    config.setupToken = 'correct-token';
+    assert.throws(() => auth.setupAdmin('a-long-password', 'wrong-token!!'), (e) => e.status === 403);
+    assert.throws(() => auth.setupAdmin('a-long-password'), (e) => e.status === 403);
+    assert.equal(auth.adminExists(), false);
+    auth.setupAdmin('a-long-password', 'correct-token');
+    assert.equal(auth.adminExists(), true);
+  } finally {
+    config.requireSetupToken = saved.require;
+    config.setupToken = saved.token;
+  }
+});
