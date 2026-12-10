@@ -84,8 +84,11 @@ export async function runCycle(siteId, { signal } = {}) {
   const usedTargets = new Set();
   let created = 0;
   let generationStopped = null;
+  const stillOn = () => q.get('SELECT autopilot FROM sites WHERE id = ?', siteId)?.autopilot === 1;
   for (const o of selected) {
     if (signal?.aborted || isKilled()) break;
+    // Turned off (or deleted) while this cycle was running: prepare nothing further.
+    if (!stillOn()) break;
     if (o.target && usedTargets.has(o.target)) continue;
     usedTargets.add(o.target);
     try {
@@ -117,8 +120,15 @@ export async function runCycle(siteId, { signal } = {}) {
   state.cycles = (state.cycles || 0) + 1;
   state.interval_hours = intervalH;
   state.last_summary = { at: now(), new_opportunities: disc.inserted, qualified, actions_created: created, generation_stopped: generationStopped, sources: disc.report };
+  // Re-read: the user may have switched Autopilot off while this cycle ran. A cycle may
+  // pause Autopilot, but it must never switch it back on.
+  const current = q.get('SELECT autopilot, autopilot_state FROM sites WHERE id = ?', siteId);
+  if (!current) return { skipped: 'site deleted during cycle' };
   let autopilot = 1;
-  if (state.empty_cycles >= s.pause_after_empty_cycles) {
+  if (current.autopilot !== 1) {
+    autopilot = 0;
+    state.paused_reason = parseJson(current.autopilot_state, {}).paused_reason ?? null;
+  } else if (state.empty_cycles >= s.pause_after_empty_cycles) {
     autopilot = 0;
     state.paused_reason = `No new qualified opportunities in ${state.empty_cycles} consecutive cycles`;
   } else if (failingStreak) {
@@ -129,7 +139,7 @@ export async function runCycle(siteId, { signal } = {}) {
   }
   const next = new Date(Date.now() + intervalH * 3600_000).toISOString();
   saveState(siteId, state, { autopilot, next_cycle_at: autopilot ? next : null, last_cycle_at: now() });
-  if (!autopilot) log.warn(`Autopilot paused: ${state.paused_reason}`);
+  if (!autopilot && current.autopilot === 1) log.warn(`Autopilot paused: ${state.paused_reason}`);
   log.info(`Cycle done: ${disc.inserted} new opportunities, ${qualified} qualified, ${created} actions prepared; next in ${intervalH}h`);
   emit('site', { id: siteId });
   site = q.get('SELECT * FROM sites WHERE id = ?', siteId);
@@ -145,5 +155,6 @@ export function setAutopilot(siteId, on) {
     state.paused_reason = null;
   }
   saveState(siteId, state, { autopilot: on ? 1 : 0, next_cycle_at: on ? now() : null });
+  if (!on) q.run(`UPDATE jobs SET status = 'cancelled', finished_at = ? WHERE dedupe_key = ? AND status = 'queued'`, now(), `cycle:${siteId}`);
   logger('autopilot', { siteId }).info(`Autopilot ${on ? 'enabled' : 'disabled'}`);
 }

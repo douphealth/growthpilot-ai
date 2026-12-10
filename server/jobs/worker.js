@@ -163,6 +163,9 @@ export async function runSlice({ budgetMs = 10 * 60_000 } = {}) {
 
 /** When the next job or Autopilot cycle is due (ms), capped so schedules are re-checked regularly. */
 export function nextWakeAt(maxWaitMs = 5 * 60_000) {
+  // While the emergency stop is on nothing may run, so overdue jobs must not pull the
+  // alarm forward (that re-fired every second). Releasing the stop wakes the worker.
+  if (isKilled()) return Date.now() + maxWaitMs;
   const job = q.get(`SELECT MIN(run_at) AS t FROM jobs WHERE status = 'queued'`)?.t;
   const cycle = q.get(`SELECT MIN(next_cycle_at) AS t FROM sites WHERE autopilot = 1`)?.t;
   const times = [Date.now() + maxWaitMs, job && Date.parse(job), cycle && Date.parse(cycle)].filter(Number.isFinite);

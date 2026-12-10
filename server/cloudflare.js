@@ -37,6 +37,7 @@ export class GrowthPilot extends DurableObject {
     // New work wakes the alarm early instead of waiting for the next scheduled check.
     bus.on('event', (e) => {
       if (e.type === 'job' && e.payload?.status === 'queued') this.wakeBy(Date.now());
+      if (e.type === 'kill_switch' && !e.payload?.on) this.wakeBy(Date.now());
     });
     ctx.blockConcurrencyWhile(() => this.wakeBy(nextWakeAt()));
   }
