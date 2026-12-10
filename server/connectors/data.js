@@ -28,7 +28,7 @@ export const openai = {
   },
   async ask(cfg, prompt, signal) {
     const res = (await http('https://api.openai.com/v1/responses', {
-      method: 'POST', headers: { authorization: `Bearer ${cfg.apiKey}` }, json: { model: cfg.model, input: prompt, tools: [{ type: 'web_search' }] }, signal, timeoutMs: 120000, retries: 2,
+      method: 'POST', headers: { authorization: `Bearer ${cfg.apiKey}` }, json: { model: cfg.model, input: prompt, tools: [{ type: 'web_search' }], max_output_tokens: 4000 }, signal, timeoutMs: 120000, retries: 2,
     })).json();
     let text = '';
     const citations = new Set();
@@ -61,7 +61,7 @@ export const perplexity = {
   },
   async ask(cfg, prompt, signal) {
     const res = (await http('https://api.perplexity.ai/chat/completions', {
-      method: 'POST', headers: { authorization: `Bearer ${cfg.apiKey}` }, json: { model: cfg.model, messages: [{ role: 'user', content: prompt }] }, signal, timeoutMs: 120000, retries: 2,
+      method: 'POST', headers: { authorization: `Bearer ${cfg.apiKey}` }, json: { model: cfg.model, messages: [{ role: 'user', content: prompt }], max_tokens: 4000 }, signal, timeoutMs: 120000, retries: 2,
     })).json();
     const citations = new Set([...(res.citations || []), ...(res.search_results || []).map((r) => r.url)].filter(Boolean));
     return {

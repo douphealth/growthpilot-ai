@@ -12,6 +12,8 @@ export const DEFAULT_SETTINGS = {
       'claude-haiku-5-5': { input: 0.1, output: 0.5 },
       'claude-fable-5-2': { input: 8, output: 40 },
     },
+    // Server-side web search, billed per search on top of tokens (AI-visibility checks).
+    web_search_usd_per_1k: 10,
   },
   budgets: {
     llm_daily_usd: 5,
@@ -99,6 +101,9 @@ export function updateSettings(patch) {
     if (!VALID_MODES.has(v)) throw new Error(`approval.${k} must be auto, approval or manual`);
   }
   if (!(next.budgets.llm_daily_usd >= 0)) throw new Error('budgets.llm_daily_usd must be >= 0');
+  for (const [model, p] of Object.entries(next.llm?.pricing || {})) {
+    if (!(p && p.input >= 0 && p.output >= 0 && (p.per_request ?? 0) >= 0)) throw new Error(`llm.pricing.${model} needs non-negative input and output prices (USD per million tokens)`);
+  }
   if (!(next.budgets.max_actions_per_day >= 0)) throw new Error('budgets.max_actions_per_day must be >= 0');
   for (const [k, v] of Object.entries(next.rate_limits || {})) {
     if (!(v.per_hour >= 0 && v.per_day >= 0)) throw new Error(`rate_limits.${k} must have non-negative per_hour/per_day`);

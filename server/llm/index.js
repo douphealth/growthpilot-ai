@@ -1,13 +1,23 @@
 import Anthropic from '@anthropic-ai/sdk';
 import { betaZodOutputFormat } from '@anthropic-ai/sdk/helpers/beta/zod';
-import { q, now } from '../db.js';
+import { q, now, tx } from '../db.js';
 import { getSettings } from '../settings.js';
 import { loadIntegration } from '../integrations.js';
 
 export class BudgetExceededError extends Error {
-  constructor(spent, limit) {
-    super(`Daily LLM budget reached ($${spent.toFixed(2)} of $${limit.toFixed(2)}). Raise it in Settings or wait until tomorrow (UTC).`);
+  constructor(spent, limit, needed = 0) {
+    super(needed
+      ? `Daily LLM budget would be exceeded: $${spent.toFixed(2)} committed of $${limit.toFixed(2)}, this call may cost up to $${needed.toFixed(2)}. Raise it in Settings or wait until tomorrow (UTC).`
+      : `Daily LLM budget reached ($${spent.toFixed(2)} of $${limit.toFixed(2)}). Raise it in Settings or wait until tomorrow (UTC).`);
     this.name = 'BudgetExceededError';
+    this.permanent = true;
+  }
+}
+
+export class PricingUnknownError extends Error {
+  constructor(model) {
+    super(`No price is configured for model "${model}", so its spend cannot be kept within the daily budget. Add it under Settings → LLM pricing (USD per million input/output tokens).`);
+    this.name = 'PricingUnknownError';
     this.permanent = true;
   }
 }
@@ -41,9 +51,22 @@ export function priceFor(model) {
   return p[model] || null;
 }
 
+// A reservation still open after this long belonged to a call that never settled (crash,
+// restart); it stays counted at its worst-case estimate.
+const RESERVATION_TTL_MS = 30 * 60_000;
+// Conservative token estimate for text we send: ~3 characters per token.
+export const estimateTokens = (...texts) => Math.ceil(texts.reduce((n, t) => n + String(t ?? '').length, 0) / 3);
+
+// price: USD per million input/output tokens, plus an optional flat per_request fee (e.g. a provider's search tool).
+const costOf = (price, inputTokens, outputTokens) => (inputTokens * price.input + outputTokens * price.output) / 1e6 + (price.per_request || 0);
+
+/** Committed spend today: settled costs plus open (or expired) reservations at their estimate. */
 export function spentTodayUsd() {
   const day = new Date().toISOString().slice(0, 10);
-  return q.get('SELECT COALESCE(SUM(cost_usd), 0) AS s FROM llm_usage WHERE ts >= ?', `${day}T00:00:00.000Z`).s;
+  return q.get(
+    `SELECT COALESCE(SUM(CASE WHEN status IN ('reserved', 'expired') THEN estimate_usd ELSE cost_usd END), 0) AS s
+     FROM llm_usage WHERE ts >= ? AND status != 'released'`, `${day}T00:00:00.000Z`,
+  ).s;
 }
 
 export function checkBudget() {
@@ -52,14 +75,61 @@ export function checkBudget() {
   if (spent >= limit) throw new BudgetExceededError(spent, limit);
 }
 
-export function recordUsage({ provider = 'anthropic', model, requestedModel, inputTokens = 0, outputTokens = 0, purpose, siteId }) {
-  const price = priceFor(model) || priceFor(requestedModel) || { input: 0, output: 0 };
-  const cost = (inputTokens * price.input + outputTokens * price.output) / 1e6;
+/**
+ * Atomically reserves the worst-case cost of one model call against today's budget, so
+ * concurrent jobs cannot all pass the check and overspend together. Refuses models
+ * without a configured price instead of treating them as free.
+ */
+export function reserveBudget({ provider = 'anthropic', model, inputTokens, maxOutputTokens, extraUsd = 0, purpose, siteId }) {
+  const price = priceFor(model);
+  if (!price) throw new PricingUnknownError(model);
+  const estimate = costOf(price, inputTokens, maxOutputTokens) + extraUsd;
+  return tx(() => {
+    q.run(`UPDATE llm_usage SET status = 'expired' WHERE status = 'reserved' AND ts < ?`, new Date(Date.now() - RESERVATION_TTL_MS).toISOString());
+    const limit = getSettings().budgets.llm_daily_usd;
+    const committed = spentTodayUsd();
+    if (committed + estimate > limit) throw new BudgetExceededError(committed, limit, estimate);
+    const r = q.run(
+      `INSERT INTO llm_usage (ts, provider, model, purpose, site_id, input_tokens, output_tokens, cost_usd, status, estimate_usd, pricing)
+       VALUES (?, ?, ?, ?, ?, 0, 0, 0, 'reserved', ?, 'known')`,
+      now(), provider, model, purpose, siteId ?? null, estimate,
+    );
+    return { id: Number(r.lastInsertRowid), model, estimate };
+  });
+}
+
+/**
+ * Replaces a reservation with the measured cost. If the response came from a model with
+ * no configured price (a server-side fallback), the worst-case estimate is kept and the
+ * row is marked pricing='unknown' so the dashboard can say so.
+ */
+export function settleBudget(reservation, { model, inputTokens = 0, outputTokens = 0, extraUsd = 0 }) {
+  const price = priceFor(model || reservation.model);
+  const cost = price ? costOf(price, inputTokens, outputTokens) + extraUsd : reservation.estimate;
   q.run(
-    'INSERT INTO llm_usage (ts, provider, model, purpose, site_id, input_tokens, output_tokens, cost_usd) VALUES (?, ?, ?, ?, ?, ?, ?, ?)',
-    now(), provider, model || requestedModel, purpose, siteId ?? null, inputTokens, outputTokens, cost,
+    `UPDATE llm_usage SET status = 'settled', model = ?, input_tokens = ?, output_tokens = ?, cost_usd = ?, pricing = ? WHERE id = ?`,
+    model || reservation.model, inputTokens, outputTokens, cost, price ? 'known' : 'unknown', reservation.id,
   );
   return cost;
+}
+
+/** A call that failed before the provider produced a response: nothing was billed. */
+export function releaseBudget(reservation) {
+  q.run(`UPDATE llm_usage SET status = 'released' WHERE id = ? AND status = 'reserved'`, reservation.id);
+}
+
+/** Runs `call` inside a reservation; settles from its usage, or releases if it threw. */
+export async function withBudget(opts, call) {
+  const reservation = reserveBudget(opts);
+  let res;
+  try {
+    res = await call();
+  } catch (err) {
+    if (err?.usage) settleBudget(reservation, err.usage);
+    else releaseBudget(reservation);
+    throw err;
+  }
+  return { res, cost: settleBudget(reservation, opts.settle(res)) };
 }
 
 function usageTokens(usage) {
@@ -83,22 +153,31 @@ function assertUsable(res) {
  * Uses server-side refusal fallbacks so a policy decline is retried on the fallback model.
  */
 export async function generateStructured({ system, prompt, schema, purpose, siteId, effort, maxTokens = 16000, signal }) {
-  checkBudget();
   const s = getSettings().llm;
-  const res = await client().beta.messages.parse(
+  const api = client();
+  const { res } = await withBudget(
     {
-      model: s.model,
-      max_tokens: maxTokens,
-      system,
-      messages: [{ role: 'user', content: prompt }],
-      output_config: { effort: effort || s.effort, format: betaZodOutputFormat(schema) },
-      betas: [FALLBACK_BETA],
-      fallbacks: 'default',
+      model: s.model, purpose, siteId, maxOutputTokens: maxTokens,
+      // prompt + system + the JSON schema sent with the request
+      inputTokens: estimateTokens(system, prompt) + 2000,
+      settle: (r) => {
+        const t = usageTokens(r.usage);
+        return { model: r.model, inputTokens: t.input, outputTokens: t.output };
+      },
     },
-    { signal },
+    () => api.beta.messages.parse(
+      {
+        model: s.model,
+        max_tokens: maxTokens,
+        system,
+        messages: [{ role: 'user', content: prompt }],
+        output_config: { effort: effort || s.effort, format: betaZodOutputFormat(schema) },
+        betas: [FALLBACK_BETA],
+        fallbacks: 'default',
+      },
+      { signal },
+    ),
   );
-  const t = usageTokens(res.usage);
-  recordUsage({ model: res.model, requestedModel: s.model, inputTokens: t.input, outputTokens: t.output, purpose, siteId });
   assertUsable(res);
   if (!res.parsed_output) throw new Error('Model returned no parseable structured output.');
   return { data: res.parsed_output, model: res.model };
@@ -109,27 +188,39 @@ export async function generateStructured({ system, prompt, schema, purpose, site
  * Returns the answer text plus every URL cited or retrieved.
  */
 export async function askWithWebSearch({ prompt, siteId, signal, model }) {
-  checkBudget();
   const s = getSettings().llm;
   const useModel = model || s.model;
+  const searchUsd = (s.web_search_usd_per_1k ?? 10) / 1000;
+  const MAX_SEARCHES = 5;
+  const api = client();
   const messages = [{ role: 'user', content: prompt }];
   let res;
   const blocks = [];
   for (let turn = 0; turn < 4; turn++) {
-    res = await client().beta.messages.create(
+    ({ res } = await withBudget(
       {
-        model: useModel,
-        max_tokens: 8000,
-        messages,
-        tools: [{ type: 'web_search_20260318', name: 'web_search', max_uses: 5 }],
-        output_config: { effort: 'low' },
-        betas: [FALLBACK_BETA],
-        fallbacks: 'default',
+        model: useModel, purpose: 'visibility', siteId, maxOutputTokens: 8000,
+        // search results are returned as input: allow ~15k tokens per search
+        inputTokens: estimateTokens(JSON.stringify(messages)) + MAX_SEARCHES * 15000,
+        extraUsd: MAX_SEARCHES * searchUsd,
+        settle: (r) => {
+          const t = usageTokens(r.usage);
+          return { model: r.model, inputTokens: t.input, outputTokens: t.output, extraUsd: (r.usage?.server_tool_use?.web_search_requests || 0) * searchUsd };
+        },
       },
-      { signal },
-    );
-    const t = usageTokens(res.usage);
-    recordUsage({ model: res.model, requestedModel: useModel, inputTokens: t.input, outputTokens: t.output, purpose: 'visibility', siteId });
+      () => api.beta.messages.create(
+        {
+          model: useModel,
+          max_tokens: 8000,
+          messages,
+          tools: [{ type: 'web_search_20260318', name: 'web_search', max_uses: MAX_SEARCHES }],
+          output_config: { effort: 'low' },
+          betas: [FALLBACK_BETA],
+          fallbacks: 'default',
+        },
+        { signal },
+      ),
+    ));
     blocks.push(...res.content);
     if (res.stop_reason !== 'pause_turn') break;
     messages.push({ role: 'assistant', content: res.content });
