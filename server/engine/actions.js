@@ -1,9 +1,11 @@
+import crypto from 'node:crypto';
 import { q, now, parseJson, tx } from '../db.js';
 import { getSettings, isKilled } from '../settings.js';
 import { loadIntegration, setIntegrationStatus } from '../integrations.js';
 import { CONNECTORS } from '../connectors/index.js';
 import { enqueue } from '../jobs/queue.js';
 import { checkBacklink } from '../lib/page.js';
+import { qualityOf } from './content.js';
 import { domainOf } from '../lib/text.js';
 import { logger, emit } from '../lib/log.js';
 
@@ -33,6 +35,31 @@ export class HaltedError extends Error {
 
 const permanent = (msg) => Object.assign(new Error(msg), { permanent: true });
 
+/** Exactly what a connector receives. Approval freezes this object; publishing sends only it. */
+export function buildPayload(c, site) {
+  const meta = parseJson(c.meta, {});
+  const path = new URL(site.url).pathname;
+  return {
+    title: c.title || null,
+    body: c.body || '',
+    link: c.link_url || site.url,
+    canonical: site.url,
+    tags: meta.tags || [],
+    description: meta.description || null,
+    displayLink: `${site.domain}${path === '/' ? '' : path}`,
+  };
+}
+
+const KEYS = ['body', 'canonical', 'description', 'displayLink', 'link', 'tags', 'title'];
+export const payloadHash = (p) => crypto.createHash('sha256').update(JSON.stringify(p, KEYS)).digest('hex');
+
+const failedChecks = (quality) => quality.checks.filter((x) => !x.ok && x.severity === 'block').map((x) => x.message).join('; ');
+
+/** Freezes the approved payload on the action (the text can no longer change underneath it). */
+function sealApproval(actionId, payload) {
+  return { approved_payload: payload, approved_hash: payloadHash(payload), approved_at: now(), target_url: payload.link };
+}
+
 function touch(id, fields) {
   const keys = Object.keys(fields);
   q.run(`UPDATE actions SET ${keys.map((k) => `${k} = ?`).join(', ')}, updated_at = ? WHERE id = ?`, ...keys.map((k) => fields[k]), now(), id);
@@ -60,11 +87,20 @@ export function createAction(contentId, { createdBy = 'user' } = {}) {
   const status = mode === 'manual' ? 'manual_todo' : mode === 'approval' ? 'pending_approval' : 'approved';
   const type = connector === 'manual' ? (o.channel === 'web' ? 'outreach' : 'manual') : connector === 'indexnow' ? 'ping' : 'publish';
   const ts = now();
+  const site = q.get('SELECT * FROM sites WHERE id = ?', c.site_id);
+  const payload = buildPayload(c, site);
+  if (status === 'approved') {
+    const quality = qualityOf(c, payload);
+    if (!quality.passed) throw permanent(`Content fails quality checks: ${failedChecks(quality)}`);
+  }
+  const seal = status === 'approved' ? sealApproval(null, payload) : { approved_payload: null, approved_hash: null, approved_at: null, target_url: payload.link };
   const id = tx(() => {
     const r = q.run(
-      `INSERT INTO actions (site_id, opportunity_id, content_id, connector, integration_id, channel, type, mode, status, idempotency_key, created_by, created_at, updated_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(idempotency_key) DO NOTHING`,
+      `INSERT INTO actions (site_id, opportunity_id, content_id, connector, integration_id, channel, type, mode, status, idempotency_key, created_by, created_at, updated_at,
+         approved_payload, approved_hash, approved_at, target_url)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(idempotency_key) DO NOTHING`,
       c.site_id, o.id, c.id, connector, integ?.id ?? null, o.channel, type, mode, status, `content:${c.id}`, createdBy, ts, ts,
+      seal.approved_payload, seal.approved_hash, seal.approved_at, seal.target_url,
     );
     const row = q.get('SELECT id FROM actions WHERE idempotency_key = ?', `content:${c.id}`);
     if (r.changes) {
@@ -81,14 +117,24 @@ export function createAction(contentId, { createdBy = 'user' } = {}) {
   return id.id;
 }
 
+/**
+ * Approves the final text (with optional last edits). The exact payload is quality-checked
+ * and frozen with a SHA-256 hash; publishing later sends only that frozen payload.
+ */
 export function approveAction(id, { body, title } = {}) {
   const a = getAction(id);
   if (!a || a.status !== 'pending_approval') throw permanent('Only actions awaiting approval can be approved');
-  if (body !== undefined || title !== undefined) {
-    q.run('UPDATE contents SET body = COALESCE(?, body), title = COALESCE(?, title), updated_at = ? WHERE id = ?', body ?? null, title ?? null, now(), a.content_id);
-  }
-  q.run(`UPDATE contents SET status = 'approved', updated_at = ? WHERE id = ?`, now(), a.content_id);
-  touch(id, { status: 'approved' });
+  const c = q.get('SELECT * FROM contents WHERE id = ?', a.content_id);
+  if (!c) throw permanent('The content for this action no longer exists');
+  const site = q.get('SELECT * FROM sites WHERE id = ?', a.site_id);
+  const final = { ...c, title: title ?? c.title, body: body ?? c.body };
+  const payload = buildPayload(final, site);
+  const quality = qualityOf(c, payload);
+  if (!quality.passed) throw permanent(`Not approved — the final text fails quality checks: ${failedChecks(quality)}`);
+  tx(() => {
+    q.run(`UPDATE contents SET body = ?, title = ?, quality = ?, status = 'approved', updated_at = ? WHERE id = ?`, final.body, final.title, quality, now(), c.id);
+    touch(id, { status: 'approved', ...sealApproval(id, payload) });
+  });
   enqueue('execute_action', { actionId: id }, { dedupeKey: `exec:${id}`, siteId: a.site_id, maxAttempts: 4 });
   logger('actions', { siteId: a.site_id, actionId: id }).info(`Action #${id} approved`);
 }
@@ -113,6 +159,7 @@ export function completeManual(id, url) {
   } catch {
     throw permanent('A valid URL of the live post/listing is required');
   }
+  if (!/^https?:$/.test(parsed.protocol)) throw permanent('The live URL must start with http:// or https://');
   touch(id, { status: 'submitted', external_url: parsed.toString(), finished_at: now(), result: { ...a.result, reported_by: 'user' } });
   q.run(`UPDATE contents SET status = 'used', updated_at = ? WHERE id = ?`, now(), a.content_id);
   q.run(`UPDATE opportunities SET status = 'done', updated_at = ? WHERE id = ?`, now(), a.opportunity_id);
@@ -168,15 +215,27 @@ export async function executeAction(actionId, { signal } = {}) {
   if (!integ) throw permanent(`No ${def.name} integration configured`);
   const c = q.get('SELECT * FROM contents WHERE id = ?', a.content_id);
   const site = q.get('SELECT * FROM sites WHERE id = ?', a.site_id);
-  const meta = parseJson(c.meta, {});
+  if (!c) throw permanent('The content for this action no longer exists');
+  let payload = parseJson(a.approved_payload, null);
+  if (!a.approved_hash && a.mode === 'auto' && a.status === 'approved') {
+    // Created before approvals were sealed, under the auto policy: seal what is there now.
+    payload = buildPayload(c, site);
+    touch(actionId, sealApproval(actionId, payload));
+  } else if (!payload || payloadHash(payload) !== a.approved_hash) {
+    touch(actionId, { status: 'pending_approval', last_error: 'The approved text is missing or does not match its approval hash. Review it and approve again.' });
+    log.warn(`Action #${actionId} sent back for approval: approval snapshot missing or altered`);
+    return { needsApproval: true };
+  }
+  const quality = qualityOf(c, payload);
+  if (!quality.passed) {
+    touch(actionId, { status: 'failed', last_error: `Final text fails quality checks: ${failedChecks(quality)}`, finished_at: now() });
+    log.warn(`Action #${actionId} not published: final text fails quality checks`);
+    throw permanent(`Final text fails quality checks: ${failedChecks(quality)}`);
+  }
   touch(actionId, { status: 'running', started_at: now(), attempts: a.attempts + 1, last_error: null });
   log.info(`Executing action #${actionId} via ${def.name}`);
   try {
-    const res = await def.publish(
-      integ.config,
-      { title: c.title, body: c.body, link: c.link_url || site.url, canonical: site.url, tags: meta.tags || [], description: meta.description, displayLink: `${site.domain}${new URL(site.url).pathname === '/' ? '' : new URL(site.url).pathname}` },
-      { signal, idempotencyKey: a.idempotency_key },
-    );
+    const res = await def.publish(integ.config, payload, { signal, idempotencyKey: a.idempotency_key });
     const status = res.state === 'published' && !res.terminal ? 'published' : 'submitted';
     touch(actionId, { status, external_id: res.externalId, external_url: res.url, finished_at: now(), result: { ...a.result, note: res.note || null, terminal: Boolean(res.terminal) } });
     q.run(`UPDATE contents SET status = 'used', updated_at = ? WHERE id = ?`, now(), c.id);
@@ -216,27 +275,45 @@ function recordBacklink(a, sourceUrl, link) {
   );
 }
 
-/** Confirms an action really went live (and links to the site). Distinguishes submitted vs published vs verified. */
+/**
+ * The exact pages a verified link may point at: the page this action promoted. The site's
+ * own URL is used only for older actions that recorded no target.
+ */
+export function linkTargets(a, site) {
+  const payload = parseJson(a.approved_payload, null);
+  const promoted = [a.target_url, payload?.link].filter(Boolean);
+  return [...new Set(promoted.length ? promoted : [site.url])];
+}
+
+/**
+ * Confirms an action really went live and links to the exact target page (not merely the
+ * domain). Distinguishes submitted vs published vs verified. Re-checks are scheduled by
+ * deferring this same job (DeferError), which the per-action dedupe key cannot block.
+ */
 export async function verifyAction(actionId, { signal } = {}) {
   const a = getAction(actionId);
   if (!a || !['submitted', 'published'].includes(a.status)) return { skipped: a?.status };
   const log = logger('verify', { siteId: a.site_id, actionId });
   const site = q.get('SELECT * FROM sites WHERE id = ?', a.site_id);
+  const targets = linkTargets(a, site);
   const attempts = (a.result.verify_attempts || 0) + 1;
   const result = { ...a.result, verify_attempts: attempts, last_verified_at: now() };
+  const wrongTarget = (link) => `Live, and it links to ${site.domain}, but not to the page this action promoted (${targets[0]})${link?.href ? `; it links to ${link.href}` : ''}.`;
 
   if (a.connector === 'manual') {
-    const chk = await checkBacklink(a.external_url, site.domain, { signal });
+    const chk = await checkBacklink(a.external_url, site.domain, { signal, targets });
     if (chk.reachable && chk.found) {
       recordBacklink(a, a.external_url, chk.link);
-      touch(actionId, { status: 'verified', result: { ...result, link: chk.link } });
-      log.info(`Verified: ${a.external_url} is live and links to ${site.domain}${chk.link?.rel ? ` (rel="${chk.link.rel}")` : ''}`);
+      touch(actionId, { status: 'verified', result: { ...result, link: chk.link, note: null } });
+      log.info(`Verified: ${a.external_url} is live and links to ${chk.link.href}${chk.link?.rel ? ` (rel="${chk.link.rel}")` : ''}`);
     } else if (chk.reachable) {
-      touch(actionId, { status: 'published', result: { ...result, note: 'Page is live but no link to your site was found in its HTML (it may be rendered by JavaScript or removed).' } });
-      log.info(`Page live but link not found: ${a.external_url}`);
+      const note = chk.domainOnly ? wrongTarget(chk.link) : 'Page is live but no link to your page was found in its HTML (it may be rendered by JavaScript or removed).';
+      touch(actionId, { status: 'published', result: { ...result, note } });
+      log.info(`Page live but target link not found: ${a.external_url}`);
     } else {
-      touch(actionId, { result: { ...result, note: `Could not reach the URL: ${chk.error}` } });
-      if (attempts < 4) enqueue('verify_action', { actionId }, { dedupeKey: `verify:${actionId}`, siteId: a.site_id, runAt: Date.now() + attempts * 6 * 3600_000 });
+      const note = `Could not reach the URL: ${chk.error}`;
+      touch(actionId, { result: { ...result, note: attempts < 4 ? note : `${note}. Gave up after ${attempts} checks.` } });
+      if (attempts < 4) throw new DeferError(Date.now() + attempts * 6 * 3600_000, note);
     }
     return { status: getAction(actionId).status };
   }
@@ -245,31 +322,34 @@ export async function verifyAction(actionId, { signal } = {}) {
   if (!def?.verify) return { skipped: 'no-verify' };
   const integ = loadIntegration(a.connector, a.integration_id || undefined) || loadIntegration(a.connector);
   if (!integ) throw permanent('Integration removed; cannot verify');
-  const v = await def.verify(integ.config, a, { domain: site.domain, signal });
+  const v = await def.verify(integ.config, a, { domain: site.domain, targets, signal });
   if (!v.exists) {
     touch(actionId, { status: 'failed', last_error: 'The post no longer exists on the platform (deleted or removed by moderators).', result });
     log.warn(`Action #${actionId}: post not found on platform`);
     return { status: 'failed' };
   }
   if (!v.live) {
-    touch(actionId, { status: 'submitted', result: { ...result, note: 'Exists as a draft/unpublished item' } });
-    if (attempts < 6) enqueue('verify_action', { actionId }, { dedupeKey: `verify:${actionId}`, siteId: a.site_id, runAt: Date.now() + 12 * 3600_000 });
+    const note = attempts < 6 ? 'Exists as a draft/unpublished item' : `Still unpublished after ${attempts} checks; no further checks scheduled.`;
+    touch(actionId, { status: 'submitted', result: { ...result, note } });
+    if (attempts < 6) throw new DeferError(Date.now() + 12 * 3600_000, note);
     return { status: 'submitted' };
   }
   let found = v.linkFound;
   let link = v.link;
+  let domainOnly = v.domainOnly;
   if (v.checkHtml && v.url) {
-    const chk = await checkBacklink(v.url, site.domain, { signal });
+    const chk = await checkBacklink(v.url, site.domain, { signal, targets });
     found = chk.found;
     link = chk.link;
+    domainOnly = chk.domainOnly;
   }
   if (found) {
     recordBacklink(a, v.url || a.external_url, link);
-    touch(actionId, { status: 'verified', external_url: v.url || a.external_url, result: { ...result, link } });
-    log.info(`Verified live with link to ${site.domain}: ${v.url || a.external_url}`);
+    touch(actionId, { status: 'verified', external_url: v.url || a.external_url, result: { ...result, link, note: null } });
+    log.info(`Verified live with link to ${link?.href || targets[0]}: ${v.url || a.external_url}`);
   } else {
-    touch(actionId, { status: 'published', external_url: v.url || a.external_url, result: { ...result, note: 'Live, but the link to your site could not be confirmed' } });
-    log.info(`Published (link not confirmed): ${v.url || a.external_url}`);
+    touch(actionId, { status: 'published', external_url: v.url || a.external_url, result: { ...result, note: domainOnly ? wrongTarget(link) : 'Live, but the link to your page could not be confirmed' } });
+    log.info(`Published (target link not confirmed): ${v.url || a.external_url}`);
   }
   return { status: getAction(actionId).status };
 }

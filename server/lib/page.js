@@ -1,6 +1,6 @@
 import * as cheerio from 'cheerio';
 import { http } from './http.js';
-import { domainOf } from './text.js';
+import { domainOf, matchesTarget } from './text.js';
 
 export async function fetchPage(url, { signal } = {}) {
   const res = await http(url, {
@@ -93,7 +93,11 @@ export function extractPage(html, url) {
 }
 
 /** Finds links on a page that point at `domain`; returns the strongest match with its rel attributes. */
-export function findLinksTo(html, pageUrl, domain) {
+/**
+ * Links on a page that point at `domain`. With `targets`, each link also reports
+ * `exact`: whether it is one of those exact pages (see canonicalUrl); exact links sort first.
+ */
+export function findLinksTo(html, pageUrl, domain, targets = []) {
   const $ = cheerio.load(html);
   const found = [];
   $('a[href]').each((_, el) => {
@@ -101,22 +105,27 @@ export function findLinksTo(html, pageUrl, domain) {
       const u = new URL($(el).attr('href'), pageUrl);
       const d = domainOf(u.href);
       if (d === domain || d.endsWith(`.${domain}`)) {
-        found.push({ href: u.href, anchor: clean($(el).text()).slice(0, 200), rel: clean($(el).attr('rel')).toLowerCase() });
+        found.push({ href: u.href, anchor: clean($(el).text()).slice(0, 200), rel: clean($(el).attr('rel')).toLowerCase(), exact: targets.length ? matchesTarget(u.href, targets) : undefined });
       }
     } catch {
       /* ignore */
     }
   });
-  found.sort((a, b) => Number(/nofollow|ugc|sponsored/.test(a.rel)) - Number(/nofollow|ugc|sponsored/.test(b.rel)));
+  found.sort((a, b) => Number(Boolean(b.exact)) - Number(Boolean(a.exact)) || Number(/nofollow|ugc|sponsored/.test(a.rel)) - Number(/nofollow|ugc|sponsored/.test(b.rel)));
   return found;
 }
 
-/** Fetches a page and checks whether it links to `domain`. Never throws for HTTP errors. */
-export async function checkBacklink(pageUrl, domain, { signal } = {}) {
+/**
+ * Fetches a page and checks whether it links to the site. With `targets`, `found` means a
+ * link to one of those exact pages; `domainOnly` reports links to the domain that are not.
+ * Never throws for HTTP errors.
+ */
+export async function checkBacklink(pageUrl, domain, { signal, targets = [] } = {}) {
   try {
     const page = await fetchPage(pageUrl, { signal });
-    const links = findLinksTo(page.html, page.url, domain);
-    return { reachable: true, httpStatus: page.status, found: links.length > 0, link: links[0] || null, count: links.length };
+    const links = findLinksTo(page.html, page.url, domain, targets);
+    const hits = targets.length ? links.filter((l) => l.exact) : links;
+    return { reachable: true, httpStatus: page.status, found: hits.length > 0, domainOnly: !hits.length && links.length > 0, link: hits[0] || links[0] || null, count: hits.length };
   } catch (err) {
     return { reachable: false, httpStatus: err.status || 0, found: false, link: null, error: err.message };
   }

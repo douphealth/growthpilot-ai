@@ -209,8 +209,13 @@ export function createManualContent(opportunityId, { title, body }) {
 /** Re-runs quality checks after a human edit. */
 export function recheckContent(contentId) {
   const c = q.get('SELECT * FROM contents WHERE id = ?', contentId);
-  const o = c.opportunity_id ? q.get('SELECT channel, kind FROM opportunities WHERE id = ?', c.opportunity_id) : { channel: c.channel, kind: 'discussion' };
-  const spec = specFor(o.channel, o.kind);
+  return qualityOf(c, { title: c.title, body: c.body });
+}
+
+/** Quality checks for the exact text that would be published for content row `c`. */
+export function qualityOf(c, { title, body }) {
+  const o = c.opportunity_id ? q.get('SELECT channel, kind FROM opportunities WHERE id = ?', c.opportunity_id) : null;
+  const spec = specFor(o?.channel ?? c.channel, o?.kind ?? 'discussion');
   if (spec.noGeneration) return { passed: true, score: 100, checks: [] };
-  return checkQuality({ title: c.title, body: c.body }, spec, qualityContext(c.site_id, c.id));
+  return checkQuality({ title, body }, spec, qualityContext(c.site_id, c.id));
 }

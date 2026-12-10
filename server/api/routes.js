@@ -249,6 +249,8 @@ export function apiRouter() {
     const c = q.get('SELECT * FROM contents WHERE id = ?', cid);
     if (!c) throw bad('Content not found', 404);
     if (['used'].includes(c.status)) throw bad('Content already used — it cannot be edited');
+    const held = q.get(`SELECT id, status FROM actions WHERE content_id = ? AND status IN ('approved', 'running', 'submitted', 'published', 'verified', 'needs_review')`, cid);
+    if (held && ('body' in (req.body || {}) || 'title' in (req.body || {}))) throw bad(`Action #${held.id} is ${held.status.replace('_', ' ')} with this exact text; reject it before editing`, 409);
     const b = req.body || {};
     if ('body' in b || 'title' in b) {
       q.run('UPDATE contents SET body = COALESCE(?, body), title = COALESCE(?, title), updated_at = ? WHERE id = ?', b.body ?? null, b.title ?? null, now(), cid);

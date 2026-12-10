@@ -175,8 +175,9 @@ export async function recheckBacklinks(siteId, { signal } = {}) {
       live++;
       continue;
     }
-    const chk = await checkBacklink(b.source_url, site.domain, { signal });
-    const status = chk.found ? 'live' : chk.reachable ? 'missing' : 'error';
+    // A backlink recorded for a specific page must still point at that page, not just the domain.
+    const chk = await checkBacklink(b.source_url, site.domain, { signal, targets: b.target_url ? [b.target_url] : [] });
+    const status = chk.found ? 'live' : chk.domainOnly ? 'wrong_target' : chk.reachable ? 'missing' : 'error';
     if (status === 'live') live++;
     q.run('UPDATE backlinks SET status = ?, http_status = ?, rel = COALESCE(?, rel), anchor = COALESCE(?, anchor), last_checked = ? WHERE id = ?', status, chk.httpStatus, chk.link?.rel ?? null, chk.link?.anchor ?? null, now(), b.id);
   }

@@ -22,6 +22,35 @@ export const domainOf = (url) => {
   }
 };
 
+const TRACKING_PARAM = /^(utm_[a-z]+|ref|ref_src|fbclid|gclid|dclid|msclkid|mc_cid|mc_eid|igshid|_hsenc|_hsmi)$/i;
+
+/**
+ * Canonical form used to decide whether a link points at a specific page: https and
+ * http are treated alike, "www." and default ports are dropped, the fragment and
+ * tracking parameters (utm_*, ref, gclid…) are removed, remaining query parameters are
+ * sorted, and a trailing slash is ignored. Returns '' for anything that is not http(s).
+ */
+export function canonicalUrl(url, base) {
+  let u;
+  try {
+    u = new URL(url, base);
+  } catch {
+    return '';
+  }
+  if (!/^https?:$/.test(u.protocol)) return '';
+  const host = u.hostname.toLowerCase().replace(/^www\./, '');
+  const params = [...u.searchParams].filter(([k]) => !TRACKING_PARAM.test(k)).sort(([a], [b]) => a.localeCompare(b));
+  const query = params.length ? `?${new URLSearchParams(params)}` : '';
+  const path = u.pathname.replace(/\/+$/, '') || '';
+  return `${host}${u.port && !['80', '443'].includes(u.port) ? `:${u.port}` : ''}${path}${query}`;
+}
+
+/** True when `href` is the same page as one of `targets` (see canonicalUrl). */
+export function matchesTarget(href, targets, base) {
+  const c = canonicalUrl(href, base);
+  return Boolean(c) && targets.some((t) => canonicalUrl(t) === c);
+}
+
 export function tokenize(text) {
   return String(text || '')
     .toLowerCase()
