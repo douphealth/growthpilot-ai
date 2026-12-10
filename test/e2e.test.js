@@ -286,3 +286,160 @@ test('learning engine, autopilot cycle and observability', async () => {
   const jobs = (await call('GET', '/jobs?status=dead')).body;
   assert.deepEqual(jobs.jobs.filter((j) => j.type !== 'execute_action'), [], `no unexpected dead jobs: ${JSON.stringify(jobs.jobs.map((j) => [j.type, j.last_error]))}`);
 });
+
+// ---------------------------------------------------------------------------
+// Regression tests for defects confirmed in the P0 reliability review.
+// ---------------------------------------------------------------------------
+const ts = () => new Date().toISOString();
+let seq = 0;
+function insertAction(fields) {
+  const r = q.run(
+    `INSERT INTO actions (site_id, connector, channel, type, mode, status, idempotency_key, external_url, target_url, finished_at, created_at, updated_at, result)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    siteId, fields.connector || 'manual', fields.channel || 'directory', 'manual', 'manual', fields.status || 'submitted', `test:${++seq}`,
+    fields.external_url || null, fields.target_url || null, fields.finished_at || ts(), ts(), fields.updated_at || ts(), JSON.stringify(fields.result || {}),
+  );
+  return Number(r.lastInsertRowid);
+}
+
+test('P0: a verification re-check is rescheduled instead of being swallowed by its own dedupe key', async () => {
+  const id = insertAction({ external_url: `${mock.base}/does-not-exist` });
+  await call('POST', `/actions/${id}/verify`);
+  await runDueJobs();
+  const job = q.get(`SELECT * FROM jobs WHERE dedupe_key = ? ORDER BY id DESC`, `verify:${id}`);
+  assert.equal(job.status, 'queued', 'a follow-up check is pending');
+  assert.ok(Date.parse(job.run_at) > Date.now() + 5 * 3600_000, 'about six hours later');
+  assert.equal(JSON.parse(q.get('SELECT result FROM actions WHERE id = ?', id).result).verify_attempts, 1);
+});
+
+test('P0: verification requires a link to the exact target page, not just the domain', async () => {
+  const page = `${mock.base}/gh-html/someone/awesome-images/pull/1`; // links to ${mock.base}/site
+  const wrong = insertAction({ external_url: page, target_url: `${mock.base}/site/pricing` });
+  const right = insertAction({ external_url: page, target_url: `${mock.base}/site/?utm_source=directory&utm_campaign=growthpilot` });
+  await call('POST', `/actions/${wrong}/verify`);
+  await call('POST', `/actions/${right}/verify`);
+  await runDueJobs();
+  const w = q.get('SELECT * FROM actions WHERE id = ?', wrong);
+  assert.equal(w.status, 'published');
+  assert.match(JSON.parse(w.result).note, /not to the page this action promoted/);
+  assert.equal(q.get('SELECT status FROM actions WHERE id = ?', right).status, 'verified', 'tracking parameters and a trailing slash do not matter');
+});
+
+// Hand-written drafts (the mock model only has two Mastodon texts, and a third would be a near-duplicate).
+async function mastodonDraft(body) {
+  const c = (await call('POST', `/opportunities/${opp('mastodon', 'social').id}/content`, { body })).body;
+  assert.equal(c.status, 'draft', JSON.stringify(c.quality?.checks?.filter((x) => !x.ok)));
+  return q.get('SELECT * FROM contents WHERE id = ?', c.id);
+}
+
+test('P0: approval validates and freezes the final payload; publishing sends only that', async () => {
+  await call('PUT', '/settings', { approval: { mastodon: 'approval' }, rate_limits: { mastodon: { per_hour: 100, per_day: 100 } } });
+  const content = await mastodonDraft('I built PixelPress because hero images kept blowing our page weight budget. It recompresses PNG and JPEG files without visible loss and runs as a GitHub Action. What do you use for this? #WebPerf');
+  const action = (await call('POST', `/contents/${content.id}/action`)).body;
+  assert.equal(action.status, 'pending_approval');
+
+  // Edits made while approving are quality-checked; failing text is not approved or saved.
+  const spam = await call('POST', `/actions/${action.id}/approve`, { body: 'GAME-CHANGER!!! Upvote now' });
+  assert.equal(spam.status, 400);
+  assert.match(spam.body.error, /fails quality checks/);
+  assert.equal(q.get('SELECT status FROM actions WHERE id = ?', action.id).status, 'pending_approval');
+  assert.equal(q.get('SELECT body FROM contents WHERE id = ?', content.id).body, content.body);
+
+  // Hold execution (emergency stop) so the approved action can be inspected before it runs.
+  await call('POST', '/kill-switch', { on: true });
+  assert.equal((await call('POST', `/actions/${action.id}/approve`)).status, 200);
+  const sealed = q.get('SELECT * FROM actions WHERE id = ?', action.id);
+  assert.equal(sealed.status, 'approved');
+  assert.match(sealed.approved_hash, /^[0-9a-f]{64}$/);
+  // The approved text can no longer be edited through the API…
+  assert.equal((await call('PATCH', `/contents/${content.id}`, { body: `${content.body} edited` })).status, 409);
+  // …and a change made behind its back is not what gets published.
+  q.run('UPDATE contents SET body = ? WHERE id = ?', 'Text nobody approved', content.id);
+  await call('POST', '/kill-switch', { on: false });
+  const before = mock.state.posts.length;
+  await runDueJobs();
+  assert.equal(mock.state.posts.length, before + 1);
+  assert.ok(mock.state.posts.at(-1).status.startsWith(JSON.parse(sealed.approved_payload).body.slice(0, 40)), 'the sealed body was published');
+  assert.ok(!mock.state.posts.at(-1).status.includes('nobody approved'));
+});
+
+test('P0: an altered approval snapshot sends the action back for approval and publishes nothing', async () => {
+  const content = await mastodonDraft('Question for frontend teams: do you gate merges on image size? My side project PixelPress can fail a CI run when an asset grows past a threshold you set. Curious how others handle it. #FrontEnd');
+  const action = (await call('POST', `/contents/${content.id}/action`)).body;
+  await call('POST', '/kill-switch', { on: true });
+  await call('POST', `/actions/${action.id}/approve`);
+  const payload = JSON.parse(q.get('SELECT approved_payload FROM actions WHERE id = ?', action.id).approved_payload);
+  q.run('UPDATE actions SET approved_payload = ? WHERE id = ?', JSON.stringify({ ...payload, body: `${payload.body} plus a sneaky edit` }), action.id);
+  await call('POST', '/kill-switch', { on: false });
+  const before = mock.state.posts.length;
+  await runDueJobs();
+  assert.equal(mock.state.posts.length, before);
+  const a = q.get('SELECT * FROM actions WHERE id = ?', action.id);
+  assert.equal(a.status, 'pending_approval');
+  assert.match(a.last_error, /approval hash/);
+});
+
+test('P0: switching Autopilot off during a cycle is not undone when the cycle finishes', async () => {
+  const { runCycle } = await import('../server/engine/autopilot.js');
+  await call('PATCH', `/sites/${siteId}`, { autopilot: true });
+  const cycle = runCycle(siteId);
+  await call('PATCH', `/sites/${siteId}`, { autopilot: false }); // while discovery is in flight
+  await cycle;
+  const s = q.get('SELECT autopilot, next_cycle_at FROM sites WHERE id = ?', siteId);
+  assert.equal(s.autopilot, 0);
+  assert.equal(s.next_cycle_at, null);
+  assert.equal(q.get(`SELECT COUNT(*) AS n FROM jobs WHERE dedupe_key = ? AND status = 'queued'`, `cycle:${siteId}`).n, 0);
+});
+
+test('P0: AI spend is reserved atomically, reconciled to actual cost, and unpriced models are refused', async () => {
+  const llm = await import('../server/llm/index.js');
+  const { updateSettings } = await import('../server/settings.js');
+  const opts = { model: 'claude-haiku-5-5', inputTokens: 1_000_000, maxOutputTokens: 1_000_000, purpose: 'test' }; // $0.60 worst case
+  updateSettings({ budgets: { llm_daily_usd: llm.spentTodayUsd() + 1 } });
+  const first = llm.reserveBudget(opts);
+  assert.ok(Math.abs(first.estimate - 0.6) < 1e-9);
+  assert.throws(() => llm.reserveBudget(opts), llm.BudgetExceededError, 'a concurrent second call cannot overspend');
+  llm.settleBudget(first, { model: 'claude-haiku-5-5', inputTokens: 1000, outputTokens: 1000 });
+  const third = llm.reserveBudget(opts);
+  llm.releaseBudget(third);
+  assert.equal(q.get('SELECT status FROM llm_usage WHERE id = ?', third.id).status, 'released');
+
+  assert.throws(() => llm.reserveBudget({ ...opts, model: 'mystery-model' }), llm.PricingUnknownError);
+  // A response from an unpriced fallback model keeps the worst-case estimate and is flagged.
+  const r = llm.reserveBudget({ ...opts, inputTokens: 1000, maxOutputTokens: 1000 });
+  llm.settleBudget(r, { model: 'unpriced-fallback', inputTokens: 10, outputTokens: 10 });
+  const row = q.get('SELECT * FROM llm_usage WHERE id = ?', r.id);
+  assert.equal(row.pricing, 'unknown');
+  assert.equal(row.cost_usd, r.estimate);
+  // A reservation never settled (crash) still counts at its estimate.
+  q.run(`UPDATE llm_usage SET status = 'reserved', ts = ? WHERE id = ?`, new Date(Date.now() - 3600_000).toISOString(), third.id);
+  const spentBefore = llm.spentTodayUsd();
+  llm.releaseBudget(llm.reserveBudget({ ...opts, inputTokens: 10, maxOutputTokens: 10 }));
+  assert.equal(q.get('SELECT status FROM llm_usage WHERE id = ?', third.id).status, 'expired');
+  assert.ok(llm.spentTodayUsd() >= spentBefore - 1e-9);
+  updateSettings({ budgets: { llm_daily_usd: 5 } });
+});
+
+test('P0: channels are judged on one window, and only on publications old enough to show traffic', async () => {
+  const { optimizeSite, compareWeeks, MATURITY_DAYS } = await import('../server/engine/optimize.js');
+  q.run('UPDATE sites SET ga4_property = ? WHERE id = ?', 'properties/1', siteId);
+  const day = (n) => new Date(Date.now() - n * 86400_000).toISOString();
+  q.run(`INSERT OR REPLACE INTO metrics (site_id, source, metric, dim, date, value, collected_at) VALUES (?, 'ga4', 'sessions', '', ?, 50, ?)`, siteId, day(40).slice(0, 10), ts());
+  const ids = Array.from({ length: 6 }, () => insertAction({ channel: 'testchan', status: 'published', finished_at: day(2), updated_at: day(2) }));
+  // In-flight submissions are neither successes nor failures.
+  for (let i = 0; i < 5; i++) insertAction({ channel: 'pendingchan', status: 'submitted', finished_at: day(1) });
+  optimizeSite(siteId);
+  const stat = (c) => q.get('SELECT * FROM channel_stats WHERE site_id = ? AND channel = ?', siteId, c);
+  assert.equal(stat('testchan').paused, 0, 'two-day-old posts are too new to judge');
+  assert.equal(stat('pendingchan')?.paused ?? 0, 0, 'unverified submissions do not pause a channel');
+
+  for (const id of ids) q.run('UPDATE actions SET finished_at = ?, updated_at = ? WHERE id = ?', day(MATURITY_DAYS + 6), day(MATURITY_DAYS + 6), id);
+  optimizeSite(siteId);
+  assert.equal(stat('testchan').paused, 1);
+  assert.match(stat('testchan').pause_reason, /live for at least 14 days/);
+
+  // Week-over-week comparisons need 14 contiguous days.
+  const rows = Array.from({ length: 14 }, (_, i) => ({ date: day(i + 3).slice(0, 10), value: i < 7 ? 2 : 1 }));
+  assert.deepEqual([compareWeeks(rows).recent, compareWeeks(rows).prior], [14, 7]);
+  assert.equal(compareWeeks(rows.filter((_, i) => i !== 9)), null, 'a missing day means no comparison');
+});
