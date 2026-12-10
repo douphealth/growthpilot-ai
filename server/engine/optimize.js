@@ -10,7 +10,18 @@ const REFERRAL_CHANNEL = [
 ];
 const channelForReferrer = (src) => REFERRAL_CHANNEL.find(([re]) => re.test(String(src).toLowerCase()))?.[1] || null;
 
-const EXECUTED = new Set(['running', 'submitted', 'published', 'verified', 'failed', 'needs_review']);
+// Measurement window shared by outcomes and traffic, and how long a publication needs
+// before "no traffic" means anything (GA4 lags ~1-2 days; referral traffic builds over weeks).
+export const WINDOW_DAYS = 90;
+export const MATURITY_DAYS = 14;
+
+/** Resolved outcome of an action, or null while it is still in flight / awaiting verification. */
+function outcome(a) {
+  if (a.status === 'failed') return 'failed';
+  if (a.status === 'verified') return 'verified';
+  if (a.status === 'published' || (a.status === 'submitted' && a.result.terminal)) return 'published';
+  return null;
+}
 
 /**
  * Evidence-based learning: recomputes each channel's measured reliability and yield from
@@ -20,19 +31,30 @@ const EXECUTED = new Set(['running', 'submitted', 'published', 'verified', 'fail
 export function optimizeSite(siteId) {
   const log = logger('optimize', { siteId });
   const site = q.get('SELECT * FROM sites WHERE id = ?', siteId);
-  const since = new Date(Date.now() - 90 * 86400_000).toISOString().slice(0, 10);
-  const actions = q.all('SELECT * FROM actions WHERE site_id = ?', siteId).map((a) => ({ ...a, result: parseJson(a.result, {}) }));
+  const sinceIso = new Date(Date.now() - WINDOW_DAYS * 86400_000).toISOString();
+  const since = sinceIso.slice(0, 10);
+  const matureBefore = Date.now() - MATURITY_DAYS * 86400_000;
+  // Same window for outcomes and for the traffic they are judged by.
+  const actions = q.all('SELECT * FROM actions WHERE site_id = ? AND COALESCE(finished_at, updated_at) >= ?', siteId, sinceIso).map((a) => ({ ...a, result: parseJson(a.result, {}) }));
   const ga4Connected = Boolean(site.ga4_property) && q.get(`SELECT COUNT(*) AS n FROM metrics WHERE site_id = ? AND source = 'ga4'`, siteId).n > 0;
+  const ga4From = q.get(`SELECT MIN(date) AS d FROM metrics WHERE site_id = ? AND source IN ('ga4', 'ga4_utm', 'ga4_referral')`, siteId)?.d;
 
   const stats = {};
-  const ch = (c) => (stats[c] = stats[c] || { attempts: 0, published: 0, verified: 0, failures: 0, sessions: 0, key_events: 0, revenue: 0 });
+  const ch = (c) => (stats[c] = stats[c] || { attempts: 0, published: 0, verified: 0, failures: 0, mature: 0, sessions: 0, key_events: 0, revenue: 0 });
   for (const a of actions) {
-    if (!EXECUTED.has(a.status) && !(a.status === 'submitted')) continue;
+    const out = outcome(a);
+    if (!out) continue; // in flight or awaiting verification: neither success nor failure yet
     const s = ch(a.channel);
     s.attempts++;
-    if (['published', 'verified'].includes(a.status) || (a.status === 'submitted' && a.result.terminal)) s.published++;
-    if (a.status === 'verified') s.verified++;
-    if (a.status === 'failed') s.failures++;
+    if (out === 'failed') {
+      s.failures++;
+      continue;
+    }
+    s.published++;
+    if (out === 'verified') s.verified++;
+    // Only publications old enough, and fully inside the GA4 data range, can show "no traffic".
+    const at = Date.parse(a.finished_at || a.updated_at);
+    if (at <= matureBefore && ga4From && a.finished_at?.slice(0, 10) >= ga4From) s.mature++;
   }
   // UTM-attributed outcomes (utm_source = channel, utm_content = opp<ID>)
   const oppOutcome = {};
@@ -69,9 +91,9 @@ export function optimizeSite(siteId) {
         if (n >= 5 && s.published === 0) {
           paused = 1;
           reason = `No successful publication in ${n} attempts`;
-        } else if (ga4Connected && s.published >= 6 && s.sessions === 0 && s.key_events === 0) {
+        } else if (ga4Connected && s.mature >= 6 && s.sessions === 0 && s.key_events === 0) {
           paused = 1;
-          reason = `No measured traffic after ${s.published} publications`;
+          reason = `No measured traffic in ${WINDOW_DAYS} days from ${s.mature} publications live for at least ${MATURITY_DAYS} days`;
         } else if (paused && reason && !prev.manual_override) {
           paused = 0;
           reason = null;
@@ -115,11 +137,10 @@ export function optimizeSite(siteId) {
   }
 
   // Search Console trend: last 7 days vs the 7 before (GSC data lags ~2–3 days).
-  const gsc = q.all(`SELECT date, value FROM metrics WHERE site_id = ? AND source = 'gsc' AND metric = 'clicks' AND dim = '' ORDER BY date DESC LIMIT 14`, siteId);
-  if (gsc.length === 14) {
-    const recent = gsc.slice(0, 7).reduce((s, r) => s + r.value, 0);
-    const prior = gsc.slice(7).reduce((s, r) => s + r.value, 0);
-    insights.push({ type: 'search', subject: 'gsc_clicks', direction: recent >= prior ? 'up' : 'down', text: `Search clicks: ${recent} in the latest 7 days vs ${prior} the week before`, evidence: { recent, prior } });
+  const gscTrend = compareWeeks(q.all(`SELECT date, value FROM metrics WHERE site_id = ? AND source = 'gsc' AND metric = 'clicks' AND dim = ''`, siteId));
+  if (gscTrend) {
+    const { recent, prior, recentRange, priorRange } = gscTrend;
+    insights.push({ type: 'search', subject: 'gsc_clicks', direction: recent >= prior ? 'up' : 'down', text: `Search clicks: ${recent} (${recentRange}) vs ${prior} (${priorRange})`, evidence: gscTrend });
   }
 
   // AI visibility trend
@@ -134,6 +155,21 @@ export function optimizeSite(siteId) {
   scoreSite(siteId);
   log.info(`Optimization pass: ${Object.keys(stats).length} channels evaluated, ${insights.length} insights`);
   return { channels: Object.keys(stats).length, insights: insights.length, ga4Connected };
+}
+
+/**
+ * Two consecutive 7-day calendar windows ending at the latest day with data. Returns null
+ * unless every one of the 14 days is present, so gaps never compare unequal periods.
+ */
+export function compareWeeks(rows) {
+  const byDate = new Map(rows.map((r) => [r.date, r.value]));
+  if (!byDate.size) return null;
+  const end = [...byDate.keys()].sort().at(-1);
+  const day = (offset) => new Date(Date.parse(`${end}T00:00:00Z`) - offset * 86400_000).toISOString().slice(0, 10);
+  const days = Array.from({ length: 14 }, (_, i) => day(i));
+  if (!days.every((d) => byDate.has(d))) return null;
+  const sum = (ds) => ds.reduce((n, d) => n + byDate.get(d), 0);
+  return { recent: sum(days.slice(0, 7)), prior: sum(days.slice(7)), recentRange: `${days[6]}–${days[0]}`, priorRange: `${days[13]}–${days[7]}` };
 }
 
 export { channelForReferrer };
