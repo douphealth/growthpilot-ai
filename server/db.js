@@ -272,6 +272,17 @@ const MIGRATIONS = [
   );
   CREATE INDEX llm_usage_ts ON llm_usage(ts);
   `,
+  // v2 — immutable approvals, exact link targets, AI budget reservations
+  `
+  ALTER TABLE actions ADD COLUMN approved_payload TEXT;
+  ALTER TABLE actions ADD COLUMN approved_hash TEXT;
+  ALTER TABLE actions ADD COLUMN approved_at TEXT;
+  ALTER TABLE actions ADD COLUMN target_url TEXT;
+  ALTER TABLE llm_usage ADD COLUMN status TEXT NOT NULL DEFAULT 'settled';
+  ALTER TABLE llm_usage ADD COLUMN estimate_usd REAL NOT NULL DEFAULT 0;
+  ALTER TABLE llm_usage ADD COLUMN pricing TEXT NOT NULL DEFAULT 'known';
+  CREATE INDEX llm_usage_status ON llm_usage(status);
+  `,
 ];
 
 let db;
