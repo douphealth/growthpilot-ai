@@ -13,6 +13,7 @@ import { bus, logger } from './lib/log.js';
 import { recoverStale } from './jobs/queue.js';
 import { runSlice, nextWakeAt, abortAll } from './jobs/worker.js';
 import { createApp } from './index.js';
+import { registerRuntime } from './lib/runtime.js';
 
 const PORT = 8787;
 const log = logger('cloudflare');
@@ -27,6 +28,14 @@ export class GrowthPilot extends DurableObject {
     config.setupToken = process.env.GP_SETUP_TOKEN || '';
     assertValidConfig();
     openDurableDb(ctx.storage);
+    const v = env.CF_VERSION_METADATA;
+    registerRuntime({
+      kind: 'cloudflare',
+      version: { id: v?.id || null, tag: v?.tag || null, timestamp: v?.timestamp || null },
+      alarmAt: () => ctx.storage.getAlarm(),
+      // Durable Object SQLite keeps 30 days of point-in-time recovery; this names "now".
+      bookmark: () => (ctx.storage.getCurrentBookmark ? ctx.storage.getCurrentBookmark() : null),
+    });
     if (!process.env.GP_MASTER_KEY) setMasterKeyStore({ get: () => meta.get('master_key'), set: (v) => meta.set('master_key', v) });
     loadMasterKey();
     // A new instance means any job marked running belonged to an evicted one.

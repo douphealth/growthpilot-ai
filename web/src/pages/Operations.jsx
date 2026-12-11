@@ -155,14 +155,48 @@ function UsageView() {
   );
 }
 
+const ALERT_TONE = { critical: 'red', warning: 'amber', info: 'blue' };
+const mins = (ms) => (ms == null ? '—' : ms < 60_000 ? `${Math.round(ms / 1000)} s` : `${Math.round(ms / 60_000)} min`);
+
+/** Readiness, scheduler, queue age, analytics freshness and what to do about each alert. */
+function HealthCard() {
+  const { data, loading } = useApi('/ops/health', { live: ['job', 'kill_switch'] });
+  if (loading && !data) return <Card><Spinner /></Card>;
+  if (!data) return null;
+  const v = data.version || {};
+  return (
+    <Card title="System health" subtitle={`App ${v.app}${v.deployment ? ` · deployment ${v.deployment.slice(0, 8)}` : ''}${v.deployed_at ? ` (${timeAgo(v.deployed_at)})` : ''} · schema v${v.schema} · ${v.runtime}`}
+      actions={<a className="text-sm text-[#1b64be] hover:underline" href="/api/ops/backup" download>Download backup</a>}>
+      <div className="grid gap-4 sm:grid-cols-4">
+        <Stat label="Status" value={data.ready ? 'Ready' : 'Not ready'} />
+        <Stat label="Scheduler last ran" value={data.scheduler.heartbeat_at ? timeAgo(data.scheduler.heartbeat_at) : 'never'} />
+        <Stat label="Oldest waiting job" value={mins(data.queue.oldest_due_age_ms)} />
+        <Stat label="Next wake-up" value={data.scheduler.alarm_at ? timeAgo(data.scheduler.alarm_at) : data.scheduler.alarm_at === null ? 'none set' : 'continuous'} />
+      </div>
+      {data.alerts.length === 0 ? <p className="mt-4 text-sm text-[#0f7d23]">No alerts.</p> : (
+        <ul className="mt-4 divide-y divide-zinc-100 rounded-lg border border-zinc-200">
+          {data.alerts.map((a, i) => (
+            <li key={`${a.code}${i}`} className="flex gap-3 p-3 text-sm">
+              <Badge tone={ALERT_TONE[a.level] || 'gray'}>{a.level}</Badge>
+              <div><div className="text-zinc-900">{a.message}</div><div className="text-xs text-zinc-500">{a.action}</div></div>
+            </li>
+          ))}
+        </ul>
+      )}
+      <p className="mt-3 text-[11px] text-zinc-500">Backups contain every table; saved credentials stay encrypted and need the same GP_MASTER_KEY to be read after a restore. Login sessions and the stored key are left out.</p>
+    </Card>
+  );
+}
+
 export default function Operations() {
   const [tab, setTab] = useState('jobs');
   return (
     <div className="mx-auto max-w-6xl space-y-5">
       <div>
         <h1 className="text-xl font-semibold tracking-tight">Operations</h1>
-        <p className="text-sm text-zinc-500">Background jobs, the execution log and AI spend.</p>
+        <p className="text-sm text-zinc-500">Health, background jobs, the execution log and AI spend.</p>
       </div>
+      <HealthCard />
       <Tabs tabs={[{ id: 'jobs', label: 'Jobs' }, { id: 'logs', label: 'Activity log' }, { id: 'usage', label: 'AI usage' }]} active={tab} onChange={setTab} />
       {tab === 'jobs' && <JobsView />}
       {tab === 'logs' && <LogsView />}

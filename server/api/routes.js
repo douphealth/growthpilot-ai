@@ -17,6 +17,8 @@ import { siblingReport } from '../engine/siblings.js';
 import { strikingDistance } from '../engine/demand.js';
 import { scoreSite } from '../engine/score.js';
 import { loadValueModel } from '../engine/value.js';
+import { operationalStatus } from '../engine/health.js';
+import { exportSnapshot } from '../engine/backup.js';
 import { adminExists, setupAdmin, setupTokenRequired, login, logout, isAuthenticated, requireAuth, changePassword } from './auth.js';
 
 const h = (fn) => async (req, res) => {
@@ -437,6 +439,19 @@ export function apiRouter() {
   }));
 
   // ---------- operations
+  r.get('/ops/health', h(() => operationalStatus()));
+  // Logical backup of every table (credentials stay encrypted; sessions and the stored
+  // master key are excluded). Restore it into an empty instance with scripts/restore.mjs.
+  r.get('/ops/backup', (req, res, next) => {
+    try {
+      const snap = exportSnapshot();
+      res.setHeader('content-disposition', `attachment; filename="growthpilot-backup-${snap.created_at.slice(0, 10)}.json"`);
+      res.setHeader('cache-control', 'no-store');
+      res.json(snap);
+    } catch (err) {
+      next(err);
+    }
+  });
   r.get('/jobs', h((req) => {
     const st = req.query.status ? String(req.query.status).split(',') : ['queued', 'running', 'dead'];
     return { stats: queueStats(), jobs: q.all(`SELECT * FROM jobs WHERE status IN (${st.map(() => '?').join(',')}) ORDER BY id DESC LIMIT 200`, ...st).map((j) => ({ ...j, payload: parseJson(j.payload, {}), result: parseJson(j.result, null) })) };

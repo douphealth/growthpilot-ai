@@ -53,6 +53,20 @@ export function startMockServer() {
       const body = `## Why images dominate page weight\n\n${[0, 1, 2, 3].map(para).join('\n\n')}\n\nA tool I maintain, [PixelPress](${link}), automates lossless recompression in a build step.\n\n${[4, 5, 6, 7].map(para).join('\n\n')}\n\n## Wrapping up\n\nCompress in CI so regressions never reach production.`;
       return { title: 'A practical workflow for lossless image compression in CI', body, tags: ['webperf', 'images', 'javascript', 'devops'], angle: 'tutorial: CI image workflow', value_summary: 'Teaches an image audit workflow', extras: { tagline: '', short_description: '', categories: '', pr_body: '' } };
     }
+    if (/Format: Directory listing/.test(prompt)) {
+      // Distinct wording per directory, as a real draft would be (near-duplicates are blocked).
+      const n = Number(/cap-target-(\d+)/.exec(prompt)?.[1] ?? state.anthropicCalls.length);
+      state.anthropicCalls.push('listing');
+      const bodies = [
+        'Online shops accumulate thousands of product photos. PixelPress recompresses each PNG and JPEG without visible change, so category pages load faster on slow mobile connections and the storage bill shrinks month after month.',
+        'Portfolio sites live or die by image quality. This open-source command keeps every pixel identical while stripping editor metadata and redundant chunks, which matters when a gallery holds hundreds of high-resolution exports.',
+        'Writers who paste screenshots into tutorials rarely optimise them. A pre-commit hook built on PixelPress catches oversized captures before they are published and reports how many kilobytes each one saved.',
+        'Agencies juggling dozens of client websites need one repeatable step. PixelPress runs inside any CI provider, fails a build when an asset grows past a budget, and prints a short summary reviewers can read in seconds.',
+        'Documentation teams embed diagrams that start as huge exports from drawing tools. Running the compressor in the docs build trims those files losslessly, keeping the published manual quick to browse even offline.',
+        'Campaign landing pages often reuse the same hero banner in several sizes. The tool deduplicates identical frames, recompresses the rest, and leaves a manifest so marketers can confirm nothing changed visually.',
+      ];
+      return { title: `PixelPress listing ${n + 1}`, body: bodies[n % bodies.length], tags: [], angle: `listing ${n}`, value_summary: 'Describes the tool for this audience', extras: { tagline: 'Lossless image compression for builds', short_description: 'Open-source lossless PNG/JPEG compressor', categories: 'Developer tools', pr_body: '' } };
+    }
     return { title: 'Add PixelPress', body: `- [PixelPress](${link}) - Open-source CLI for lossless PNG and JPEG compression.`, tags: [], angle: 'list entry', value_summary: 'Adds a relevant tool', extras: { tagline: '', short_description: '', categories: '', pr_body: 'Adds PixelPress.' } };
   };
 
