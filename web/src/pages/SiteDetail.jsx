@@ -110,7 +110,16 @@ function SiblingsCard({ siteId }) {
 function OpportunitiesTab({ site }) {
   const [status, setStatus] = useState('new');
   const [channel, setChannel] = useState('');
-  const { data, loading, reload } = useApi(`/sites/${site.id}/opportunities?status=${status}${channel ? `&channel=${channel}` : ''}`);
+  const listPath = `/sites/${site.id}/opportunities?status=${status}${channel ? `&channel=${channel}` : ''}&limit=50`;
+  const { data, loading, reload } = useApi(listPath);
+  // Further pages are fetched on demand; live refreshes update the first page only.
+  const [extra, setExtra] = useState({ path: '', items: [], cursor: undefined });
+  const more = extra.path === listPath ? extra : { items: [], cursor: undefined };
+  const first = data?.items || [];
+  const seen = new Set(first.map((o) => o.id));
+  const rows = [...first, ...more.items.filter((o) => !seen.has(o.id))];
+  const nextCursor = more.cursor !== undefined ? more.cursor : data?.next_cursor;
+  const loadMore = () => run('more', () => api(`${listPath}&cursor=${nextCursor}`).then((r) => setExtra({ path: listPath, items: [...more.items, ...r.items], cursor: r.next_cursor })));
   const [open, setOpen] = useState(null);
   const [writing, setWriting] = useState(null);
   const [busy, run] = useAction();
@@ -131,13 +140,13 @@ function OpportunitiesTab({ site }) {
         </Select>
         <Button className="ml-auto" loading={busy === 'disc'} onClick={() => run('disc', () => api(`/sites/${site.id}/discover`, { method: 'POST' }), 'Discovery queued')}>Discover now</Button>
       </div>
-      {loading && !data ? <div className="space-y-3">{[0, 1, 2].map((i) => <Skeleton key={i} className="h-20 rounded-2xl" />)}</div> : !data?.length ? <Empty title="No opportunities here">Run discovery, or change the filter.</Empty> : (
+      {loading && !data ? <div className="space-y-3">{[0, 1, 2].map((i) => <Skeleton key={i} className="h-20 rounded-2xl" />)}</div> : !rows.length ? <Empty title="No opportunities here">Run discovery, or change the filter.</Empty> : (
         <Card pad={false}>
           <div className="overflow-x-auto scroll-thin">
             <table className="w-full text-sm">
               <thead className="border-b border-line bg-surface-2 text-left text-[11px] uppercase tracking-wider text-zinc-500"><tr>{['Priority', 'Expected', 'Channel', 'Opportunity', 'Risk', 'Status', ''].map((h) => <th key={h} className="px-4 py-2.5 font-medium">{h}</th>)}</tr></thead>
               <tbody className="divide-y divide-line">
-                {data.map((o) => (
+                {rows.map((o) => (
                   <Fragment key={o.id}>
                     <tr className="cursor-pointer hover:bg-zinc-50" onClick={() => setOpen(open === o.id ? null : o.id)}>
                       <td className="px-4 py-3"><ScoreBar score={Math.round(o.priority ?? o.score)} /></td>
@@ -168,6 +177,10 @@ function OpportunitiesTab({ site }) {
                 ))}
               </tbody>
             </table>
+          </div>
+          <div className="flex items-center justify-between border-t border-line px-4 py-2.5 text-xs text-zinc-500">
+            <span>Showing {rows.length} of {data?.total ?? rows.length}</span>
+            {nextCursor && <Button size="sm" loading={busy === 'more'} onClick={loadMore}>Load more</Button>}
           </div>
         </Card>
       )}
