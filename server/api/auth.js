@@ -1,3 +1,4 @@
+import crypto from 'node:crypto';
 import { q, now } from '../db.js';
 import { config } from '../config.js';
 import { hashPassword, verifyPassword, randomToken } from '../lib/crypto.js';
@@ -16,8 +17,17 @@ export function parseCookies(header = '') {
 
 export const adminExists = () => Boolean(q.get('SELECT id FROM admin WHERE id = 1'));
 
-export function setupAdmin(password) {
+export const setupTokenRequired = () => Boolean(config.setupToken) || config.requireSetupToken;
+
+export function setupAdmin(password, token) {
   if (adminExists()) throw Object.assign(new Error('Already set up'), { status: 409 });
+  if (config.setupToken) {
+    const a = Buffer.from(String(token ?? ''));
+    const b = Buffer.from(config.setupToken);
+    if (a.length !== b.length || !crypto.timingSafeEqual(a, b)) throw Object.assign(new Error('Invalid setup token'), { status: 403 });
+  } else if (config.requireSetupToken) {
+    throw Object.assign(new Error('This deployment needs a setup token before the workspace can be created. Set the GP_SETUP_TOKEN secret (Worker → Settings → Variables and secrets), then enter it here.'), { status: 503 });
+  }
   if (typeof password !== 'string' || password.length < 10) throw Object.assign(new Error('Password must be at least 10 characters'), { status: 400 });
   q.run('INSERT INTO admin (id, password_hash, created_at) VALUES (1, ?, ?)', hashPassword(password), now());
 }

@@ -1,7 +1,7 @@
 import crypto from 'node:crypto';
 import { http, HttpError } from '../lib/http.js';
 import { config } from '../config.js';
-import { domainOf } from '../lib/text.js';
+import { domainOf, matchesTarget } from '../lib/text.js';
 
 const devtoHeaders = (cfg) => ({ 'api-key': cfg.apiKey, accept: 'application/vnd.forem.api-v1+json' });
 const devtoTag = (t) => String(t).toLowerCase().replace(/[^a-z0-9]/g, '').slice(0, 30);
@@ -131,7 +131,7 @@ export const bluesky = {
     const rkey = res.uri.split('/').pop();
     return { externalId: res.uri, url: `https://bsky.app/profile/${s.handle}/post/${rkey}`, state: 'submitted' };
   },
-  async verify(cfg, action, { domain }) {
+  async verify(cfg, action, { domain, targets = [] }) {
     const s = await this.session(cfg);
     const res = (await http(`${cfg.service}/xrpc/app.bsky.feed.getPosts?uris=${encodeURIComponent(action.external_id)}`, { headers: { authorization: `Bearer ${s.accessJwt}` } })).json();
     const post = res.posts?.[0];
@@ -140,8 +140,9 @@ export const bluesky = {
       ...(post.record?.facets || []).flatMap((f) => f.features.map((x) => x.uri)),
       post.record?.embed?.external?.uri,
     ].filter(Boolean);
-    const link = uris.find((u) => domainOf(u) === domain);
-    return { exists: true, live: true, url: action.external_url, linkFound: Boolean(link), link: link ? { href: link, rel: 'social' } : null };
+    const link = uris.find((u) => matchesTarget(u, targets)) || uris.find((u) => domainOf(u) === domain);
+    const exact = Boolean(link) && matchesTarget(link, targets);
+    return { exists: true, live: true, url: action.external_url, linkFound: exact, domainOnly: Boolean(link) && !exact, link: link ? { href: link, rel: 'social' } : null };
   },
   async searchPosts(cfg, query, signal) {
     const s = await this.session(cfg, signal);
@@ -177,12 +178,13 @@ export const mastodon = {
     })).json();
     return { externalId: res.id, url: res.url, state: 'submitted', idempotentRetry: true };
   },
-  async verify(cfg, action, { domain }) {
+  async verify(cfg, action, { domain, targets = [] }) {
     try {
       const st = (await http(`${this.base(cfg)}/api/v1/statuses/${action.external_id}`, { headers: { authorization: `Bearer ${cfg.accessToken}` } })).json();
       const hrefs = [...String(st.content).matchAll(/href="([^"]+)"/g)].map((m) => m[1].replace(/&amp;/g, '&'));
-      const link = hrefs.find((h) => domainOf(h) === domain);
-      return { exists: true, live: true, url: st.url, linkFound: Boolean(link), link: link ? { href: link, rel: 'social' } : null };
+      const link = hrefs.find((h) => matchesTarget(h, targets)) || hrefs.find((h) => domainOf(h) === domain);
+      const exact = Boolean(link) && matchesTarget(link, targets);
+      return { exists: true, live: true, url: st.url, linkFound: exact, domainOnly: Boolean(link) && !exact, link: link ? { href: link, rel: 'social' } : null };
     } catch (err) {
       if (err.status === 404) return { exists: false, live: false };
       throw err;

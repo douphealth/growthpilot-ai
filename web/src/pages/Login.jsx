@@ -2,8 +2,9 @@ import { useState } from 'react';
 import { api } from '../api.js';
 import { Button, Field, Input } from '../components/ui.jsx';
 
-export default function Login({ setupRequired, onDone }) {
+export default function Login({ setupRequired, tokenRequired, onDone }) {
   const [password, setPassword] = useState('');
+  const [token, setToken] = useState('');
   const [confirm, setConfirm] = useState('');
   const [error, setError] = useState('');
   const [busy, setBusy] = useState(false);
@@ -13,7 +14,7 @@ export default function Login({ setupRequired, onDone }) {
     if (setupRequired && password !== confirm) return setError('Passwords do not match');
     setBusy(true);
     try {
-      await api(setupRequired ? '/auth/setup' : '/auth/login', { method: 'POST', body: { password } });
+      await api(setupRequired ? '/auth/setup' : '/auth/login', { method: 'POST', body: setupRequired ? { password, setup_token: token || undefined } : { password } });
       onDone();
     } catch (err) {
       setError(err.message);
@@ -32,8 +33,13 @@ export default function Login({ setupRequired, onDone }) {
           </div>
         </div>
         <div className="space-y-4">
+          {setupRequired && tokenRequired && (
+            <Field label="Setup token" help="The GP_SETUP_TOKEN secret set on this deployment. It proves you own it.">
+              <Input type="password" autoComplete="off" value={token} onChange={(e) => setToken(e.target.value)} required />
+            </Field>
+          )}
           <Field label="Password" help={setupRequired ? 'At least 10 characters. Stored as a salted scrypt hash.' : undefined}>
-            <Input type="password" autoFocus autoComplete={setupRequired ? 'new-password' : 'current-password'} value={password} onChange={(e) => setPassword(e.target.value)} required minLength={setupRequired ? 10 : 1} />
+            <Input type="password" autoFocus={!tokenRequired} autoComplete={setupRequired ? 'new-password' : 'current-password'} value={password} onChange={(e) => setPassword(e.target.value)} required minLength={setupRequired ? 10 : 1} />
           </Field>
           {setupRequired && (
             <Field label="Confirm password">

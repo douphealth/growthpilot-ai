@@ -13,7 +13,8 @@ import { createAction, approveAction, rejectAction, completeManual, getAction } 
 import { setAutopilot } from '../engine/autopilot.js';
 import { visibilitySummary } from '../engine/visibility.js';
 import { spentTodayUsd, llmAvailable } from '../llm/index.js';
-import { adminExists, setupAdmin, login, logout, isAuthenticated, requireAuth, changePassword } from './auth.js';
+import { siblingReport } from '../engine/siblings.js';
+import { adminExists, setupAdmin, setupTokenRequired, login, logout, isAuthenticated, requireAuth, changePassword } from './auth.js';
 
 const h = (fn) => async (req, res) => {
   try {
@@ -46,10 +47,13 @@ export function apiRouter() {
   r.use(express.json({ limit: '1mb' }));
 
   // ---------- public
-  r.get('/auth/status', h((req) => ({ setup_required: !adminExists(), authenticated: isAuthenticated(req) })));
+  r.get('/auth/status', h((req) => {
+    const setupRequired = !adminExists();
+    return { setup_required: setupRequired, setup_token_required: setupRequired && setupTokenRequired(), authenticated: isAuthenticated(req) };
+  }));
   r.post('/auth/setup', h((req, res) => {
     if (req.headers['x-gp-csrf'] !== '1') throw bad('Missing CSRF header', 403);
-    setupAdmin(req.body?.password);
+    setupAdmin(req.body?.password, req.body?.setup_token);
     login(req, res, req.body.password);
     return { ok: true };
   }));
@@ -162,6 +166,8 @@ export function apiRouter() {
     };
   }));
 
+  r.get('/sites/:id/siblings', h(async (req) => siblingReport(mustSite(id(req)).domain)));
+
   r.patch('/sites/:id', h((req) => {
     const site = mustSite(id(req));
     const b = req.body || {};
@@ -249,6 +255,8 @@ export function apiRouter() {
     const c = q.get('SELECT * FROM contents WHERE id = ?', cid);
     if (!c) throw bad('Content not found', 404);
     if (['used'].includes(c.status)) throw bad('Content already used — it cannot be edited');
+    const held = q.get(`SELECT id, status FROM actions WHERE content_id = ? AND status IN ('approved', 'running', 'submitted', 'published', 'verified', 'needs_review')`, cid);
+    if (held && ('body' in (req.body || {}) || 'title' in (req.body || {}))) throw bad(`Action #${held.id} is ${held.status.replace('_', ' ')} with this exact text; reject it before editing`, 409);
     const b = req.body || {};
     if ('body' in b || 'title' in b) {
       q.run('UPDATE contents SET body = COALESCE(?, body), title = COALESCE(?, title), updated_at = ? WHERE id = ?', b.body ?? null, b.title ?? null, now(), cid);

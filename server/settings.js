@@ -12,6 +12,8 @@ export const DEFAULT_SETTINGS = {
       'claude-haiku-5-5': { input: 0.1, output: 0.5 },
       'claude-fable-5-2': { input: 8, output: 40 },
     },
+    // Server-side web search, billed per search on top of tokens (AI-visibility checks).
+    web_search_usd_per_1k: 10,
   },
   budgets: {
     llm_daily_usd: 5,
@@ -43,6 +45,14 @@ export const DEFAULT_SETTINGS = {
     pause_after_consecutive_failures: 5,
     reanalyze_after_days: 14,
     visibility_every_days: 7,
+  },
+  // Coordination with sibling engines that publish portfolio-coord/1 files (see README).
+  siblings: {
+    enabled: true,
+    owner: 'douphealth',
+    branch: 'main',
+    repos: ['index-engine', 'aeo-optimization', 'backlink-command-center', 'amazon-optimization'],
+    indexnow_owner: 'amazon-optimization',
   },
   scoring: {
     weights: {
@@ -99,12 +109,20 @@ export function updateSettings(patch) {
     if (!VALID_MODES.has(v)) throw new Error(`approval.${k} must be auto, approval or manual`);
   }
   if (!(next.budgets.llm_daily_usd >= 0)) throw new Error('budgets.llm_daily_usd must be >= 0');
+  for (const [model, p] of Object.entries(next.llm?.pricing || {})) {
+    if (!(p && p.input >= 0 && p.output >= 0 && (p.per_request ?? 0) >= 0)) throw new Error(`llm.pricing.${model} needs non-negative input and output prices (USD per million tokens)`);
+  }
   if (!(next.budgets.max_actions_per_day >= 0)) throw new Error('budgets.max_actions_per_day must be >= 0');
   for (const [k, v] of Object.entries(next.rate_limits || {})) {
     if (!(v.per_hour >= 0 && v.per_day >= 0)) throw new Error(`rate_limits.${k} must have non-negative per_hour/per_day`);
   }
   for (const [k, v] of Object.entries(next.scoring.weights)) {
     if (!(v >= 0 && v <= 1)) throw new Error(`scoring.weights.${k} must be between 0 and 1`);
+  }
+  const sib = next.siblings || {};
+  const ghName = /^[A-Za-z0-9_.-]{1,100}$/;
+  if (!ghName.test(sib.owner || '') || !ghName.test(sib.branch || '') || !Array.isArray(sib.repos) || !sib.repos.every((r) => ghName.test(r)) || !(sib.indexnow_owner === '' || ghName.test(sib.indexnow_owner || ''))) {
+    throw new Error('siblings needs a GitHub owner, branch and repository names (letters, digits, "-", "_", ".")');
   }
   if (!['low', 'medium', 'high', 'xhigh', 'max'].includes(next.llm.effort)) throw new Error('llm.effort is invalid');
   const ts = now();

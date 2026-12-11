@@ -14,7 +14,9 @@
     "build": "vite build --config web/vite.config.js",
     "test": "node --disable-warning=ExperimentalWarning --test \"test/*.test.js\"",
     "dev:cf": "npm run build && wrangler dev",
-    "deploy": "npm run build && wrangler deploy"
+    "deploy": "npm run build && wrangler deploy",
+    "deploy:staging": "npm run build && wrangler deploy --env staging",
+    "smoke": "node scripts/smoke.mjs"
   },
   "dependencies": {
     "@anthropic-ai/sdk": "^1.19.0",

@@ -3,7 +3,7 @@
 import http from 'node:http';
 
 export function startMockServer() {
-  const state = { posts: [], devto: [], indexnow: [], anthropicCalls: [], indexnowKey: 'testkey1234567890' };
+  const state = { posts: [], devto: [], indexnow: [], anthropicCalls: [], indexnowKey: 'testkey1234567890', raw: {} };
   let base = '';
 
   const page = () => `<!doctype html><html lang="en"><head>
@@ -69,6 +69,11 @@ export function startMockServer() {
       const p = u.pathname;
       const body = raw ? (() => { try { return JSON.parse(raw); } catch { return raw; } })() : null;
 
+      // raw.githubusercontent.com stand-in: state.raw['owner/repo/branch/path'] = text
+      if (p.startsWith('/raw/')) {
+        const text = state.raw[p.slice(5)];
+        return text === undefined ? (res.writeHead(404), res.end('404: Not Found')) : (res.writeHead(200, { 'content-type': 'text/plain' }), res.end(text));
+      }
       if (p === '/site') return res.writeHead(200, { 'content-type': 'text/html' }), res.end(page());
       if (p === `/${state.indexnowKey}.txt`) return res.writeHead(200, { 'content-type': 'text/plain' }), res.end(state.indexnowKey);
       if (p === '/indexnow/indexnow' && req.method === 'POST') {

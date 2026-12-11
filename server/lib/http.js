@@ -3,7 +3,7 @@ import net from 'node:net';
 import { config } from '../config.js';
 
 export class HttpError extends Error {
-  constructor(message, { status = 0, body = '', retryAfterMs = 0, url = '', network = false } = {}) {
+  constructor(message, { status = 0, body = '', retryAfterMs = 0, url = '', network = false, circuit = false } = {}) {
     super(message);
     this.name = 'HttpError';
     this.status = status;
@@ -12,9 +12,11 @@ export class HttpError extends Error {
     this.url = url;
     // network=true means we do not know whether the remote side processed the request.
     this.network = network;
+    // circuit=true: refused locally because the host keeps failing; nothing was sent.
+    this.circuit = circuit;
   }
   get retryable() {
-    return this.network || this.status === 429 || this.status >= 500;
+    return this.network || this.circuit || this.status === 429 || this.status >= 500;
   }
 }
 
@@ -80,6 +82,30 @@ function retryAfter(res) {
   return Number.isNaN(d) ? 0 : Math.max(0, d - Date.now());
 }
 
+// Per-host circuit breaker: after repeated failures (network errors, 429, 5xx) a host is
+// skipped for a cool-down that doubles while it keeps failing, so a provider outage turns
+// into fast deferrals instead of every job burning its timeout and retries on it.
+const CIRCUIT_THRESHOLD = 5;
+const CIRCUIT_BASE_MS = 60_000;
+const CIRCUIT_MAX_MS = 15 * 60_000;
+const circuits = new Map();
+export function circuitState(host) {
+  return circuits.get(host) || { failures: 0, openUntil: 0, opens: 0 };
+}
+function recordOutcome(host, ok, retryAfterMs = 0) {
+  if (ok) return void circuits.delete(host);
+  const c = circuitState(host);
+  c.failures++;
+  if (c.failures >= CIRCUIT_THRESHOLD || retryAfterMs > CIRCUIT_BASE_MS) {
+    const wait = Math.max(retryAfterMs, Math.min(CIRCUIT_MAX_MS, CIRCUIT_BASE_MS * 2 ** c.opens));
+    c.openUntil = Date.now() + wait;
+    c.opens++;
+    c.failures = 0;
+  }
+  circuits.set(host, c);
+}
+export const resetCircuits = () => circuits.clear();
+
 /**
  * fetch with timeouts, capped bodies, polite per-host pacing, retries for idempotent
  * requests on network errors / 429 / 5xx, and optional SSRF protection across redirects.
@@ -104,6 +130,11 @@ export async function http(url, opts = {}) {
     h['content-type'] = 'application/json';
   }
 
+  const host = new URL(url).host;
+  const breaker = circuitState(host);
+  if (breaker.openUntil > Date.now()) {
+    throw new HttpError(`${host} is failing repeatedly; requests paused for ${Math.ceil((breaker.openUntil - Date.now()) / 1000)}s`, { url, circuit: true, retryAfterMs: breaker.openUntil - Date.now() });
+  }
   let attempt = 0;
   for (;;) {
     let current = url;
@@ -117,7 +148,9 @@ export async function http(url, opts = {}) {
           res = await fetch(current, { method, headers: h, body: payload, signal: sig, redirect: publicOnly ? 'manual' : 'follow' });
         } catch (err) {
           if (signal?.aborted) throw err;
-          throw new HttpError(`Network error for ${new URL(current).host}: ${err.cause?.code || err.name || err.message}`, { url: current, network: true });
+          // Name the real cause (TLS, DNS, reset, timeout…): "Error" alone is undiagnosable.
+          const why = [err.cause?.code, err.cause?.message, err.name === 'TimeoutError' ? 'timed out' : null, err.message].filter((x) => x && x !== 'Error' && x !== 'fetch failed')[0] || 'connection failed';
+          throw new HttpError(`Network error for ${new URL(current).host}: ${why}`, { url: current, network: true });
         }
         if (publicOnly && res.status >= 300 && res.status < 400 && res.headers.get('location')) {
           if (hop >= redirects) throw new HttpError('Too many redirects', { url: current });
@@ -133,6 +166,7 @@ export async function http(url, opts = {}) {
           status: res.status, body: text, retryAfterMs: retryAfter(res), url: current,
         });
       }
+      recordOutcome(host, true);
       return {
         status: res.status,
         url: current,
@@ -147,6 +181,11 @@ export async function http(url, opts = {}) {
         },
       };
     } catch (err) {
+      if (err instanceof HttpError && !err.circuit && !signal?.aborted) {
+        // A 4xx answer means the host is up; only the final retryable failure counts against it.
+        if (!err.retryable) recordOutcome(host, true);
+        else if (attempt >= retries) recordOutcome(host, false, err.retryAfterMs);
+      }
       if (!(err instanceof HttpError) || !err.retryable || attempt >= retries || signal?.aborted) throw err;
       attempt++;
       const backoff = Math.min(30000, err.retryAfterMs || 500 * 2 ** attempt + Math.random() * 300);

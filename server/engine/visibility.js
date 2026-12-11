@@ -4,7 +4,7 @@ import { domainOf } from '../lib/text.js';
 import { getSettings } from '../settings.js';
 import { loadIntegration } from '../integrations.js';
 import { CONNECTORS } from '../connectors/index.js';
-import { askWithWebSearch, llmAvailable, recordUsage, checkBudget } from '../llm/index.js';
+import { askWithWebSearch, llmAvailable, withBudget, estimateTokens } from '../llm/index.js';
 import { logger } from '../lib/log.js';
 
 const esc = (s) => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
@@ -20,10 +20,16 @@ function providers() {
       id,
       model: () => integ.config.model,
       ask: async (prompt, ctx) => {
-        checkBudget();
-        const r = await CONNECTORS[id].ask(integ.config, prompt, ctx.signal);
-        recordUsage({ provider: id, model: r.model, requestedModel: integ.config.model, inputTokens: r.usage.input, outputTokens: r.usage.output, purpose: 'visibility', siteId: ctx.siteId });
-        return r;
+        const { res } = await withBudget(
+          {
+            provider: id, model: integ.config.model, purpose: 'visibility', siteId: ctx.siteId,
+            // these providers search the web themselves; allow for retrieved context
+            inputTokens: estimateTokens(prompt) + 30000, maxOutputTokens: 4000,
+            settle: (r) => ({ model: r.model, inputTokens: r.usage.input, outputTokens: r.usage.output }),
+          },
+          () => CONNECTORS[id].ask(integ.config, prompt, ctx.signal),
+        );
+        return res;
       },
     });
   }

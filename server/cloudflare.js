@@ -6,7 +6,7 @@
 import http from 'node:http';
 import { DurableObject } from 'cloudflare:workers';
 import { handleAsNodeRequest } from 'cloudflare:node';
-import { config } from './config.js';
+import { config, assertValidConfig } from './config.js';
 import { openDurableDb, meta } from './db.js';
 import { setMasterKeyStore, loadMasterKey } from './lib/crypto.js';
 import { bus, logger } from './lib/log.js';
@@ -23,6 +23,9 @@ export class GrowthPilot extends DurableObject {
     super(ctx, env);
     // The Worker in front sets X-Forwarded-For from CF-Connecting-IP, replacing anything the client sent.
     config.trustProxy = true;
+    config.requireSetupToken = true;
+    config.setupToken = process.env.GP_SETUP_TOKEN || '';
+    assertValidConfig();
     openDurableDb(ctx.storage);
     if (!process.env.GP_MASTER_KEY) setMasterKeyStore({ get: () => meta.get('master_key'), set: (v) => meta.set('master_key', v) });
     loadMasterKey();
@@ -37,6 +40,7 @@ export class GrowthPilot extends DurableObject {
     // New work wakes the alarm early instead of waiting for the next scheduled check.
     bus.on('event', (e) => {
       if (e.type === 'job' && e.payload?.status === 'queued') this.wakeBy(Date.now());
+      if (e.type === 'kill_switch' && !e.payload?.on) this.wakeBy(Date.now());
     });
     ctx.blockConcurrencyWhile(() => this.wakeBy(nextWakeAt()));
   }
