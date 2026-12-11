@@ -269,3 +269,23 @@ test('SSRF guard: every IPv6 spelling of a private IPv4 address is refused', () 
   const fromUrl = new URL('http://[::ffff:127.0.0.1]/').hostname.replace(/^\[|\]$/g, '');
   assert.equal(isPrivateIp(fromUrl), true, 'the form URL parsing produces');
 });
+
+test('a deleted site never hands its ID or its jobs to the next new site', async () => {
+  const { addSites } = await import('../server/engine/analyze.js');
+  const [{ id: first }] = addSites(['https://reuse-a.test/']);
+  q.run('DELETE FROM sites WHERE id = ?', first);
+  // A retry of the deleted site's job is still queued (e.g. it was running during the delete).
+  const stale = queue.enqueue('score', { siteId: first }, { dedupeKey: `stale:${first}`, siteId: first });
+  const [{ id: second }] = addSites(['https://reuse-b.test/']);
+  assert.notEqual(second, first, 'a new site gets a fresh ID');
+  const calls = [];
+  const orig = worker.HANDLERS.score;
+  worker.HANDLERS.score = async (p) => (calls.push(p.siteId), { ok: true });
+  try {
+    await worker.drain({ maxMs: 5000, types: ['score'] });
+  } finally {
+    worker.HANDLERS.score = orig;
+  }
+  assert.deepEqual(calls, [], 'the deleted site’s job does not run');
+  assert.equal(q.get('SELECT status FROM jobs WHERE id = ?', stale.id).status, 'cancelled');
+});

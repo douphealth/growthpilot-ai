@@ -1,5 +1,5 @@
 import { z } from 'zod';
-import { q, now, parseJson, tx } from '../db.js';
+import { q, now, parseJson, tx, meta } from '../db.js';
 import { fetchPage, extractPage } from '../lib/page.js';
 import { extractKeywords, domainOf, normalizeUrl } from '../lib/text.js';
 import { http } from '../lib/http.js';
@@ -172,9 +172,17 @@ export function addSites(urls) {
     try {
       const url = normalizeUrl(raw);
       const ts = now();
-      const r = q.run('INSERT INTO sites (url, domain, created_at, updated_at) VALUES (?, ?, ?, ?) ON CONFLICT(url) DO NOTHING', url, domainOf(url), ts, ts);
-      const site = q.get('SELECT id FROM sites WHERE url = ?', url);
-      results.push({ input: raw, url, id: site.id, created: r.changes > 0 });
+      let site = q.get('SELECT id FROM sites WHERE url = ?', url);
+      const created = !site;
+      if (created) {
+        // IDs are never reused: SQLite would hand a deleted site's ID to the next new site, and
+        // that deleted site's job history (and any retry still in flight) would attach to it.
+        const id = Math.max(Number(meta.get('site_seq') || 0), q.get('SELECT COALESCE(MAX(id), 0) AS m FROM sites').m) + 1;
+        q.run('INSERT INTO sites (id, url, domain, created_at, updated_at) VALUES (?, ?, ?, ?, ?)', id, url, domainOf(url), ts, ts);
+        meta.set('site_seq', String(id));
+        site = { id };
+      }
+      results.push({ input: raw, url, id: site.id, created });
     } catch (err) {
       results.push({ input: raw, error: err.message });
     }

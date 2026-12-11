@@ -1,7 +1,7 @@
 import { q, now } from '../db.js';
 import { config } from '../config.js';
 import { isKilled } from '../settings.js';
-import { claim, complete, fail, defer, recoverStale, pruneJobs, enqueue } from './queue.js';
+import { claim, complete, fail, defer, recoverStale, pruneJobs, enqueue, cancelClaimed } from './queue.js';
 import { logger, bus } from '../lib/log.js';
 import { analyzeSite } from '../engine/analyze.js';
 import { discover } from '../engine/discover.js';
@@ -95,14 +95,23 @@ async function runJob(job, { hardDeadlineAt = Infinity } = {}) {
   const started = Date.now();
   const limit = Math.max(1000, Math.min(JOB_DEADLINE_MS[job.type] || JOB_DEADLINE_MS.default, hardDeadlineAt - started));
   const deadline = setTimeout(() => ac.abort(new DeadlineError(limit)), limit);
+  const siteGone = () => job.site_id != null && !q.get('SELECT 1 AS x FROM sites WHERE id = ?', job.site_id);
   try {
+    if (siteGone()) {
+      cancelClaimed(job, 'Site was deleted');
+      jlog.info(`Job ${job.type}#${job.id} cancelled: its site was deleted`);
+      return;
+    }
     const handler = HANDLERS[job.type];
     if (!handler) throw Object.assign(new Error(`Unknown job type ${job.type}`), { permanent: true });
     const result = await handler(job.payload, { signal: ac.signal, jobId: job.id });
     complete(job, result ?? null);
     jlog.debug(`Job ${job.type}#${job.id} done in ${Date.now() - started}ms`);
   } catch (err) {
-    if (err instanceof DeferError) {
+    if (siteGone()) {
+      cancelClaimed(job, 'Site was deleted while the job ran');
+      jlog.info(`Job ${job.type}#${job.id} cancelled: its site was deleted`);
+    } else if (err instanceof DeferError) {
       defer(job, err.untilMs, err.message);
       jlog.info(`Job ${job.type}#${job.id} deferred: ${err.message}`);
     } else if (ac.signal.reason instanceof DeadlineError) {

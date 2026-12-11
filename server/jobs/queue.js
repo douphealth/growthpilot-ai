@@ -80,6 +80,12 @@ export function cancelJob(id) {
   q.run(`UPDATE jobs SET status = 'cancelled', finished_at = ?, locked_by = NULL WHERE id = ? AND status IN ('queued')`, now(), id);
 }
 
+/** Ends a claimed job without running or retrying it (e.g. its site was deleted). */
+export function cancelClaimed(job, reason) {
+  q.run(`UPDATE jobs SET status = 'cancelled', finished_at = ?, locked_by = NULL, last_error = ? WHERE id = ?`, now(), reason, job.id);
+  emit('job', { id: job.id, type: job.type, status: 'cancelled' });
+}
+
 export function retryJob(id) {
   q.run(`UPDATE jobs SET status = 'queued', run_at = ?, attempts = 0, last_error = NULL, finished_at = NULL WHERE id = ? AND status IN ('dead', 'failed', 'cancelled')`, now(), id);
 }
