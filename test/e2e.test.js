@@ -514,6 +514,10 @@ test('P0: channels are judged on one window, and only on publications old enough
   assert.equal(stat('pendingchan')?.paused ?? 0, 0, 'unverified submissions do not pause a channel');
 
   for (const id of ids) q.run('UPDATE actions SET finished_at = ?, updated_at = ? WHERE id = ?', day(MATURITY_DAYS + 6), day(MATURITY_DAYS + 6), id);
+  // GA4's latest day is 40 days old: its data is stale, so "no traffic" proves nothing.
+  optimizeSite(siteId);
+  assert.equal(stat('testchan').paused, 0, 'stale GA4 data never pauses a channel');
+  q.run(`INSERT OR REPLACE INTO metrics (site_id, source, metric, dim, date, value, collected_at) VALUES (?, 'ga4', 'sessions', '', ?, 50, ?)`, siteId, day(2).slice(0, 10), ts());
   optimizeSite(siteId);
   assert.equal(stat('testchan').paused, 1);
   assert.match(stat('testchan').pause_reason, /live for at least 14 days/);

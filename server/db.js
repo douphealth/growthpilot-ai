@@ -322,6 +322,10 @@ const MIGRATIONS = [
   CREATE INDEX action_attempts_connector ON action_attempts(connector, started_at);
   CREATE INDEX action_attempts_action ON action_attempts(action_id);
   `,
+  // v5 — untagged referral sessions kept apart from attributed (tagged) traffic
+  `
+  ALTER TABLE channel_stats ADD COLUMN referral_sessions REAL NOT NULL DEFAULT 0;
+  `,
 ];
 
 let db;

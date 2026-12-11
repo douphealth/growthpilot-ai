@@ -331,3 +331,20 @@ test('job fencing: a worker that lost its claim cannot overwrite the newer attem
   assert.equal(queue.complete(current, 'ok'), true);
   assert.equal(q.get('SELECT status FROM jobs WHERE id = ?', late.id).status, 'done');
 });
+
+test('GA4: a report larger than one sync can read fails instead of replacing data with a partial window', async () => {
+  const { ga4AllRows } = await import('../server/engine/monitor.js');
+  const g = { ga4Report: async (i, p, body) => ({ rowCount: 50, rows: Array.from({ length: Math.min(10, 50 - body.offset) }, () => ({})) }) };
+  assert.equal((await ga4AllRows(g, null, 'p', {}, { pageSize: 10, maxRows: 100 })).length, 50);
+  await assert.rejects(ga4AllRows(g, null, 'p', {}, { pageSize: 10, maxRows: 20 }), /previous data was kept/);
+});
+
+test('value: with GA4 revenue recorded, a value per key event is not added on top (no double count)', async () => {
+  const { expectedValue } = await import('../server/engine/value.js');
+  const o = { channel: 'x', kind: 'discussion' };
+  const withRevenue = expectedValue(o, {}, { ga4: true, conv: 0.05, revPerSession: 2, vpk: 100, unit: 'money', channels: {} }, false);
+  const noVpk = expectedValue(o, {}, { ga4: true, conv: 0.05, revPerSession: 2, vpk: 0, unit: 'money', channels: {} }, false);
+  assert.equal(withRevenue.value, noVpk.value);
+  const leadsOnly = expectedValue(o, {}, { ga4: true, conv: 0.05, revPerSession: 0, vpk: 100, unit: 'money', channels: {} }, false);
+  assert.ok(leadsOnly.value > 0, 'without revenue the set value per key event is used');
+});
