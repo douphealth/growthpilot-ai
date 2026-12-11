@@ -1,6 +1,6 @@
 import { useEffect, useState } from 'react';
 import { api, useApi } from '../api.js';
-import { Button, Card, Field, Input, Select, Spinner, useAction, useToast, CHANNEL_LABEL } from '../components/ui.jsx';
+import { Button, Card, Field, Input, Select, Spinner, PageHeader, useAction, useToast, CHANNEL_LABEL } from '../components/ui.jsx';
 
 const MODELS = [
   ['claude-opus-5-5', 'Claude Opus 5.5 — best quality'],
@@ -80,15 +80,12 @@ export default function Settings() {
   const connectors = Object.keys(s.approval);
   return (
     <div className="mx-auto max-w-5xl space-y-6 pb-20">
-      <div>
-        <h1 className="text-xl font-semibold tracking-tight">Settings</h1>
-        <p className="text-sm text-zinc-500">Guardrails for every site. Changes apply from the next job.</p>
-      </div>
+      <PageHeader title="Settings" subtitle="Guardrails for every site. Changes apply from the next job." />
 
       <Card title="Approval & publishing" subtitle="How each connected platform is executed. 'Publish automatically' still passes every quality, compliance, rate-limit and budget check." pad={false}>
-        <table className="w-full text-sm">
-          <thead className="border-b border-zinc-100 text-left text-xs text-zinc-500"><tr><th className="px-5 py-2 font-medium">Connector</th><th className="px-3 py-2 font-medium">Mode</th><th className="px-3 py-2 font-medium">Max per hour</th><th className="px-3 py-2 font-medium">Max per day</th></tr></thead>
-          <tbody className="divide-y divide-zinc-100">
+        <div className="overflow-x-auto scroll-thin"><table className="w-full min-w-[560px] text-sm">
+          <thead className="border-b border-line bg-surface-2 text-left text-[11px] uppercase tracking-wider text-zinc-500"><tr><th className="px-5 py-2 font-medium">Connector</th><th className="px-3 py-2 font-medium">Mode</th><th className="px-3 py-2 font-medium">Max per hour</th><th className="px-3 py-2 font-medium">Max per day</th></tr></thead>
+          <tbody className="divide-y divide-line">
             {connectors.map((c) => (
               <tr key={c}>
                 <td className="px-5 py-2 font-medium">{CHANNEL_LABEL[c] || c}</td>
@@ -98,8 +95,8 @@ export default function Settings() {
               </tr>
             ))}
           </tbody>
-        </table>
-        <p className="border-t border-zinc-100 px-5 py-3 text-xs text-zinc-500">Reddit, Hacker News, Product Hunt, directories, newsletters, journalists and other communities have no automation here: they are always prepared as manual tasks, because their rules or terms require a person to post.</p>
+        </table></div>
+        <p className="border-t border-line px-5 py-3 text-xs text-zinc-500">Reddit, Hacker News, Product Hunt, directories, newsletters, journalists and other communities have no automation here: they are always prepared as manual tasks, because their rules or terms require a person to post.</p>
       </Card>
 
       <div className="grid gap-6 lg:grid-cols-2">
@@ -142,7 +139,7 @@ export default function Settings() {
             <div className="flex flex-wrap gap-4 pt-2 text-sm">
               {['anthropic', 'openai', 'perplexity'].map((p) => (
                 <label key={p} className="flex items-center gap-1.5 capitalize">
-                  <input type="checkbox" className="size-4 accent-[#257de0]" checked={s.visibility.providers.includes(p)} onChange={(e) => set('visibility.providers', e.target.checked ? [...s.visibility.providers, p] : s.visibility.providers.filter((x) => x !== p))} />{p}
+                  <input type="checkbox" className="size-4 accent-accent" checked={s.visibility.providers.includes(p)} onChange={(e) => set('visibility.providers', e.target.checked ? [...s.visibility.providers, p] : s.visibility.providers.filter((x) => x !== p))} />{p}
                 </label>
               ))}
             </div>

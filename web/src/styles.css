@@ -1,16 +1,159 @@
 @import "tailwindcss";
+@import "@fontsource-variable/inter";
 
-@theme {
-  --font-sans: "Inter", ui-sans-serif, system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+@custom-variant dark (&:where(.dark, .dark *));
+
+/*
+ * Design tokens. Semantic colours resolve to CSS variables so one class works in both themes.
+ * The neutral and tint scales are remapped in dark mode (below), which lets every existing
+ * zinc/green/amber/red/blue/violet utility adapt without per-element dark: variants.
+ */
+@theme inline {
+  --font-sans: "Inter Variable", "Inter", ui-sans-serif, system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+  --color-bg: var(--gp-bg);
+  --color-surface: var(--gp-surface);
+  --color-surface-2: var(--gp-surface-2);
+  --color-line: var(--gp-line);
+  --color-accent: var(--gp-accent);
+  --color-accent-strong: var(--gp-accent-strong);
+  --color-accent-soft: var(--gp-accent-soft);
+  --color-danger: var(--gp-danger);
+  --color-danger-strong: var(--gp-danger-strong);
+  --color-success: var(--gp-success);
+  --color-success-strong: var(--gp-success-strong);
+  --color-sidebar: var(--gp-sidebar);
   --color-series-1: #257de0;
   --color-series-2: #f47230;
   --color-good: #0aac23;
   --color-critical: #dc3c3d;
+  --shadow-card: 0 1px 2px rgb(16 24 40 / 0.04), 0 1px 3px rgb(16 24 40 / 0.05);
+  --shadow-lift: 0 4px 12px -2px rgb(16 24 40 / 0.08), 0 2px 4px -2px rgb(16 24 40 / 0.05);
+  --shadow-pop: 0 24px 48px -12px rgb(16 24 40 / 0.25);
+}
+
+:root {
+  --gp-bg: #f5f6f8;
+  --gp-surface: #ffffff;
+  --gp-surface-2: #fafafb;
+  --gp-line: #e7e8ec;
+  --gp-accent: #4f46e5;
+  --gp-accent-strong: #4338ca;
+  --gp-accent-soft: #eef0ff;
+  --gp-danger: #dc3c3d;
+  --gp-danger-strong: #b92e2f;
+  --gp-success: #0f7d23;
+  --gp-success-strong: #0b6a1c;
+  --gp-sidebar: #0e1015;
+  --chart-ink: #191919;
+  --chart-muted: #666666;
+  --chart-grid: #e7e7e7;
+  --chart-axis: #c2c2c2;
+  --chart-surface: #ffffff;
+  color-scheme: light;
+}
+
+.dark {
+  --gp-bg: #0b0c10;
+  --gp-surface: #13151a;
+  --gp-surface-2: #171920;
+  --gp-line: #262830;
+  --gp-accent: #6d6af8;
+  --gp-accent-strong: #a5a8ff;
+  --gp-accent-soft: #1d1e3a;
+  --gp-danger: #e5484d;
+  --gp-danger-strong: #ff8589;
+  --gp-success: #2a9d46;
+  --gp-success-strong: #6fdc8c;
+  --gp-sidebar: #08090c;
+  --chart-ink: #e8e9ee;
+  --chart-muted: #9a9ba4;
+  --chart-grid: #24262d;
+  --chart-axis: #3a3c45;
+  --chart-surface: #13151a;
+  color-scheme: dark;
+
+  /* Neutral scale, inverted for dark surfaces (950 stays dark for overlays). */
+  --color-zinc-50: #181a20;
+  --color-zinc-100: #1e2027;
+  --color-zinc-200: #2a2c34;
+  --color-zinc-300: #3a3c45;
+  --color-zinc-400: #6b6d78;
+  --color-zinc-500: #9597a2;
+  --color-zinc-600: #b0b2bc;
+  --color-zinc-700: #cbcdd5;
+  --color-zinc-800: #e0e1e7;
+  --color-zinc-900: #f1f2f6;
+  --color-zinc-950: #000000;
+
+  /* Tints: soft fills become deep, inks become light. */
+  --color-blue-50: #0f1c33;
+  --color-blue-200: #1e3a66;
+  --color-blue-700: #8ab8ff;
+  --color-blue-900: #cfe2ff;
+  --color-green-50: #0d2416;
+  --color-green-200: #1d4a2b;
+  --color-green-700: #7ee09a;
+  --color-green-800: #8fe6a8;
+  --color-green-900: #c6f6d3;
+  --color-amber-50: #2a1e08;
+  --color-amber-200: #5a3f0f;
+  --color-amber-400: #f5b83d;
+  --color-amber-600: #f5b83d;
+  --color-amber-700: #f7c55f;
+  --color-amber-800: #f9d27f;
+  --color-amber-900: #fde4ad;
+  --color-red-50: #2c1012;
+  --color-red-200: #5c2226;
+  --color-red-700: #ff9a9d;
+  --color-red-800: #ffb0b2;
+  --color-violet-50: #1e1636;
+  --color-violet-200: #3d2d6b;
+  --color-violet-700: #c4b5fd;
 }
 
 html, body, #root { height: 100%; }
-body { background: #f6f7f9; color: #191919; font-feature-settings: "tnum" 1; }
+body {
+  background: var(--gp-bg);
+  color: var(--color-zinc-900);
+  font-feature-settings: "cv11" 1, "ss01" 1;
+  -webkit-font-smoothing: antialiased;
+  -moz-osx-font-smoothing: grayscale;
+}
 .tnum { font-variant-numeric: tabular-nums; }
+.scroll-thin { scrollbar-width: thin; scrollbar-color: var(--color-zinc-300) transparent; }
 .scroll-thin::-webkit-scrollbar { width: 8px; height: 8px; }
-.scroll-thin::-webkit-scrollbar-thumb { background: #d4d4d8; border-radius: 4px; }
+.scroll-thin::-webkit-scrollbar-thumb { background: var(--color-zinc-300); border-radius: 4px; }
 .prose-pre { white-space: pre-wrap; word-break: break-word; }
+::selection { background: color-mix(in oklab, var(--gp-accent) 25%, transparent); }
+
+/* Brand gradient (logo mark, hero accents). */
+.brand-gradient { background: linear-gradient(135deg, #6366f1 0%, #8b5cf6 45%, #ec4899 100%); }
+.brand-text { background: linear-gradient(135deg, #6366f1, #a855f7 55%, #ec4899); -webkit-background-clip: text; background-clip: text; color: transparent; }
+.hero-glow {
+  background:
+    radial-gradient(60% 120% at 0% 0%, color-mix(in oklab, #6366f1 14%, transparent), transparent 60%),
+    radial-gradient(50% 120% at 100% 0%, color-mix(in oklab, #ec4899 10%, transparent), transparent 60%);
+}
+.grid-dots {
+  background-image: radial-gradient(color-mix(in oklab, var(--color-zinc-400) 35%, transparent) 1px, transparent 1px);
+  background-size: 18px 18px;
+}
+
+/* Motion: subtle, and off for people who ask for less. */
+@keyframes gp-fade-up { from { opacity: 0; transform: translateY(6px); } to { opacity: 1; transform: none; } }
+@keyframes gp-pop { from { opacity: 0; transform: translateY(8px) scale(0.98); } to { opacity: 1; transform: none; } }
+@keyframes gp-fade { from { opacity: 0; } to { opacity: 1; } }
+@keyframes gp-shimmer { 0% { background-position: -200% 0; } 100% { background-position: 200% 0; } }
+@keyframes gp-pulse-ring { 0% { box-shadow: 0 0 0 0 color-mix(in oklab, currentColor 45%, transparent); } 100% { box-shadow: 0 0 0 6px transparent; } }
+.anim-in { animation: gp-fade-up 0.28s cubic-bezier(0.2, 0.8, 0.2, 1) both; }
+.anim-pop { animation: gp-pop 0.2s cubic-bezier(0.2, 0.8, 0.2, 1) both; }
+.anim-fade { animation: gp-fade 0.15s ease-out both; }
+.skeleton {
+  background: linear-gradient(90deg, var(--color-zinc-100) 25%, var(--color-zinc-50) 37%, var(--color-zinc-100) 63%);
+  background-size: 400% 100%;
+  animation: gp-shimmer 1.4s ease infinite;
+}
+.live-dot { animation: gp-pulse-ring 1.6s ease-out infinite; }
+@media (prefers-reduced-motion: reduce) {
+  .anim-in, .anim-pop, .anim-fade, .skeleton, .live-dot { animation: none; }
+}

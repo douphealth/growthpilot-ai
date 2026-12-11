@@ -1,6 +1,6 @@
 import { useState } from 'react';
 import { useApi } from '../api.js';
-import { Empty, Spinner, Tabs } from '../components/ui.jsx';
+import { Empty, Tabs, PageHeader, Skeleton, Callout } from '../components/ui.jsx';
 import { ActionItem } from '../components/work.jsx';
 
 const VIEWS = [
@@ -18,16 +18,13 @@ export default function Inbox() {
   const v = VIEWS.find((x) => x.id === view);
   return (
     <div className="mx-auto max-w-4xl space-y-5">
-      <div>
-        <h1 className="text-xl font-semibold tracking-tight">Inbox</h1>
-        <p className="text-sm text-zinc-500">Everything that needs a human decision, across all sites.</p>
-      </div>
+      <PageHeader title="Inbox" subtitle="Everything that needs a human decision, across all sites." />
       <Tabs tabs={VIEWS.map((x) => ({ ...x, count: counts[x.id] }))} active={view} onChange={setView} />
-      <p className="text-sm text-zinc-600">{v.help}</p>
+      <Callout tone={view === 'needs_review' ? 'red' : view === 'manual_todo' ? 'amber' : 'blue'}>{v.help}</Callout>
       {loading && !data ? (
-        <div className="flex justify-center py-10"><Spinner /></div>
+        <div className="space-y-3">{[0, 1, 2].map((i) => <Skeleton key={i} className="h-32 rounded-2xl" />)}</div>
       ) : !data?.length ? (
-        <Empty title="All clear">Nothing is waiting here.</Empty>
+        <Empty icon="check" title="All clear">Nothing is waiting here. New items appear as Autopilot and your drafts produce them.</Empty>
       ) : (
         <div className="space-y-3">{data.map((a) => <ActionItem key={`${a.id}-${a.status}`} a={a} showSite onChanged={reload} />)}</div>
       )}

@@ -1,6 +1,6 @@
 import { useMemo, useState } from 'react';
 import { api, useApi } from '../api.js';
-import { Button, Card, Badge, Select, Input, Spinner, Stat, StatusBadge, Tabs, timeAgo, fmt, usd, cx, useAction } from '../components/ui.jsx';
+import { Button, Card, Badge, Select, Input, Spinner, Stat, StatusBadge, Tabs, PageHeader, timeAgo, fmt, usd, cx, useAction } from '../components/ui.jsx';
 import { BarChart } from '../components/charts.jsx';
 
 const LEVEL_TONE = { debug: 'gray', info: 'blue', warn: 'amber', error: 'red' };
@@ -32,17 +32,17 @@ function JobsView() {
           {!data.jobs.length ? <p className="p-5 text-sm text-zinc-500">No jobs in this state.</p> : (
             <div className="overflow-x-auto scroll-thin">
               <table className="w-full text-sm">
-                <thead className="border-b border-zinc-100 text-left text-xs text-zinc-500"><tr>{['#', 'Type', 'Site', 'Status', 'Attempts', 'Run at', 'Error', ''].map((h) => <th key={h} className="px-3 py-2 font-medium">{h}</th>)}</tr></thead>
-                <tbody className="divide-y divide-zinc-100">
+                <thead className="border-b border-line bg-surface-2 text-left text-[11px] uppercase tracking-wider text-zinc-500"><tr>{['#', 'Type', 'Site', 'Status', 'Attempts', 'Run at', 'Error', ''].map((h) => <th key={h} className="px-3 py-2 font-medium">{h}</th>)}</tr></thead>
+                <tbody className="divide-y divide-line">
                   {data.jobs.map((j) => (
                     <tr key={j.id} className="align-top">
                       <td className="tnum px-3 py-2 text-zinc-400">{j.id}</td>
                       <td className="px-3 py-2 font-medium"><button className="hover:underline" onClick={() => setOpen(open === j.id ? null : j.id)}>{j.type}</button>{open === j.id && <pre className="mt-1 max-w-md whitespace-pre-wrap break-all rounded bg-zinc-50 p-2 text-[11px] font-normal text-zinc-600">{JSON.stringify({ payload: j.payload, result: j.result }, null, 2)}</pre>}</td>
-                      <td className="px-3 py-2">{j.site_id ? <a className="text-[#1b64be] hover:underline" href={`#/sites/${j.site_id}`}>#{j.site_id}</a> : '—'}</td>
+                      <td className="px-3 py-2">{j.site_id ? <a className="text-accent-strong hover:underline" href={`#/sites/${j.site_id}`}>#{j.site_id}</a> : '—'}</td>
                       <td className="px-3 py-2"><StatusBadge status={j.status} /></td>
                       <td className="tnum px-3 py-2">{j.attempts}/{j.max_attempts}</td>
                       <td className="whitespace-nowrap px-3 py-2 text-xs text-zinc-500">{timeAgo(j.run_at)}</td>
-                      <td className="max-w-xs px-3 py-2 text-xs text-[#b92e2f]">{j.last_error}</td>
+                      <td className="max-w-xs px-3 py-2 text-xs text-danger-strong">{j.last_error}</td>
                       <td className="whitespace-nowrap px-3 py-2 text-right">
                         {['dead', 'cancelled'].includes(j.status) && <Button size="sm" loading={busy === `r${j.id}`} onClick={() => run(`r${j.id}`, () => api(`/jobs/${j.id}/retry`, { method: 'POST' }).then(reload), 'Job re-queued')}>Retry</Button>}
                         {j.status === 'queued' && <Button size="sm" variant="ghost" loading={busy === `c${j.id}`} onClick={() => run(`c${j.id}`, () => api(`/jobs/${j.id}/cancel`, { method: 'POST' }).then(reload), 'Job cancelled')}>Cancel</Button>}
@@ -92,13 +92,13 @@ function LogsView() {
       {loading && !data ? <div className="flex justify-center py-10"><Spinner /></div> : (
         <Card pad={false}>
           {!rows.length ? <p className="p-5 text-sm text-zinc-500">No log entries match.</p> : (
-            <ul className="divide-y divide-zinc-100 font-mono text-[12px]">
+            <ul className="divide-y divide-line font-mono text-[12px]">
               {rows.map((l) => (
                 <li key={l.id} className="flex flex-wrap items-start gap-x-3 gap-y-1 px-4 py-2">
                   <span className="w-36 shrink-0 text-zinc-400" title={l.ts}>{new Date(l.ts).toLocaleString()}</span>
                   <Badge tone={LEVEL_TONE[l.level]} className="w-12 justify-center">{l.level}</Badge>
                   <span className="w-24 shrink-0 truncate text-zinc-500">{l.scope}</span>
-                  <span className={cx('min-w-0 flex-1 break-words font-sans text-[13px]', l.level === 'error' ? 'text-[#b92e2f]' : 'text-zinc-800')}>
+                  <span className={cx('min-w-0 flex-1 break-words font-sans text-[13px]', l.level === 'error' ? 'text-danger-strong' : 'text-zinc-800')}>
                     {l.message}
                     {(l.site_id || l.action_id || l.job_id) && <span className="ml-2 text-[11px] text-zinc-400">{[l.site_id && `site ${l.site_id}`, l.action_id && `action ${l.action_id}`, l.job_id && `job ${l.job_id}`].filter(Boolean).join(' · ')}</span>}
                   </span>
@@ -106,7 +106,7 @@ function LogsView() {
               ))}
             </ul>
           )}
-          {rows.length >= 200 && <div className="border-t border-zinc-100 p-3 text-center"><Button size="sm" loading={more} onClick={loadMore}>Load older</Button></div>}
+          {rows.length >= 200 && <div className="border-t border-line p-3 text-center"><Button size="sm" loading={more} onClick={loadMore}>Load older</Button></div>}
         </Card>
       )}
     </div>
@@ -144,8 +144,8 @@ function UsageView() {
       <Card title="By purpose and model" pad={false}>
         {!byPurpose.length ? <p className="p-5 text-sm text-zinc-500">No AI usage recorded yet.</p> : (
           <table className="w-full text-sm">
-            <thead className="border-b border-zinc-100 text-left text-xs text-zinc-500"><tr>{['Purpose', 'Model', 'Input tokens', 'Output tokens', 'Cost'].map((h) => <th key={h} className="px-4 py-2 font-medium">{h}</th>)}</tr></thead>
-            <tbody className="divide-y divide-zinc-100">
+            <thead className="border-b border-line bg-surface-2 text-left text-[11px] uppercase tracking-wider text-zinc-500"><tr>{['Purpose', 'Model', 'Input tokens', 'Output tokens', 'Cost'].map((h) => <th key={h} className="px-4 py-2 font-medium">{h}</th>)}</tr></thead>
+            <tbody className="divide-y divide-line">
               {byPurpose.map((r) => <tr key={`${r.purpose}|${r.model}`}><td className="px-4 py-2">{r.purpose}</td><td className="px-4 py-2 text-zinc-600">{r.model}</td><td className="tnum px-4 py-2">{fmt(r.input)}</td><td className="tnum px-4 py-2">{fmt(r.output)}</td><td className="tnum px-4 py-2">{usd(r.cost)}</td></tr>)}
             </tbody>
           </table>
@@ -166,15 +166,15 @@ function HealthCard() {
   const v = data.version || {};
   return (
     <Card title="System health" subtitle={`App ${v.app}${v.deployment ? ` · deployment ${v.deployment.slice(0, 8)}` : ''}${v.deployed_at ? ` (${timeAgo(v.deployed_at)})` : ''} · schema v${v.schema} · ${v.runtime}`}
-      actions={<a className="text-sm text-[#1b64be] hover:underline" href="/api/ops/backup" download>Download backup</a>}>
+      actions={<a className="text-sm text-accent-strong hover:underline" href="/api/ops/backup" download>Download backup</a>}>
       <div className="grid gap-4 sm:grid-cols-4">
         <Stat label="Status" value={data.ready ? 'Ready' : 'Not ready'} />
         <Stat label="Scheduler last ran" value={data.scheduler.heartbeat_at ? timeAgo(data.scheduler.heartbeat_at) : 'never'} />
         <Stat label="Oldest waiting job" value={mins(data.queue.oldest_due_age_ms)} />
         <Stat label="Next wake-up" value={data.scheduler.alarm_at ? timeAgo(data.scheduler.alarm_at) : data.scheduler.alarm_at === null ? 'none set' : 'continuous'} />
       </div>
-      {data.alerts.length === 0 ? <p className="mt-4 text-sm text-[#0f7d23]">No alerts.</p> : (
-        <ul className="mt-4 divide-y divide-zinc-100 rounded-lg border border-zinc-200">
+      {data.alerts.length === 0 ? <p className="mt-4 text-sm text-success">No alerts.</p> : (
+        <ul className="mt-4 divide-y divide-line rounded-lg border border-zinc-200">
           {data.alerts.map((a, i) => (
             <li key={`${a.code}${i}`} className="flex gap-3 p-3 text-sm">
               <Badge tone={ALERT_TONE[a.level] || 'gray'}>{a.level}</Badge>
@@ -192,10 +192,7 @@ export default function Operations() {
   const [tab, setTab] = useState('jobs');
   return (
     <div className="mx-auto max-w-6xl space-y-5">
-      <div>
-        <h1 className="text-xl font-semibold tracking-tight">Operations</h1>
-        <p className="text-sm text-zinc-500">Health, background jobs, the execution log and AI spend.</p>
-      </div>
+      <PageHeader title="Operations" subtitle="Health, background jobs, the execution log and AI spend." />
       <HealthCard />
       <Tabs tabs={[{ id: 'jobs', label: 'Jobs' }, { id: 'logs', label: 'Activity log' }, { id: 'usage', label: 'AI usage' }]} active={tab} onChange={setTab} />
       {tab === 'jobs' && <JobsView />}

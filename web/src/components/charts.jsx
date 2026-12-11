@@ -2,7 +2,7 @@ import { useCallback, useMemo, useRef, useState } from 'react';
 
 // Reference palette (validated): categorical slots in fixed order, chart chrome inks.
 export const SERIES = ['#257de0', '#f47230', '#00b894', '#f2a600'];
-const INK = { primary: '#191919', secondary: '#666666', grid: '#e7e7e7', axis: '#c2c2c2', surface: '#ffffff' };
+const INK = { primary: 'var(--chart-ink)', secondary: 'var(--chart-muted)', grid: 'var(--chart-grid)', axis: 'var(--chart-axis)', surface: 'var(--chart-surface)' };
 
 function useWidth() {
   const [w, setW] = useState(600);
@@ -30,8 +30,8 @@ function TableView({ rows, columns }) {
   return (
     <div className="max-h-64 overflow-auto scroll-thin">
       <table className="w-full text-xs">
-        <thead className="sticky top-0 bg-white text-zinc-500"><tr>{columns.map((c) => <th key={c} className="px-2 py-1 text-left font-medium">{c}</th>)}</tr></thead>
-        <tbody>{rows.map((r, i) => <tr key={i} className="border-t border-zinc-100">{r.map((v, j) => <td key={j} className="tnum px-2 py-1">{v}</td>)}</tr>)}</tbody>
+        <thead className="sticky top-0 bg-surface text-zinc-500"><tr>{columns.map((c) => <th key={c} className="px-2 py-1 text-left font-medium">{c}</th>)}</tr></thead>
+        <tbody>{rows.map((r, i) => <tr key={i} className="border-t border-line">{r.map((v, j) => <td key={j} className="tnum px-2 py-1">{v}</td>)}</tr>)}</tbody>
       </table>
     </div>
   );
@@ -84,11 +84,11 @@ export function LineChart({ title, caption, series, height = 180, yFormat = (v) 
         <svg width={width} height={height} role="img" aria-label={title} onMouseMove={onMove} onMouseLeave={() => setHover(null)}>
           {ticks.map((t) => (
             <g key={t}>
-              <line x1={m.l} x2={width - m.r} y1={y(t)} y2={y(t)} stroke={t === 0 ? INK.axis : INK.grid} strokeWidth="1" />
-              <text x={m.l - 6} y={y(t) + 3} textAnchor="end" fontSize="10" fill={INK.secondary}>{yFormat(t)}</text>
+              <line x1={m.l} x2={width - m.r} y1={y(t)} y2={y(t)} style={{ stroke: t === 0 ? INK.axis : INK.grid }} strokeWidth="1" />
+              <text x={m.l - 6} y={y(t) + 3} textAnchor="end" fontSize="10" style={{ fill: INK.secondary }}>{yFormat(t)}</text>
             </g>
           ))}
-          {xTicks.map((d) => <text key={d} x={x(d)} y={height - 6} textAnchor="middle" fontSize="10" fill={INK.secondary}>{shortDate(d)}</text>)}
+          {xTicks.map((d) => <text key={d} x={x(d)} y={height - 6} textAnchor="middle" fontSize="10" style={{ fill: INK.secondary }}>{shortDate(d)}</text>)}
           {series.map((s, i) => {
             const color = s.color || SERIES[i];
             const pts = s.points.filter((p) => dates.includes(p.x)).sort((a, b) => a.x.localeCompare(b.x));
@@ -96,17 +96,17 @@ export function LineChart({ title, caption, series, height = 180, yFormat = (v) 
             return (
               <g key={s.name}>
                 <path d={pts.map((p, j) => `${j ? 'L' : 'M'}${x(p.x)},${y(p.y)}`).join('')} fill="none" stroke={color} strokeWidth="2" strokeLinejoin="round" strokeLinecap="round" />
-                {pts.length === 1 && <circle cx={x(pts[0].x)} cy={y(pts[0].y)} r="4" fill={color} stroke={INK.surface} strokeWidth="2" />}
-                {series.length > 1 && last && <text x={x(last.x) + 6} y={y(last.y) + 3} fontSize="10" fill={INK.primary}>{s.name}</text>}
+                {pts.length === 1 && <circle cx={x(pts[0].x)} cy={y(pts[0].y)} r="4" fill={color} style={{ stroke: INK.surface }} strokeWidth="2" />}
+                {series.length > 1 && last && <text x={x(last.x) + 6} y={y(last.y) + 3} fontSize="10" style={{ fill: INK.primary }}>{s.name}</text>}
               </g>
             );
           })}
           {hover && (
             <g>
-              <line x1={x(hover)} x2={x(hover)} y1={m.t} y2={m.t + ih} stroke={INK.axis} strokeDasharray="3 3" />
+              <line x1={x(hover)} x2={x(hover)} y1={m.t} y2={m.t + ih} style={{ stroke: INK.axis }} strokeDasharray="3 3" />
               {series.map((s, i) => {
                 const p = s.points.find((q) => q.x === hover);
-                return p ? <circle key={s.name} cx={x(hover)} cy={y(p.y)} r="4" fill={s.color || SERIES[i]} stroke={INK.surface} strokeWidth="2" /> : null;
+                return p ? <circle key={s.name} cx={x(hover)} cy={y(p.y)} r="4" fill={s.color || SERIES[i]} style={{ stroke: INK.surface }} strokeWidth="2" /> : null;
               })}
             </g>
           )}
@@ -145,8 +145,8 @@ export function BarChart({ title, caption, data, height = 160, color = SERIES[0]
         <svg width={width} height={height} role="img" aria-label={title}>
           {[0, max / 2, max].map((t) => (
             <g key={t}>
-              <line x1={m.l} x2={width - m.r} y1={by(t)} y2={by(t)} stroke={t === 0 ? INK.axis : INK.grid} />
-              <text x={m.l - 6} y={by(t) + 3} textAnchor="end" fontSize="10" fill={INK.secondary}>{yFormat(t)}</text>
+              <line x1={m.l} x2={width - m.r} y1={by(t)} y2={by(t)} style={{ stroke: t === 0 ? INK.axis : INK.grid }} />
+              <text x={m.l - 6} y={by(t) + 3} textAnchor="end" fontSize="10" style={{ fill: INK.secondary }}>{yFormat(t)}</text>
             </g>
           ))}
           {data.map((d, i) => {
@@ -162,7 +162,7 @@ export function BarChart({ title, caption, data, height = 160, color = SERIES[0]
               </g>
             );
           })}
-          {xTicks.map((t) => <text key={t} x={bx(data.findIndex((d) => d.x === t)) + bw / 2} y={height - 6} textAnchor="middle" fontSize="10" fill={INK.secondary}>{shortDate(t)}</text>)}
+          {xTicks.map((t) => <text key={t} x={bx(data.findIndex((d) => d.x === t)) + bw / 2} y={height - 6} textAnchor="middle" fontSize="10" style={{ fill: INK.secondary }}>{shortDate(t)}</text>)}
         </svg>
         {hover != null && (
           <div className="pointer-events-none absolute top-1 z-10 rounded-md bg-zinc-900 px-2.5 py-1.5 text-[11px] text-white shadow-lg" style={{ left: Math.min(bx(hover) + bw + 6, width - 120) }}>
