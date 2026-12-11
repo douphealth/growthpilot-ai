@@ -190,10 +190,13 @@ export async function generateContent(opportunityId, { signal, createdBy = 'user
     const t = templateDraft(spec, facts, { name: a.name || site.domain, link });
     if (!t || (spec.minChars && t.body.length < spec.minChars)) throw new NeedsWriterError(spec.label);
     const quality = checkQuality({ title: t.title, body: t.body }, spec, qctx);
+    // A page-fact draft that fails a check (typically: the same text was already used) is not
+    // saved as a blocked draft; the opportunity waits for a writer instead.
+    if (!quality.passed) throw new NeedsWriterError(spec.label, `could not be drafted from page facts (${quality.checks.filter((x) => !x.ok && x.severity === 'block').map((x) => x.id).join(', ')})`);
     const meta = draftMeta(spec, o, facts, a, { tags: t.tags, extras: t.extras, created_by: createdBy, generator: 'template' });
     const r = q.run(
       'INSERT INTO contents (site_id, opportunity_id, channel, format, title, body, link_url, angle, meta, quality, status, model, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
-      o.site_id, o.id, o.channel, spec.format, t.title || null, t.body, link, t.angle, meta, quality, quality.passed ? 'draft' : 'blocked', 'template', ts, ts,
+      o.site_id, o.id, o.channel, spec.format, t.title || null, t.body, link, t.angle, meta, quality, 'draft', 'template', ts, ts,
     );
     q.run(`UPDATE opportunities SET status = 'drafted', updated_at = ? WHERE id = ? AND status = 'new'`, ts, o.id);
     return Number(r.lastInsertRowid);

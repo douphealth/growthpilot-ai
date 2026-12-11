@@ -348,3 +348,14 @@ test('value: with GA4 revenue recorded, a value per key event is not added on to
   const leadsOnly = expectedValue(o, {}, { ga4: true, conv: 0.05, revPerSession: 0, vpk: 100, unit: 'money', channels: {} }, false);
   assert.ok(leadsOnly.value > 0, 'without revenue the set value per key event is used');
 });
+
+test('page-fact listings keep their line breaks, skip navigation headings, and a repeat waits for a writer', async () => {
+  q.run(`UPDATE contents SET status = 'rejected' WHERE model = 'template'`);
+  const first = row('contents', await content.generateContent(addOpp({ channel: 'directory', kind: 'listing' })));
+  assert.match(first.body, /\n\nOn the page:\n- Latency timeline per widget call\n/);
+  assert.ok(!/^- Widget Lab$/m.test(first.body));
+  // A second directory would get the same text: it is not saved as a blocked draft.
+  const second = addOpp({ channel: 'directory', kind: 'listing' });
+  await assert.rejects(content.generateContent(second), (e) => e instanceof NeedsWriterError && /originality/.test(e.message));
+  assert.equal(q.get('SELECT COUNT(*) AS n FROM contents WHERE opportunity_id = ?', second).n, 0);
+});

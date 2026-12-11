@@ -51,7 +51,12 @@ const contentOut = (c) => {
   if (meta.source) meta.source = { url: meta.source.url, title: meta.source.title, fetched_at: meta.source.fetched_at, hash: meta.source.hash };
   return { ...c, meta, quality: parseJson(c.quality, {}) };
 };
-const actionOut = (a) => ({ ...a, result: parseJson(a.result, {}) });
+const actionOut = (a) => {
+  const binding = parseJson(a.approved_binding, null);
+  // The account it was approved for, or that an approval would bind to now.
+  const account = binding?.account_label || (a.integration_id ? q.get('SELECT label FROM integrations WHERE id = ?', a.integration_id)?.label : null) || null;
+  return { ...a, result: parseJson(a.result, {}), approved_binding: binding, account };
+};
 
 export function apiRouter() {
   const r = express.Router();

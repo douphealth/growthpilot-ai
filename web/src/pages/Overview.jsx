@@ -59,7 +59,7 @@ export default function Overview() {
   const configured = new Set((integ?.configured || []).map((i) => i.connector));
   const steps = [
     { done: ov.sites > 0, label: 'Add your first site', why: 'Any page works: a product, article, tool or landing page.', href: '#/sites?add=1' },
-    { done: ov.llm_configured, label: 'Connect Anthropic', why: 'Better analysis and AI-written drafts. Optional: you can write drafts yourself.', href: '#/integrations' },
+    { done: ov.llm_configured, label: 'Connect an AI provider (optional)', why: 'Anthropic or any OpenAI-compatible model, for articles and replies. Without one, posts and listings are drafted from your page\'s own facts.', href: '#/integrations' },
     { done: ['devto', 'hashnode', 'bluesky', 'mastodon', 'indexnow'].some((c) => configured.has(c)), label: 'Connect a publishing channel', why: 'Lets approved posts publish through official APIs.', href: '#/integrations' },
     { done: configured.has('google'), label: 'Connect Search Console + GA4', why: 'Measures real traffic and conversions so ranking learns what works.', href: '#/integrations' },
     { done: ov.autopilot_on > 0, label: 'Turn on Autopilot', why: 'Discovers, ranks and prepares work for a site every day.', href: '#/sites' },

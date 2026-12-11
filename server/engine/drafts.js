@@ -10,8 +10,8 @@ import { fetchPage, extractPage } from '../lib/page.js';
 import { canonicalUrl, extractKeywords, truncate } from '../lib/text.js';
 
 export class NeedsWriterError extends Error {
-  constructor(label) {
-    super(`A ${label} needs original writing. Connect an AI provider in Integrations, or use "Write" to draft it yourself.`);
+  constructor(label, why = 'needs original writing') {
+    super(`A ${label} ${why}. Connect an AI provider in Integrations, or use "Write" to draft it yourself.`);
     this.name = 'NeedsWriterError';
     this.permanent = true;
   }
@@ -103,8 +103,11 @@ export function templateDraft(spec, facts, { name, link }) {
     };
   }
   if (spec.format === 'listing') {
-    const features = (facts.headings || []).filter((h) => h.length > 3 && h.length < 90 && h !== headline).slice(0, 6);
-    const body = fit(`${desc}${features.length ? `\n\nOn the page:\n${features.map((h) => `- ${h}`).join('\n')}` : ''}`, spec.maxChars);
+    // Headings that read like features (three words or more), not navigation ("Docs", "Sponsors").
+    const features = (facts.headings || []).filter((h) => h.split(/\s+/).length >= 3 && h.length < 90 && h !== headline).slice(0, 6);
+    const lead = /[.!?…]$/.test(desc) ? desc : `${desc}.`;
+    const list = features.length >= 2 ? `\n\nOn the page:\n${features.map((h) => `- ${h}`).join('\n')}` : '';
+    const body = `${fit(lead, spec.maxChars - list.length)}${list}`;
     return {
       ...base,
       title: fit(name, spec.titleMax || 60),
