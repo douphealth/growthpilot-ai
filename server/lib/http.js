@@ -31,16 +31,49 @@ async function politeness(host) {
   if (wait > 0) await new Promise((r) => setTimeout(r, wait));
 }
 
-function isPrivateIp(ip) {
-  if (net.isIPv4(ip)) {
-    const [a, b] = ip.split('.').map(Number);
-    return a === 10 || a === 127 || a === 0 || (a === 169 && b === 254) || (a === 172 && b >= 16 && b <= 31) ||
-      (a === 192 && b === 168) || (a === 100 && b >= 64 && b <= 127) || a >= 224;
-  }
-  const v = ip.toLowerCase();
-  if (v.startsWith('::ffff:')) return isPrivateIp(v.slice(7));
-  return v === '::1' || v === '::' || v.startsWith('fc') || v.startsWith('fd') || v.startsWith('fe8') || v.startsWith('fe9') || v.startsWith('fea') || v.startsWith('feb');
+function isPrivateV4(ip) {
+  const [a, b, c] = ip.split('.').map(Number);
+  return a === 10 || a === 127 || a === 0 || (a === 169 && b === 254) || (a === 172 && b >= 16 && b <= 31) ||
+    (a === 192 && b === 168) || (a === 100 && b >= 64 && b <= 127) || a >= 224 ||
+    (a === 198 && (b === 18 || b === 19)) || (a === 192 && b === 0 && (c === 0 || c === 2)) ||
+    (a === 198 && b === 51 && c === 100) || (a === 203 && b === 0 && c === 113);
 }
+
+/** Eight 16-bit groups of an IPv6 address (embedded dotted IPv4 included), or null. */
+export function ipv6Groups(v) {
+  let s = v.toLowerCase().split('%')[0];
+  const dotted = /(\d+\.\d+\.\d+\.\d+)$/.exec(s);
+  if (dotted) {
+    if (!net.isIPv4(dotted[1])) return null;
+    const [w, x, y, z] = dotted[1].split('.').map(Number);
+    s = `${s.slice(0, -dotted[1].length)}${((w << 8) | x).toString(16)}:${((y << 8) | z).toString(16)}`;
+  }
+  const [head, tail] = s.split('::');
+  const h = head ? head.split(':') : [];
+  const t = tail !== undefined && tail ? tail.split(':') : [];
+  const fill = s.includes('::') ? 8 - h.length - t.length : 0;
+  const groups = [...h, ...Array(Math.max(0, fill)).fill('0'), ...t].map((g) => parseInt(g, 16));
+  return groups.length === 8 && groups.every((g) => g >= 0 && g <= 0xffff) ? groups : null;
+}
+
+function isPrivateIp(ip) {
+  if (net.isIPv4(ip)) return isPrivateV4(ip);
+  const g = ipv6Groups(ip);
+  if (!g) return true; // unparseable: refuse
+  const v4 = () => `${g[6] >> 8}.${g[6] & 255}.${g[7] >> 8}.${g[7] & 255}`;
+  const zeros = (n) => g.slice(0, n).every((x) => x === 0);
+  if (zeros(8) || (zeros(7) && g[7] === 1)) return true; // :: and ::1
+  if (zeros(5) && g[5] === 0xffff) return isPrivateV4(v4()); // ::ffff:a.b.c.d, in any notation
+  if (zeros(6)) return isPrivateV4(v4()); // ::a.b.c.d (IPv4-compatible)
+  if (g[0] === 0x64 && g[1] === 0xff9b && g.slice(2, 6).every((x) => x === 0)) return isPrivateV4(v4()); // NAT64 64:ff9b::/96
+  if ((g[0] & 0xfe00) === 0xfc00) return true; // fc00::/7 unique local
+  if ((g[0] & 0xffc0) === 0xfe80) return true; // fe80::/10 link local
+  if ((g[0] & 0xff00) === 0xff00) return true; // multicast
+  if (g[0] === 0x2001 && g[1] === 0x0db8) return true; // documentation
+  return false;
+}
+
+export { isPrivateIp };
 
 /** Blocks requests to loopback/private networks (SSRF guard) for URLs that come from users or third parties. */
 export async function assertPublicUrl(rawUrl) {
