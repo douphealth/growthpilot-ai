@@ -13,6 +13,7 @@ import { logger, emit } from '../lib/log.js';
 import { BudgetExceededError, LlmUnavailableError } from '../llm/index.js';
 import { NeedsWriterError } from './drafts.js';
 import { rulesHold } from './policy.js';
+import { MATURITY_DAYS } from './value.js';
 
 const today = () => new Date().toISOString().slice(0, 10);
 
@@ -48,6 +49,48 @@ export function scheduleMonitors(siteId) {
 }
 
 /**
+ * Opportunities this site may act on now, best first: open, above the score floor, not on a
+ * paused (or probing) channel, not a target in its cooldown, and not held by destination rules.
+ */
+export function eligibleCandidates(siteId, s = getSettings().autopilot) {
+  const paused = new Set(q.all('SELECT channel FROM channel_stats WHERE site_id = ? AND paused = 1', siteId).map((r) => r.channel));
+  // A channel back from an automatic pause is on probation: one probe post at a time, until
+  // that post has had time to show results, instead of resuming at full volume.
+  const probeSince = new Date(Date.now() - MATURITY_DAYS * 86400_000).toISOString();
+  for (const r of q.all(
+    `SELECT c.channel FROM channel_stats c WHERE c.site_id = ? AND c.probation = 1 AND EXISTS (
+       SELECT 1 FROM actions a
+       WHERE a.site_id = c.site_id AND a.channel = c.channel AND a.created_at > ? AND a.status NOT IN ('cancelled', 'failed'))`,
+    siteId, probeSince,
+  )) paused.add(r.channel);
+  const cooldownSince = new Date(Date.now() - getSettings().same_target_cooldown_days * 86400_000).toISOString();
+  const cooled = new Set(
+    // Portfolio-wide: one owner should not pitch two of its sites to the same community,
+    // list or publication inside the cooldown.
+    q.all(`SELECT DISTINCT o.target FROM actions a JOIN opportunities o ON o.id = a.opportunity_id WHERE a.created_at > ? AND a.status != 'cancelled' AND o.target IS NOT NULL`, cooldownSince).map((r) => r.target),
+  );
+  // Ineligible opportunities are excluded before the limit, so paused channels, cooling
+  // targets and destinations with unknown or prohibitive rules cannot crowd out eligible work.
+  const pausedList = [...paused];
+  const cooledList = [...cooled];
+  // Destination rules are checked in code, so pages are read until 200 eligible ones are
+  // found: a run of held destinations at the top can never starve the rest.
+  const candidates = [];
+  for (let offset = 0; candidates.length < 200; offset += 200) {
+    const page = q.all(
+      `SELECT * FROM opportunities WHERE site_id = ? AND status = 'new' AND score >= ?
+         AND channel NOT IN (SELECT value FROM json_each(?))
+         AND (target IS NULL OR target NOT IN (SELECT value FROM json_each(?)))
+       ORDER BY COALESCE(priority, score) DESC, score DESC, id DESC LIMIT 200 OFFSET ?`,
+      siteId, s.min_score, JSON.stringify(pausedList), JSON.stringify(cooledList), offset,
+    );
+    candidates.push(...page.filter((o) => !rulesHold(o)).slice(0, 200 - candidates.length));
+    if (page.length < 200) break;
+  }
+  return { candidates, cooldownSince };
+}
+
+/**
  * One autopilot cycle: analyze (if stale) → discover → score → select → generate →
  * plan actions under the approval policy → monitor → learn → schedule the next cycle.
  */
@@ -69,24 +112,7 @@ export async function runCycle(siteId, { signal } = {}) {
   const disc = await discover(siteId, { signal });
   scoreSite(siteId);
 
-  const paused = new Set(q.all('SELECT channel FROM channel_stats WHERE site_id = ? AND paused = 1', siteId).map((r) => r.channel));
-  const cooldownSince = new Date(Date.now() - getSettings().same_target_cooldown_days * 86400_000).toISOString();
-  const cooled = new Set(
-    // Portfolio-wide: one owner should not pitch two of its sites to the same community,
-    // list or publication inside the cooldown.
-    q.all(`SELECT DISTINCT o.target FROM actions a JOIN opportunities o ON o.id = a.opportunity_id WHERE a.created_at > ? AND a.status != 'cancelled' AND o.target IS NOT NULL`, cooldownSince).map((r) => r.target),
-  );
-  // Ineligible opportunities are excluded before the limit, so paused channels, cooling
-  // targets and destinations with unknown or prohibitive rules cannot crowd out eligible work.
-  const pausedList = [...paused];
-  const cooledList = [...cooled];
-  const candidates = q.all(
-    `SELECT * FROM opportunities WHERE site_id = ? AND status = 'new' AND score >= ?
-       AND channel NOT IN (SELECT value FROM json_each(?))
-       AND (target IS NULL OR target NOT IN (SELECT value FROM json_each(?)))
-     ORDER BY COALESCE(priority, score) DESC, score DESC LIMIT 200`,
-    siteId, s.min_score, JSON.stringify(pausedList), JSON.stringify(cooledList),
-  ).filter((o) => !rulesHold(o));
+  const { candidates } = eligibleCandidates(siteId, s);
 
   const pendingApprovals = q.get(`SELECT COUNT(*) AS n FROM actions WHERE site_id = ? AND status = 'pending_approval'`, siteId).n;
   const pendingManual = q.get(`SELECT COUNT(*) AS n FROM actions WHERE site_id = ? AND status = 'manual_todo'`, siteId).n;
