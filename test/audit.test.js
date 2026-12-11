@@ -359,3 +359,12 @@ test('page-fact listings keep their line breaks, skip navigation headings, and a
   await assert.rejects(content.generateContent(second), (e) => e instanceof NeedsWriterError && /originality/.test(e.message));
   assert.equal(q.get('SELECT COUNT(*) AS n FROM contents WHERE opportunity_id = ?', second).n, 0);
 });
+
+test('a listing can use a short tagline when the page lists at least three features; a post cannot', async () => {
+  const { templateDraft } = await import('../server/engine/drafts.js');
+  const facts = { title: 'Lit', description: 'Simple. Fast. Web Components.', headings: ['Lit', 'Skip the boilerplate', 'Tiny footprint, instant updates', 'Interoperable and future-ready', 'Docs'], text: '' };
+  const listing = templateDraft(content.specFor('directory', 'listing'), facts, { name: 'Lit', link: 'https://lit.dev/' });
+  assert.match(listing.body, /^Simple\. Fast\. Web Components\.\n\nOn the page:\n- Skip the boilerplate\n- Tiny footprint, instant updates\n- Interoperable and future-ready$/);
+  assert.equal(templateDraft(content.specFor('mastodon', 'social'), facts, { name: 'Lit', link: 'https://lit.dev/' }), null);
+  assert.equal(templateDraft(content.specFor('directory', 'listing'), { ...facts, headings: ['Lit', 'Docs'] }, { name: 'Lit', link: 'https://lit.dev/' }), null);
+});

@@ -84,7 +84,11 @@ export function templateDraft(spec, facts, { name, link }) {
     if (!headline) return null;
     return { ...base, title: fit(headline, spec.titleMax || 80), body: '' };
   }
-  if (!desc || desc.length < 40) return null;
+  // Headings that read like features (three words or more), not navigation ("Docs", "Sponsors").
+  const features = (facts.headings || []).filter((h) => h.split(/\s+/).length >= 3 && h.length < 90 && h !== headline).slice(0, 6);
+  // A listing can stand on a short tagline when the page lists its features; a post cannot.
+  const enough = desc.length >= 40 || (spec.format === 'listing' && desc.length >= 15 && features.length >= 3);
+  if (!desc || !enough) return null;
 
   if (spec.format === 'post') {
     const tags = spec.maxHashtags ? keywords.slice(0, Math.min(2, spec.maxHashtags)).map((k) => `#${camel(k)}`) : [];
@@ -103,8 +107,6 @@ export function templateDraft(spec, facts, { name, link }) {
     };
   }
   if (spec.format === 'listing') {
-    // Headings that read like features (three words or more), not navigation ("Docs", "Sponsors").
-    const features = (facts.headings || []).filter((h) => h.split(/\s+/).length >= 3 && h.length < 90 && h !== headline).slice(0, 6);
     const lead = /[.!?…]$/.test(desc) ? desc : `${desc}.`;
     const list = features.length >= 2 ? `\n\nOn the page:\n${features.map((h) => `- ${h}`).join('\n')}` : '';
     const body = `${fit(lead, spec.maxChars - list.length)}${list}`;
