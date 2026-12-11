@@ -289,3 +289,18 @@ test('a deleted site never hands its ID or its jobs to the next new site', async
   assert.deepEqual(calls, [], 'the deleted site’s job does not run');
   assert.equal(q.get('SELECT status FROM jobs WHERE id = ?', stale.id).status, 'cancelled');
 });
+
+test('mention scan: Reddit without the integration is reported unavailable, not as a failing source', async () => {
+  const { config } = await import('../server/config.js');
+  const origGet = CONNECTORS.reddit.get;
+  const origHn = config.apiBase.hn;
+  CONNECTORS.reddit.get = async () => { throw Object.assign(new Error('HTTP 403 from www.reddit.com'), { status: 403 }); };
+  config.apiBase.hn = 'http://127.0.0.1:9';
+  try {
+    const out = await monitor.scanMentions(siteA);
+    assert.match(out.report.reddit, /^unavailable/);
+  } finally {
+    CONNECTORS.reddit.get = origGet;
+    config.apiBase.hn = origHn;
+  }
+});

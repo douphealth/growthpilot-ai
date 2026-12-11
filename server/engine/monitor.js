@@ -157,7 +157,15 @@ export async function scanMentions(siteId, { signal } = {}) {
   const reddit = async () => {
     const cfg = loadIntegration('reddit')?.config;
     for (const t of targets.filter((x) => x.kind !== 'brand')) {
-      const res = await CONNECTORS.reddit.get(cfg, `/search?q=${encodeURIComponent(`site:${t.term}`)}&sort=new&limit=25`, signal);
+      let res;
+      try {
+        res = await CONNECTORS.reddit.get(cfg, `/search?q=${encodeURIComponent(`site:${t.term}`)}&sort=new&limit=25`, signal);
+      } catch (err) {
+        // Same rule as discovery: without the integration Reddit refuses servers; that is a
+        // missing integration, not a failing source.
+        if (!cfg && [401, 403, 429].includes(err.status)) return 'unavailable: add the Reddit integration to scan Reddit mentions';
+        throw err;
+      }
       for (const c of res.data?.children || []) {
         const p = c.data;
         saveMention(siteId, { source: 'reddit', kind: t.kind, competitor: t.competitor, url: `https://www.reddit.com${p.permalink}`, title: p.title, snippet: p.selftext, author: p.author, published_at: new Date(p.created_utc * 1000).toISOString(), engagement: { score: p.score, comments: p.num_comments, subreddit: p.subreddit } });
