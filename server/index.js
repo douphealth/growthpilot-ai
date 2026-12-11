@@ -8,6 +8,7 @@ import { loadMasterKey } from './lib/crypto.js';
 import { logger } from './lib/log.js';
 import { apiRouter } from './api/routes.js';
 import { startWorker, stopWorker } from './jobs/worker.js';
+import { readiness, versionInfo } from './engine/health.js';
 
 const log = logger('server');
 
@@ -25,10 +26,15 @@ export function createApp({ serveStatic = true } = {}) {
   app.get('/healthz', (req, res) => {
     try {
       q.get('SELECT 1 AS ok');
-      res.json({ ok: true });
+      res.json({ ok: true, version: versionInfo() });
     } catch (err) {
       res.status(503).json({ ok: false, error: err.message });
     }
+  });
+  // Readiness: database, schema and scheduler. 503 when this instance cannot make progress.
+  app.get('/readyz', (req, res) => {
+    const r = readiness();
+    res.status(r.ready ? 200 : 503).json(r);
   });
   app.use('/api', apiRouter());
   const dist = path.join(config.root, 'web', 'dist');

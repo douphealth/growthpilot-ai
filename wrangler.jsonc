@@ -9,11 +9,13 @@
   "assets": {
     "directory": "web/dist",
     "not_found_handling": "single-page-application",
-    "run_worker_first": ["/api/*", "/healthz"]
+    "run_worker_first": ["/api/*", "/healthz", "/readyz"]
   },
   // One Durable Object holds all state in its SQLite storage and runs the background jobs.
   "durable_objects": { "bindings": [{ "name": "APP", "class_name": "GrowthPilot" }] },
   "migrations": [{ "tag": "v1", "new_sqlite_classes": ["GrowthPilot"] }],
+  // Deployment id and time, reported by /healthz and the Operations page.
+  "version_metadata": { "binding": "CF_VERSION_METADATA" },
   // Branch builds run `wrangler preview`. Each preview gets its own, empty Durable Object
   // storage (never production data) and no secrets, so its workspace cannot be claimed
   // until a GP_SETUP_TOKEN is set for it.
@@ -28,7 +30,8 @@
       "name": "growthpilot-ai-staging",
       "vars": { "GP_ENV": "staging" },
       "durable_objects": { "bindings": [{ "name": "APP", "class_name": "GrowthPilot" }] },
-      "migrations": [{ "tag": "v1", "new_sqlite_classes": ["GrowthPilot"] }]
+      "migrations": [{ "tag": "v1", "new_sqlite_classes": ["GrowthPilot"] }],
+      "version_metadata": { "binding": "CF_VERSION_METADATA" }
     }
   }
 }
