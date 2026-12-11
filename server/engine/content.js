@@ -4,6 +4,7 @@ import { generateStructured, llmAvailable, LlmUnavailableError } from '../llm/in
 import { utmUrl, domainOf, truncate } from '../lib/text.js';
 import { latestAnalysis } from './analyze.js';
 import { checkQuality, qualityContext } from './quality.js';
+import { pageFacts, templateDraft, NeedsWriterError } from './drafts.js';
 import { logger } from '../lib/log.js';
 
 /** Platform specifications: format, limits, link and disclosure policy, writing guidance. */
@@ -92,10 +93,27 @@ export function targetPageFor(site, o) {
   return site.url;
 }
 
-function linkFor(site, o, spec) {
-  const page = targetPageFor(site, o);
+function linkFor(site, o, spec, page = targetPageFor(site, o)) {
   if (!spec.utm) return page;
   return utmUrl(page, { source: o.channel, medium: spec.utm.medium, campaign: 'growthpilot', content: `opp${o.id}` });
+}
+
+/**
+ * Canonical link for a republished article: the original page itself, and only when the
+ * article genuinely republishes it. A new article is not a duplicate and gets none.
+ */
+export function canonicalFor(spec, o, facts) {
+  return spec.format === 'article' && parseJson(o.details, {}).mode === 'syndicate' && facts?.url ? facts.url : null;
+}
+
+/** Meta shared by every draft: what it promotes and the exact page facts it was checked against. */
+function draftMeta(spec, o, facts, a, extra) {
+  return {
+    tags: [], extras: {}, ...extra,
+    canonical: canonicalFor(spec, o, facts),
+    description: truncate(facts?.description || a.summary || '', 250),
+    source: facts ? { url: facts.url, title: facts.title, description: facts.description, h1: facts.h1, headings: facts.headings, text: facts.text, fetched_at: facts.fetched_at, hash: facts.hash } : null,
+  };
 }
 
 function buildPrompt({ site, o, spec, a, page, link, avoidAngles, winningAngles, feedback }) {
@@ -105,13 +123,14 @@ function buildPrompt({ site, o, spec, a, page, link, avoidAngles, winningAngles,
 
 ## The site (only use these facts)
 Name: ${a.name}
+Promoted page: ${page.url} — "${page.title}"${page.description ? `\nPage description: ${page.description}` : ''}
 URL to reference: ${link}
 Summary: ${a.summary}
 Value proposition: ${a.value_proposition}
 Audience: ${a.audience?.primary}; pain points: ${(a.audience?.pain_points || []).join('; ')}
 Key features (from the page): ${(a.key_features || []).map((f) => `\n- ${f}`).join('')}
 Claims to avoid: ${(a.claims_to_avoid || []).join('; ') || 'none listed'}
-Page excerpt:
+Excerpt of the promoted page (every figure, date or claim you use must appear here):
 """
 ${(page.text || '').slice(0, 6000)}
 """
@@ -152,21 +171,37 @@ export async function generateContent(opportunityId, { signal, createdBy = 'user
   if (!analysis) throw Object.assign(new Error('Analyze the site first'), { permanent: true });
   const a = analysis.data;
   const spec = specFor(o.channel, o.kind);
-  const link = linkFor(site, o, spec);
+  const target = targetPageFor(site, o);
+  const link = linkFor(site, o, spec, target);
   const ts = now();
 
   if (spec.noGeneration) {
     const r = q.run('INSERT INTO contents (site_id, opportunity_id, channel, format, title, body, link_url, angle, quality, status, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
-      o.site_id, o.id, o.channel, spec.format, 'IndexNow submission', site.url, site.url, 'indexing', { passed: true, score: 100, checks: [] }, 'approved', ts, ts);
+      o.site_id, o.id, o.channel, spec.format, 'IndexNow submission', target, target, 'indexing', { passed: true, score: 100, checks: [] }, 'approved', ts, ts);
     q.run(`UPDATE opportunities SET status = 'drafted', updated_at = ? WHERE id = ?`, ts, o.id);
     return Number(r.lastInsertRowid);
   }
-  if (!llmAvailable()) throw new LlmUnavailableError();
+  // Every draft is checked against the exact page it links to, not the site's home page.
+  const facts = await pageFacts(target, analysis.page, { signal });
+  const qctx = qualityContext(o.site_id, null, { source: facts, strict: true });
+
+  if (!llmAvailable()) {
+    // No AI provider: fill only the formats whose content is the page's own facts.
+    const t = templateDraft(spec, facts, { name: a.name || site.domain, link });
+    if (!t || (spec.minChars && t.body.length < spec.minChars)) throw new NeedsWriterError(spec.label);
+    const quality = checkQuality({ title: t.title, body: t.body }, spec, qctx);
+    const meta = draftMeta(spec, o, facts, a, { tags: t.tags, extras: t.extras, created_by: createdBy, generator: 'template' });
+    const r = q.run(
+      'INSERT INTO contents (site_id, opportunity_id, channel, format, title, body, link_url, angle, meta, quality, status, model, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
+      o.site_id, o.id, o.channel, spec.format, t.title || null, t.body, link, t.angle, meta, quality, quality.passed ? 'draft' : 'blocked', 'template', ts, ts,
+    );
+    q.run(`UPDATE opportunities SET status = 'drafted', updated_at = ? WHERE id = ? AND status = 'new'`, ts, o.id);
+    return Number(r.lastInsertRowid);
+  }
 
   const prevAngles = q.all('SELECT DISTINCT angle FROM contents WHERE site_id = ? AND channel = ? AND angle IS NOT NULL ORDER BY id DESC LIMIT 12', o.site_id, o.channel).map((r) => r.angle);
   const insights = parseJson(site.insights, []);
   const winningAngles = insights.filter((i) => i.type === 'angle' && i.direction === 'up').map((i) => i.subject).slice(0, 3);
-  const qctx = qualityContext(o.site_id);
 
   let feedback = '';
   let result;
@@ -177,7 +212,7 @@ export async function generateContent(opportunityId, { signal, createdBy = 'user
       siteId: o.site_id,
       signal,
       system: 'You are a careful, honest growth writer. You write platform-native content that helps the reader first and follows each community\'s rules. You never fabricate facts or engagement, and you always disclose when the author created what is being shared.',
-      prompt: buildPrompt({ site, o, spec, a, page: analysis.page, link, avoidAngles: prevAngles, winningAngles, feedback }),
+      prompt: buildPrompt({ site, o, spec, a, page: facts, link, avoidAngles: prevAngles, winningAngles, feedback }),
       schema: GenSchema,
     });
     quality = checkQuality({ title: result.data.title, body: result.data.body }, spec, qctx);
@@ -188,7 +223,7 @@ export async function generateContent(opportunityId, { signal, createdBy = 'user
 
   const g = result.data;
   const status = quality.passed ? 'draft' : 'blocked';
-  const meta = { tags: g.tags.slice(0, 5), value_summary: g.value_summary, extras: g.extras, canonical: site.url, description: truncate(a.summary || '', 250), created_by: createdBy };
+  const meta = draftMeta(spec, o, facts, a, { tags: g.tags.slice(0, 5), value_summary: g.value_summary, extras: g.extras, created_by: createdBy, generator: 'ai' });
   const r = q.run(
     'INSERT INTO contents (site_id, opportunity_id, channel, format, title, body, link_url, angle, meta, quality, status, model, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
     o.site_id, o.id, o.channel, spec.format, g.title || null, g.body, link, g.angle, meta, quality, status, result.model, ts, ts,
@@ -201,19 +236,22 @@ export async function generateContent(opportunityId, { signal, createdBy = 'user
 }
 
 /** Human-written content for an opportunity; goes through the same quality gates. */
-export function createManualContent(opportunityId, { title, body }) {
+export async function createManualContent(opportunityId, { title, body }, { signal } = {}) {
   const o = q.get('SELECT * FROM opportunities WHERE id = ?', opportunityId);
   if (!o) throw Object.assign(new Error('Opportunity not found'), { permanent: true });
   if (!String(body || '').trim()) throw Object.assign(new Error('Body is required'), { permanent: true });
   const site = q.get('SELECT * FROM sites WHERE id = ?', o.site_id);
-  const a = latestAnalysis(o.site_id)?.data || {};
+  const analysis = latestAnalysis(o.site_id);
+  const a = analysis?.data || {};
   const spec = specFor(o.channel, o.kind);
-  const quality = checkQuality({ title, body }, spec, qualityContext(o.site_id));
+  const target = targetPageFor(site, o);
+  const facts = await pageFacts(target, analysis?.page, { signal });
+  const quality = checkQuality({ title, body }, spec, qualityContext(o.site_id, null, { source: facts }));
   const ts = now();
-  const meta = { tags: [], canonical: site.url, description: truncate(a.summary || '', 250), created_by: 'user', extras: {} };
+  const meta = draftMeta(spec, o, facts, a, { created_by: 'user', generator: 'human' });
   const r = q.run(
     'INSERT INTO contents (site_id, opportunity_id, channel, format, title, body, link_url, angle, meta, quality, status, model, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
-    o.site_id, o.id, o.channel, spec.format, title || null, String(body), linkFor(site, o, spec), 'manual', meta, quality, quality.passed ? 'draft' : 'blocked', 'human', ts, ts,
+    o.site_id, o.id, o.channel, spec.format, title || null, String(body), linkFor(site, o, spec, target), 'manual', meta, quality, quality.passed ? 'draft' : 'blocked', 'human', ts, ts,
   );
   q.run(`UPDATE opportunities SET status = 'drafted', updated_at = ? WHERE id = ? AND status = 'new'`, ts, o.id);
   return Number(r.lastInsertRowid);
@@ -230,5 +268,8 @@ export function qualityOf(c, { title, body }) {
   const o = c.opportunity_id ? q.get('SELECT channel, kind FROM opportunities WHERE id = ?', c.opportunity_id) : null;
   const spec = specFor(o?.channel ?? c.channel, o?.kind ?? 'discussion');
   if (spec.noGeneration) return { passed: true, score: 100, checks: [] };
-  return checkQuality({ title, body }, spec, qualityContext(c.site_id, c.id));
+  // Checked against the facts the draft was written from; machine-written text stays strict
+  // even after a person edits it.
+  const meta = parseJson(c.meta, {});
+  return checkQuality({ title, body }, spec, qualityContext(c.site_id, c.id, { source: meta.source || null, strict: Boolean(c.model) && c.model !== 'human' }));
 }

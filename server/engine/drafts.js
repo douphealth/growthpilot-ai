@@ -1,0 +1,119 @@
+/**
+ * Drafts that need no AI model: built only from the exact facts of the page being promoted
+ * (its title, meta description and headings). They cover the formats where those facts are
+ * the content itself — a short post sharing the page, a directory or list entry, a link
+ * submission under the page's own title. Formats that need original writing (articles,
+ * replies to a thread, Show HN, outreach) are never templated: they wait for a writer.
+ */
+import crypto from 'node:crypto';
+import { fetchPage, extractPage } from '../lib/page.js';
+import { canonicalUrl, extractKeywords, truncate } from '../lib/text.js';
+
+export class NeedsWriterError extends Error {
+  constructor(label) {
+    super(`A ${label} needs original writing. Connect an AI provider in Integrations, or use "Write" to draft it yourself.`);
+    this.name = 'NeedsWriterError';
+    this.permanent = true;
+  }
+}
+
+/** Formats a template can fill honestly from page facts. */
+export const TEMPLATE_FORMATS = new Set(['post', 'listing', 'list_entry', 'hn_submission']);
+
+const clean = (s) => String(s || '').replace(/\s+/g, ' ').trim();
+
+/** Trims to at most n characters at a word boundary, ending with a full stop when cut. */
+function fit(s, n) {
+  s = clean(s);
+  if (s.length <= n) return s;
+  const cut = s.slice(0, n - 1);
+  const at = cut.lastIndexOf(' ');
+  return `${(at > n * 0.6 ? cut.slice(0, at) : cut).replace(/[,;:–—-]+$/, '')}…`;
+}
+
+/** The page's own title without the "| Site name" suffix. */
+export function pageHeadline(facts) {
+  const t = clean(facts.h1) || clean(facts.title).split(/\s[|–—]\s/)[0];
+  return clean(t);
+}
+
+/**
+ * Facts of the exact page a draft promotes. Uses the stored analysis when that is the page;
+ * otherwise fetches the page itself, so claims are checked against the page they link to.
+ */
+export async function pageFacts(url, analysisPage, { signal } = {}) {
+  const same = analysisPage?.url && canonicalUrl(analysisPage.url) === canonicalUrl(url);
+  let p = analysisPage || {};
+  if (!same) {
+    const page = await fetchPage(url, { signal });
+    const ex = extractPage(page.html, page.url);
+    p = { url: page.url, title: ex.title, description: ex.description, headings: ex.headings, h1: ex.h1, text: ex.text };
+  }
+  const text = String(p.text || '').slice(0, 20000);
+  return {
+    url: same ? analysisPage.url : p.url || url,
+    title: clean(p.title),
+    description: clean(p.description),
+    h1: clean(p.h1),
+    headings: (p.headings || []).map(clean).filter(Boolean).slice(0, 40),
+    text,
+    fetched_at: new Date().toISOString(),
+    hash: crypto.createHash('sha256').update(`${p.title}\n${p.description}\n${text}`).digest('hex').slice(0, 16),
+  };
+}
+
+/** Text a draft's claims may come from: the page itself, never AI-derived summaries. */
+export const factsText = (f) => `${f.title} ${f.description} ${f.h1 || ''} ${(f.headings || []).join(' ')} ${f.text}`;
+
+const camel = (k) => k.split(/[^\p{L}\p{N}]+/u).filter(Boolean).map((w) => w[0].toUpperCase() + w.slice(1)).join('');
+
+/**
+ * A draft for `spec` from page facts, or null when the format needs original writing or the
+ * page states too little to say anything useful (no description to share).
+ * @returns {{title, body, tags, angle, extras}|null}
+ */
+export function templateDraft(spec, facts, { name, link }) {
+  if (!TEMPLATE_FORMATS.has(spec.format)) return null;
+  const headline = pageHeadline(facts);
+  const desc = facts.description;
+  const keywords = extractKeywords({ title: facts.title, description: desc, headings: facts.headings }, 6)
+    .filter((k) => !/\s/.test(k) && k.length > 2);
+  const base = { tags: keywords.slice(0, 4), angle: `page facts: ${spec.format}`, extras: { tagline: '', short_description: '', categories: '', pr_body: '' } };
+
+  if (spec.format === 'hn_submission') {
+    if (!headline) return null;
+    return { ...base, title: fit(headline, spec.titleMax || 80), body: '' };
+  }
+  if (!desc || desc.length < 40) return null;
+
+  if (spec.format === 'post') {
+    const tags = spec.maxHashtags ? keywords.slice(0, Math.min(2, spec.maxHashtags)).map((k) => `#${camel(k)}`) : [];
+    const suffix = tags.length ? `\n\n${tags.join(' ')}` : '';
+    const lead = headline && !desc.toLowerCase().startsWith(headline.toLowerCase().slice(0, 20)) ? `${headline}: ` : '';
+    const body = `${fit(`${lead}${desc}`, spec.maxChars - suffix.length - 10)}${suffix}`;
+    return { ...base, title: '', body };
+  }
+  if (spec.format === 'list_entry') {
+    const title = `Add ${name}`;
+    return {
+      ...base,
+      title: fit(title, spec.titleMax || 100),
+      body: `- [${name}](${link}) - ${fit(desc.replace(/\.$/, ''), 200)}.`,
+      extras: { ...base.extras, pr_body: `Adds ${name}: ${fit(desc, 300)}` },
+    };
+  }
+  if (spec.format === 'listing') {
+    const features = (facts.headings || []).filter((h) => h.length > 3 && h.length < 90 && h !== headline).slice(0, 6);
+    const body = fit(`${desc}${features.length ? `\n\nOn the page:\n${features.map((h) => `- ${h}`).join('\n')}` : ''}`, spec.maxChars);
+    return {
+      ...base,
+      title: fit(name, spec.titleMax || 60),
+      body,
+      extras: { tagline: fit(headline || desc, 60), short_description: fit(desc, 260), categories: keywords.slice(0, 3).join(', '), pr_body: '' },
+    };
+  }
+  return null;
+}
+
+/** True when a draft for this format can be prepared with no AI provider. */
+export const draftableWithoutAi = (spec) => Boolean(spec?.noGeneration || TEMPLATE_FORMATS.has(spec?.format));

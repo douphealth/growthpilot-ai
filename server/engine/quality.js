@@ -52,12 +52,12 @@ export function checkQuality(content, spec, ctx) {
   }
   add('originality', maxSim < 0.5, 'block', `Max similarity to earlier content ${(maxSim * 100).toFixed(0)}%${simTo ? ` (content #${simTo})` : ''}`);
 
-  // Numbers that appear nowhere in the source page are possible fabricated claims.
-  const sourceText = ctx.sourceText || '';
-  const nums = [...new Set((full.match(/\b\d[\d,.]*\s?(%|x\b|k\b|m\b|\+)?/gi) || []).map((n) => n.trim()))]
-    .filter((n) => !/^(19|20)\d\d$/.test(n) && !/^[1-9]$/.test(n));
-  const ungrounded = nums.filter((n) => !sourceText.includes(n.replace(/\s/g, '')) && !sourceText.includes(n));
-  add('grounded_numbers', ungrounded.length === 0, ungrounded.length > 2 ? 'block' : 'warn', ungrounded.length ? `Numbers not found on your page: ${ungrounded.slice(0, 5).join(', ')}` : 'All figures traceable to the page');
+  // Figures must appear on the page being promoted. Machine-written drafts (strict) may not
+  // contain a single unsupported figure, years included; a person's own text gets a warning
+  // for one or two, since they are the author and answerable for it.
+  const ungrounded = ungroundedNumbers(full, ctx.sourceText || '');
+  const strict = Boolean(ctx.strict);
+  add('grounded_numbers', ungrounded.length === 0, strict || ungrounded.length > 2 ? 'block' : 'warn', ungrounded.length ? `Figures not found on the promoted page: ${ungrounded.slice(0, 5).join(', ')}` : 'All figures traceable to the promoted page');
 
   const blocked = checks.filter((c) => !c.ok && c.severity === 'block');
   const warnings = checks.filter((c) => !c.ok && c.severity === 'warn');
@@ -65,14 +65,40 @@ export function checkQuality(content, spec, ctx) {
   return { passed: blocked.length === 0, score, checks, similarity: Math.round(maxSim * 100) / 100 };
 }
 
-export function qualityContext(siteId, excludeId = null) {
+// A figure: digits with optional separators/decimals and a unit suffix (%, x, k, m, +).
+const NUM_RE = /(?<![\p{L}\p{N}.])\d[\d,.]*(?:\s?(?:%|x\b|k\b|m\b|\+))?/giu;
+const core = (n) => n.toLowerCase().replace(/[,\s]/g, '').replace(/\.$/, '');
+
+/** Figures in `text` that do not appear as whole figures in `source` (bare 1–9 are ignored). */
+const noUrls = (t) => String(t).replace(/\bhttps?:\/\/[^\s)\]>"']+/gi, ' ');
+
+export function ungroundedNumbers(text, source) {
+  // Figures inside links (ports, IDs, dates in paths) are not claims; links are checked separately.
+  text = noUrls(text);
+  const known = new Set((noUrls(source).match(NUM_RE) || []).flatMap((n) => {
+    const c = core(n);
+    return [c, c.replace(/[%xkm+]$/, '')];
+  }));
+  const found = [...new Set((String(text).match(NUM_RE) || []).map((n) => n.trim().replace(/[,.]+$/, '')))].filter((n) => !/^[1-9]$/.test(n));
+  return found.filter((n) => !known.has(core(n)));
+}
+
+/**
+ * @param source facts of the exact page the content promotes ({title, description, headings,
+ *   text}); without it, the site's last analysed page. AI-derived summaries never count.
+ * @param strict machine-written content: no unsupported figure is allowed at all.
+ */
+export function qualityContext(siteId, excludeId = null, { source = null, strict = false } = {}) {
   const site = q.get('SELECT domain FROM sites WHERE id = ?', siteId);
-  const analysis = q.get('SELECT data, page FROM analyses WHERE site_id = ? ORDER BY id DESC LIMIT 1', siteId);
-  const page = parseJson(analysis?.page, {});
-  const data = parseJson(analysis?.data, {});
+  let page = source;
+  if (!page) {
+    const analysis = q.get('SELECT page FROM analyses WHERE site_id = ? ORDER BY id DESC LIMIT 1', siteId);
+    page = parseJson(analysis?.page, {});
+  }
   return {
     domain: site?.domain,
+    strict,
     previous: q.all(`SELECT id, body FROM contents WHERE site_id = ? AND id != ? AND status != 'rejected' ORDER BY id DESC LIMIT 200`, siteId, excludeId ?? -1),
-    sourceText: `${page.title || ''} ${page.description || ''} ${(page.headings || []).join(' ')} ${page.text || ''} ${(data.key_features || []).join(' ')}`,
+    sourceText: `${page.title || ''} ${page.description || ''} ${page.h1 || ''} ${(page.headings || []).join(' ')} ${page.text || ''}`,
   };
 }

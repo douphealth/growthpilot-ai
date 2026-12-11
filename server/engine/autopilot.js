@@ -11,6 +11,8 @@ import { optimizeSite } from './optimize.js';
 import { daysSince } from '../lib/text.js';
 import { logger, emit } from '../lib/log.js';
 import { BudgetExceededError, LlmUnavailableError } from '../llm/index.js';
+import { NeedsWriterError } from './drafts.js';
+import { rulesHold } from './policy.js';
 
 const today = () => new Date().toISOString().slice(0, 10);
 
@@ -74,9 +76,17 @@ export async function runCycle(siteId, { signal } = {}) {
     // list or publication inside the cooldown.
     q.all(`SELECT DISTINCT o.target FROM actions a JOIN opportunities o ON o.id = a.opportunity_id WHERE a.created_at > ? AND a.status != 'cancelled' AND o.target IS NOT NULL`, cooldownSince).map((r) => r.target),
   );
-  const candidates = q
-    .all(`SELECT * FROM opportunities WHERE site_id = ? AND status = 'new' AND score >= ? ORDER BY COALESCE(priority, score) DESC, score DESC LIMIT 200`, siteId, s.min_score)
-    .filter((o) => !paused.has(o.channel) && !(o.target && cooled.has(o.target)));
+  // Ineligible opportunities are excluded before the limit, so paused channels, cooling
+  // targets and destinations with unknown or prohibitive rules cannot crowd out eligible work.
+  const pausedList = [...paused];
+  const cooledList = [...cooled];
+  const candidates = q.all(
+    `SELECT * FROM opportunities WHERE site_id = ? AND status = 'new' AND score >= ?
+       AND channel NOT IN (SELECT value FROM json_each(?))
+       AND (target IS NULL OR target NOT IN (SELECT value FROM json_each(?)))
+     ORDER BY COALESCE(priority, score) DESC, score DESC LIMIT 200`,
+    siteId, s.min_score, JSON.stringify(pausedList), JSON.stringify(cooledList),
+  ).filter((o) => !rulesHold(o));
 
   const pendingApprovals = q.get(`SELECT COUNT(*) AS n FROM actions WHERE site_id = ? AND status = 'pending_approval'`, siteId).n;
   const pendingManual = q.get(`SELECT COUNT(*) AS n FROM actions WHERE site_id = ? AND status = 'manual_todo'`, siteId).n;
@@ -90,6 +100,7 @@ export async function runCycle(siteId, { signal } = {}) {
   const usedTargets = new Set();
   let created = 0;
   let generationStopped = null;
+  let awaitingWriter = 0;
   const stillOn = () => q.get('SELECT autopilot FROM sites WHERE id = ?', siteId)?.autopilot === 1;
   for (const o of selected) {
     if (signal?.aborted || isKilled()) break;
@@ -108,6 +119,12 @@ export async function runCycle(siteId, { signal } = {}) {
       if (st === 'pending_approval' || st === 'manual_todo') room[lane]--;
       created++;
     } catch (err) {
+      if (err instanceof NeedsWriterError) {
+        // Not a failure: this format needs a person or an AI provider to write it.
+        awaitingWriter++;
+        usedTargets.delete(o.target);
+        continue;
+      }
       if (err instanceof CooldownError) {
         log.info(`Skipped opportunity #${o.id}: ${err.message}`);
         continue;
@@ -133,7 +150,7 @@ export async function runCycle(siteId, { signal } = {}) {
   const intervalH = Math.min(s.max_interval_hours, s.base_interval_hours * 2 ** Math.min(state.empty_cycles, 3));
   state.cycles = (state.cycles || 0) + 1;
   state.interval_hours = intervalH;
-  state.last_summary = { at: now(), new_opportunities: disc.inserted, qualified, actions_created: created, generation_stopped: generationStopped, sources: disc.report };
+  state.last_summary = { at: now(), new_opportunities: disc.inserted, qualified, actions_created: created, generation_stopped: generationStopped, awaiting_writer: awaitingWriter, sources: disc.report };
   // Re-read: the user may have switched Autopilot off while this cycle ran. A cycle may
   // pause Autopilot, but it must never switch it back on.
   const current = q.get('SELECT autopilot, autopilot_state FROM sites WHERE id = ?', siteId);

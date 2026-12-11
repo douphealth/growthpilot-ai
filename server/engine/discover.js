@@ -117,6 +117,8 @@ async function reddit(ctx) {
       signals: { audience: s.subscribers, audienceRef: 300000, intent: 'community' },
       compliance: {
         risk: banned ? 0.92 : limited ? 0.6 : rules.length ? 0.4 : 0.55,
+        // Unknown rules are a hold, not a lower score: nothing is prepared until they are read.
+        rules_status: banned ? 'prohibits' : rules.length ? 'known' : 'unknown',
         rules,
         notes: [
           banned ? 'Rules prohibit self-promotion here — do not post your link.' : limited ? 'Self-promotion is restricted (ratio, dedicated threads or specific days). Follow the rule exactly.' : 'No explicit self-promotion rule found; Reddit-wide guidance still applies (participate genuinely, disclose affiliation).',

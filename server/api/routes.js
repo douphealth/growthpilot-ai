@@ -9,6 +9,7 @@ import { connectorCatalog, CONNECTORS } from '../connectors/index.js';
 import { listIntegrations, saveIntegration, deleteIntegration, loadIntegration, setIntegrationStatus, mergeSecret } from '../integrations.js';
 import { addSites, latestAnalysis } from '../engine/analyze.js';
 import { recheckContent, specFor, createManualContent } from '../engine/content.js';
+import { draftableWithoutAi } from '../engine/drafts.js';
 import { createAction, approveAction, rejectAction, completeManual, getAction } from '../engine/actions.js';
 import { setAutopilot } from '../engine/autopilot.js';
 import { visibilitySummary } from '../engine/visibility.js';
@@ -43,8 +44,13 @@ const mustSite = (siteId) => {
   return s;
 };
 const siteOut = (s) => ({ ...s, autopilot: Boolean(s.autopilot), autopilot_state: parseJson(s.autopilot_state, {}), brand_terms: parseJson(s.brand_terms, []), insights: parseJson(s.insights, []) });
-const oppOut = (o) => ({ ...o, details: parseJson(o.details, {}), signals: parseJson(o.signals, {}), compliance: parseJson(o.compliance, {}), score_breakdown: parseJson(o.score_breakdown, {}), expected_value: parseJson(o.expected_value, null) });
-const contentOut = (c) => ({ ...c, meta: parseJson(c.meta, {}), quality: parseJson(c.quality, {}) });
+const oppOut = (o) => ({ ...o, details: parseJson(o.details, {}), signals: parseJson(o.signals, {}), compliance: parseJson(o.compliance, {}), score_breakdown: parseJson(o.score_breakdown, {}), expected_value: parseJson(o.expected_value, null), draft_without_ai: draftableWithoutAi(specFor(o.channel, o.kind)) });
+const contentOut = (c) => {
+  const meta = parseJson(c.meta, {});
+  // The page text a draft was checked against stays server-side; the dashboard gets its identity.
+  if (meta.source) meta.source = { url: meta.source.url, title: meta.source.title, fetched_at: meta.source.fetched_at, hash: meta.source.hash };
+  return { ...c, meta, quality: parseJson(c.quality, {}) };
+};
 const actionOut = (a) => ({ ...a, result: parseJson(a.result, {}) });
 
 export function apiRouter() {
@@ -255,13 +261,14 @@ export function apiRouter() {
   r.post('/opportunities/:id/generate', h((req) => {
     const o = q.get('SELECT * FROM opportunities WHERE id = ?', id(req));
     if (!o) throw bad('Opportunity not found', 404);
-    // Formats with nothing to write (an IndexNow ping) never need a model.
-    if (!specFor(o.channel, o.kind)?.noGeneration && !llmAvailable()) throw bad('AI writing needs Anthropic — connect it on the Integrations page, or use Write to write this yourself');
+    // Pings and formats filled from the page's own facts never need a model.
+    const spec = specFor(o.channel, o.kind);
+    if (!llmAvailable() && !draftableWithoutAi(spec)) throw bad(`A ${spec.label} needs original writing — connect an AI provider on the Integrations page, or use Write to write it yourself`);
     return enqueue('generate_content', { opportunityId: o.id }, { dedupeKey: `gen:${o.id}`, siteId: o.site_id, priority: 10, maxAttempts: 2 });
   }));
 
-  r.post('/opportunities/:id/content', h((req) => {
-    const cid = createManualContent(id(req), { title: req.body?.title, body: req.body?.body });
+  r.post('/opportunities/:id/content', h(async (req) => {
+    const cid = await createManualContent(id(req), { title: req.body?.title, body: req.body?.body });
     return contentOut(q.get('SELECT * FROM contents WHERE id = ?', cid));
   }));
 
