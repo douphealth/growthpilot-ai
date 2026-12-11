@@ -26,13 +26,31 @@ let seq = 0;
 let base;
 let siteId;
 const sent = [];
+const llmCalls = [];
+let llmMode = 'ok';
+const llmReply = {
+  title: 'Cutting widget latency with batching', tags: ['performance'], angle: 'how-to: batching', value_summary: 'Shows how to batch widget calls.',
+  extras: { tagline: '', short_description: '', categories: '', pr_body: '' },
+  body: `${'Batch widget calls that render on the same screen, and cache their results for a short time. '.repeat(30)}`,
+};
 const pages = {
   '/': '<html><head><title>Widget Lab | Tools</title><meta name="description" content="Widget Lab measures widget latency in the browser and shows the slowest calls first."></head><body><h1>Widget Lab</h1><h2>Latency timeline per widget call</h2><h2>Export results to CSV</h2><h2>Compare two releases side by side</h2><h2>Alerts when a call slows down</h2><p>Free for open-source projects.</p></body></html>',
   '/guide': '<html><head><title>Cutting widget latency | Widget Lab</title><meta name="description" content="A guide to cutting widget latency: batch calls and cache results for 30 seconds."></head><body><h1>Cutting widget latency</h1><h2>Batch calls that share a screen</h2><h2>Cache results briefly</h2><h2>Measure before and after</h2><p>Batching cut p95 latency by 42% in our benchmark of 1,200 calls.</p></body></html>',
 };
 
 before(async () => {
-  const server = http.createServer((req, res) => {
+  const server = http.createServer(async (req, res) => {
+    if (req.url === '/v1/chat/completions') {
+      let raw = '';
+      for await (const ch of req) raw += ch;
+      llmCalls.push(JSON.parse(raw));
+      if (llmMode === 'fail') {
+        res.writeHead(502);
+        return res.end('bad gateway');
+      }
+      res.writeHead(200, { 'content-type': 'application/json' });
+      return res.end(JSON.stringify({ model: 'local-model', choices: [{ finish_reason: 'stop', message: { content: JSON.stringify(llmReply) } }], usage: { prompt_tokens: 1200, completion_tokens: 800 } }));
+    }
     const body = pages[new URL(req.url, 'http://x').pathname];
     res.writeHead(body ? 200 : 404, { 'content-type': 'text/html' });
     res.end(body || 'not found');
@@ -258,4 +276,58 @@ test('IndexNow is held (and retried later) when a sibling engine\'s ownership ca
     globalThis.fetch = orig;
     siblings.clearSiblingCache();
   }
+});
+
+test('bring your own key: an OpenAI-compatible endpoint writes drafts, metered against the budget', async () => {
+  const { PricingUnknownError } = await import('../server/llm/index.js');
+  connect('openai_compatible', { baseUrl: `${base}/v1`, model: 'local-model' });
+  // No price configured for the model: refused, not treated as free.
+  await assert.rejects(content.generateContent(addOpp({ channel: 'devto', kind: 'publish' })), PricingUnknownError);
+  assert.equal(llmCalls.length, 0);
+  updateSettings({ llm: { pricing: { 'local-model': { input: 1, output: 2 } } } });
+  const c = row('contents', await content.generateContent(addOpp({ channel: 'devto', kind: 'publish' })));
+  assert.equal(c.model, 'local-model');
+  assert.match(c.body, /Batch widget calls/);
+  assert.equal(llmCalls.at(-1).response_format.type, 'json_schema');
+  const u = q.get(`SELECT * FROM llm_usage WHERE provider = 'openai_compatible' ORDER BY id DESC LIMIT 1`);
+  assert.equal(u.status, 'settled');
+  assert.equal(u.input_tokens, 1200);
+  assert.equal(Math.round(u.cost_usd * 1e6), 1200 * 1 + 800 * 2);
+});
+
+test('an AI call with an uncertain outcome (server error) keeps its estimated cost counted', async () => {
+  const { spentTodayUsd } = await import('../server/llm/index.js');
+  connect('openai_compatible', { baseUrl: `${base}/v1`, model: 'local-model' });
+  updateSettings({ llm: { pricing: { 'local-model': { input: 1, output: 2 } } } });
+  const before = spentTodayUsd();
+  llmMode = 'fail';
+  try {
+    await assert.rejects(content.generateContent(addOpp({ channel: 'devto', kind: 'publish' })));
+  } finally {
+    llmMode = 'ok';
+  }
+  const u = q.get(`SELECT * FROM llm_usage ORDER BY id DESC LIMIT 1`);
+  assert.equal(u.status, 'unreconciled');
+  assert.ok(spentTodayUsd() - before >= u.estimate_usd - 1e-9, 'the worst-case estimate still counts');
+});
+
+test('job fencing: a worker that lost its claim cannot overwrite the newer attempt', async () => {
+  const queue = await import('../server/jobs/queue.js');
+  queue.enqueue('noop', {}, { dedupeKey: 'fence-test' });
+  const late = queue.claim('worker:old');
+  // The old worker stalls; its claim is recovered and another worker takes the job.
+  await new Promise((r) => setTimeout(r, 5));
+  assert.equal(queue.recoverStale(0) >= 1, true);
+  const current = queue.claim('worker:new');
+  assert.equal(current.id, late.id);
+  assert.notEqual(current.locked_by, late.locked_by);
+  // The late worker finishing (or failing, or deferring) changes nothing.
+  assert.equal(queue.complete(late, 'stale result'), false);
+  queue.fail(late, new Error('stale failure'));
+  queue.defer(late, Date.now() + 1e6, 'stale defer');
+  const j = q.get('SELECT * FROM jobs WHERE id = ?', late.id);
+  assert.equal(j.status, 'running');
+  assert.equal(j.locked_by, current.locked_by);
+  assert.equal(queue.complete(current, 'ok'), true);
+  assert.equal(q.get('SELECT status FROM jobs WHERE id = ?', late.id).status, 'done');
 });

@@ -12,6 +12,26 @@ export const anthropic = {
   test: (cfg) => testAnthropic(cfg.apiKey),
 };
 
+export const openaiCompatible = {
+  id: 'openai_compatible',
+  name: 'OpenAI-compatible model (bring your own key)',
+  category: 'llm',
+  description: 'Use any OpenAI-compatible chat API (OpenAI, OpenRouter, Together, a local server…) for analysis and drafting instead of Anthropic. Add the model\'s price under Settings → LLM pricing so spend stays within the budget (0/0 for a free local model).',
+  docsUrl: 'https://platform.openai.com/docs/api-reference/chat',
+  fields: [
+    { key: 'baseUrl', label: 'API base URL', type: 'url', default: 'https://api.openai.com/v1', help: 'Ends in /v1 for most providers' },
+    { key: 'apiKey', label: 'API key', type: 'password', secret: true, help: 'Leave empty for a local server that needs none' },
+    { key: 'model', label: 'Model', type: 'text', required: true, placeholder: 'gpt-5-mini' },
+  ],
+  async test(cfg) {
+    const base = String(cfg.baseUrl || '').replace(/\/+$/, '');
+    const res = (await http(`${base}/models`, { headers: cfg.apiKey ? { authorization: `Bearer ${cfg.apiKey}` } : {}, timeoutMs: 15000 })).json();
+    const ids = (res.data || []).map((m) => m.id);
+    if (ids.length && !ids.includes(cfg.model)) throw new Error(`Connected, but model "${cfg.model}" is not in this provider's model list`);
+    return `Connected; model ${cfg.model} ${ids.length ? 'available' : 'set (provider does not list models)'}`;
+  },
+};
+
 export const openai = {
   id: 'openai',
   name: 'OpenAI',
