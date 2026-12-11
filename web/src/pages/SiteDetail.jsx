@@ -363,20 +363,22 @@ function VisibilityTab({ site }) {
   const [detail, setDetail] = useState(null);
   if (loading && !data) return <div className="space-y-3">{[0, 1, 2].map((i) => <Skeleton key={i} className="h-20 rounded-2xl" />)}</div>;
   const last = data.trend[data.trend.length - 1];
+  // A rate with its 95% range, so a 1-in-3 result is not read as a precise 33%.
+  const ci = (r) => (r ? ` (95% range ${Math.round(r[0] * 100)}–${Math.round(r[1] * 100)}%)` : '');
   const openRun = async (id) => setDetail(await api(`/visibility/runs/${id}`));
   return (
     <div className="space-y-6">
       <div className="grid grid-cols-2 gap-3 md:grid-cols-4">
-        <Stat label="Mention rate (latest)" value={last ? pct(last.mention_rate) : '—'} hint={last ? `${last.mentioned}/${last.samples} answers · ${last.date}` : 'no runs yet'} />
-        <Stat label="Citation rate (latest)" value={last ? pct(last.citation_rate) : '—'} hint={last ? `${last.cited}/${last.samples} answers cite your domain` : ''} />
+        <Stat label="Mention rate (latest)" value={last?.mention_rate != null ? pct(last.mention_rate) : '—'} hint={last ? `${last.mentioned}/${last.samples} answers${ci(last.mention_ci)} · ${last.date}` : 'not measured yet'} />
+        <Stat label="Citation rate (latest)" value={last?.citation_rate != null ? pct(last.citation_rate) : '—'} hint={last ? `${last.cited}/${last.samples} answers${ci(last.citation_ci)}` : 'not measured yet'} />
         <Stat label="Tracked prompts" value={data.prompts.filter((p) => p.active).length} hint={`${data.prompts.length} total`} />
         <Stat label="Runs recorded" value={data.latest.length} hint="model, params & raw answers stored" />
       </div>
       <Card title="AI visibility over time" subtitle="Share of sampled AI answers (with web search) that mention your brand or cite your domain" actions={<Button size="sm" variant="primary" loading={busy === 'r'} onClick={() => run('r', () => api(`/sites/${site.id}/visibility`, { method: 'POST' }), 'Visibility check queued')}>Run check now</Button>}>
         <LineChart title="Mention and citation rate per run day" yFormat={(v) => `${Math.round(v * 100)}%`} series={[
-          { name: 'Mention rate', color: SERIES[0], points: data.trend.map((t) => ({ x: t.date, y: t.mention_rate })) },
-          { name: 'Citation rate', color: SERIES[1], points: data.trend.map((t) => ({ x: t.date, y: t.citation_rate })) },
-        ]} caption="Each point aggregates every prompt × provider × sample on that day. AI answers vary between runs — compare trends, not single points." />
+          { name: 'Mention rate', color: SERIES[0], points: data.trend.filter((t) => t.mention_rate != null).map((t) => ({ x: t.date, y: t.mention_rate })) },
+          { name: 'Citation rate', color: SERIES[1], points: data.trend.filter((t) => t.citation_rate != null).map((t) => ({ x: t.date, y: t.citation_rate })) },
+        ]} caption={`Each point pools every prompt × provider × sample that day${data.by_provider?.length > 1 ? ` across ${data.by_provider.length} provider/models` : ''}. ${data.note || ''}`} />
       </Card>
       <div className="grid gap-6 lg:grid-cols-2">
         <Card title="Tracked prompts" subtitle="Questions real users ask where your page deserves to appear">

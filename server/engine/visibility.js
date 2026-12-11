@@ -116,18 +116,56 @@ export async function runVisibility(siteId, { signal, promptIds } = {}) {
   return { runs };
 }
 
+/** Wilson 95% interval for k successes in n samples; null when there are no samples. */
+export function wilson(k, n) {
+  if (!n) return null;
+  const z = 1.96;
+  const p = k / n;
+  const d = 1 + (z * z) / n;
+  const c = (p + (z * z) / (2 * n)) / d;
+  const h = (z * Math.sqrt((p * (1 - p)) / n + (z * z) / (4 * n * n))) / d;
+  return [Math.max(0, c - h), Math.min(1, c + h)];
+}
+
+const rates = (v) => ({
+  ...v,
+  // No samples is "not measured", never 0%.
+  mention_rate: v.samples ? v.mentioned / v.samples : null,
+  citation_rate: v.samples ? v.cited / v.samples : null,
+  mention_ci: wilson(v.mentioned, v.samples),
+  citation_ci: wilson(v.cited, v.samples),
+});
+
+/**
+ * Trend per day, overall and per provider/model. Rates are stratified because pooling a day
+ * when one provider failed with a day when it answered would show a change that is only a
+ * change in who was asked. These are API samples with web search, not consumer AI-search ranks.
+ */
 export function visibilitySummary(siteId) {
   const rows = q.all('SELECT id, provider, model, prompt_id, prompt, samples, mentioned, cited, competitor_hits, created_at FROM visibility_runs WHERE site_id = ? ORDER BY created_at DESC LIMIT 500', siteId);
   const byDay = {};
+  const byStratum = {};
+  const add = (m, k, r) => {
+    m[k] = m[k] || { samples: 0, mentioned: 0, cited: 0 };
+    m[k].samples += r.samples;
+    m[k].mentioned += r.mentioned;
+    m[k].cited += r.cited;
+  };
   for (const r of rows) {
     const d = r.created_at.slice(0, 10);
-    byDay[d] = byDay[d] || { samples: 0, mentioned: 0, cited: 0 };
-    byDay[d].samples += r.samples;
-    byDay[d].mentioned += r.mentioned;
-    byDay[d].cited += r.cited;
+    add(byDay, d, r);
+    const key = `${r.provider}|${r.model}`;
+    byStratum[key] = byStratum[key] || {};
+    add(byStratum[key], d, r);
   }
   return {
-    trend: Object.entries(byDay).sort().map(([date, v]) => ({ date, ...v, mention_rate: v.samples ? v.mentioned / v.samples : 0, citation_rate: v.samples ? v.cited / v.samples : 0 })),
+    method: 'api_samples',
+    note: 'Answers sampled through provider APIs with web search, with 95% intervals. They indicate visibility; they are not the rankings people see in consumer AI search.',
+    trend: Object.entries(byDay).sort().map(([date, v]) => ({ date, ...rates(v) })),
+    by_provider: Object.entries(byStratum).map(([key, days]) => {
+      const [provider, model] = key.split('|');
+      return { provider, model, trend: Object.entries(days).sort().map(([date, v]) => ({ date, ...rates(v) })) };
+    }),
     latest: rows.slice(0, 60).map((r) => ({ ...r, competitor_hits: parseJson(r.competitor_hits, {}) })),
   };
 }
