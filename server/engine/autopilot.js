@@ -168,7 +168,12 @@ export function setAutopilot(siteId, on) {
     state.empty_cycles = 0;
     state.paused_reason = null;
   }
-  saveState(siteId, state, { autopilot: on ? 1 : 0, next_cycle_at: on ? now() : null });
+  // Turning it on queues the first cycle now: queuing wakes the Cloudflare alarm, whereas a
+  // due time alone waited for the next scheduled check (up to 5 minutes). next_cycle_at is
+  // pushed ahead as the scheduler does, so the cycle isn't queued twice.
+  saveState(siteId, state, { autopilot: on ? 1 : 0, next_cycle_at: on ? new Date(Date.now() + 3600_000).toISOString() : null });
+  if (on && site.status === 'ready') enqueue('autopilot_cycle', { siteId }, { dedupeKey: `cycle:${siteId}`, siteId, maxAttempts: 3 });
+  else if (on) q.run('UPDATE sites SET next_cycle_at = ? WHERE id = ?', now(), siteId);
   if (!on) q.run(`UPDATE jobs SET status = 'cancelled', finished_at = ? WHERE dedupe_key = ? AND status = 'queued'`, now(), `cycle:${siteId}`);
   logger('autopilot', { siteId }).info(`Autopilot ${on ? 'enabled' : 'disabled'}`);
 }

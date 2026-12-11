@@ -304,3 +304,17 @@ test('mention scan: Reddit without the integration is reported unavailable, not 
     config.apiBase.hn = origHn;
   }
 });
+
+test('turning Autopilot on queues the first cycle at once (this is what wakes the Cloudflare alarm)', async () => {
+  const { setAutopilot } = await import('../server/engine/autopilot.js');
+  setAutopilot(siteA, true);
+  try {
+    const job = q.get(`SELECT * FROM jobs WHERE dedupe_key = ? AND status = 'queued'`, `cycle:${siteA}`);
+    assert.ok(job, 'a cycle job is queued');
+    assert.ok(Date.parse(job.run_at) <= Date.now());
+    assert.ok(Date.parse(q.get('SELECT next_cycle_at FROM sites WHERE id = ?', siteA).next_cycle_at) > Date.now() + 30 * 60_000, 'the scheduler does not queue it a second time');
+  } finally {
+    setAutopilot(siteA, false);
+  }
+  assert.equal(q.get(`SELECT status FROM jobs WHERE dedupe_key = ? ORDER BY id DESC`, `cycle:${siteA}`).status, 'cancelled', 'turning it off cancels the queued cycle');
+});
