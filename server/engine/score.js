@@ -164,8 +164,9 @@ export function rankOpportunities(rows, ctx) {
     const ev = expectedValue(o, r.breakdown.factors, ctx.valueModel, automated);
     return { o, r, ev };
   });
-  // Reference point: the median value-per-hour of the opportunities still open.
-  const med = median(scored.filter((x) => x.o.status === 'new').map((x) => x.ev.per_hour));
+  // Reference point: the median value-per-hour of the opportunities that stay open after this
+  // pass (new ones about to be set aside as off-topic or non-compliant would skew it).
+  const med = median(scored.filter((x) => x.o.status === 'new' && !x.r.blocked && !x.r.irrelevant).map((x) => x.ev.per_hour));
   for (const x of scored) x.priority = priorityOf(x.r.score, x.ev, med, x.r.breakdown.risk, ctx.settings.scoring.risk_penalty);
   return scored;
 }

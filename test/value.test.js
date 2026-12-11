@@ -116,6 +116,19 @@ test('value model: a value per key event switches the unit to money', () => {
   q.run('UPDATE sites SET value_per_key_event = NULL WHERE id = ?', siteId);
 });
 
+test('value model: off-topic results set aside in the same pass do not shift the others\' priority', () => {
+  const ids = [0, 1, 2].map(() => addOpp({ channel: 'directory', kind: 'listing', signals: { relevancePrior: 0.8, audiencePrior: 0.5 } }));
+  const pri = () => ids.map((id) => q.get('SELECT priority FROM opportunities WHERE id = ?', id).priority);
+  scoreSite(siteId);
+  const before = pri();
+  // Five off-topic threads arrive; scoring dismisses them.
+  for (let i = 0; i < 5; i++) addOpp({ channel: 'hackernews', title: 'coconut water prices', signals: { audience: 1, audienceRef: 300 } });
+  scoreSite(siteId);
+  assert.equal(q.get(`SELECT COUNT(*) AS n FROM opportunities WHERE site_id = ? AND title = 'coconut water prices' AND status = 'dismissed'`, siteId).n, 5);
+  assert.deepEqual(pri(), before);
+  for (const id of ids) q.run(`UPDATE opportunities SET status = 'done' WHERE id = ?`, id);
+});
+
 const SQ = (query, page, position, impressions, ctr = 0.01) => q.run(
   `INSERT INTO search_queries (site_id, query, page, clicks, impressions, ctr, position, start_date, end_date, synced_at) VALUES (?, ?, ?, ?, ?, ?, ?, '2026-11-12', '2026-12-09', ?)`,
   siteId, query, page, Math.round(impressions * ctr), impressions, ctr, position, ts(),
