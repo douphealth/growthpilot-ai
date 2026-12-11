@@ -98,18 +98,24 @@ export function optimizeSite(siteId) {
   }
 
   const existing = Object.fromEntries(q.all('SELECT * FROM channel_stats WHERE site_id = ?', siteId).map((r) => [r.channel, r]));
+  // An automatically paused channel has no new actions, so it would never be re-evaluated
+  // once its old ones leave the window: include it so it can move to probation.
+  for (const [c, r] of Object.entries(existing)) if (r.paused && !r.manual_override) ch(c);
   const insights = [];
   tx(() => {
     for (const [channel, s] of Object.entries(stats)) {
       const n = s.attempts;
       const reliability = (1 + s.published) / (2 + n);
+      // Per unit of maturity-weighted exposure: posts too young to have results do not
+      // dilute the yield (they used to count as full publications with zero traffic).
       const yieldScore = ga4Connected
-        ? 1 - Math.exp(-((s.sessions + 20 * s.key_events) / Math.max(1, s.published)) / 15)
+        ? 1 - Math.exp(-((s.sessions + 20 * s.key_events) / Math.max(1, s.exposure)) / 15)
         : (1 + s.verified) / (2 + s.published);
       const historical = (n / (n + 3)) * (0.5 * reliability + 0.5 * yieldScore) + (3 / (n + 3)) * 0.5;
       const prev = existing[channel];
       let paused = prev?.paused || 0;
       let reason = prev?.pause_reason || null;
+      let probation = prev?.probation || 0;
       if (!prev?.manual_override) {
         if (n >= 5 && s.published === 0) {
           paused = 1;
@@ -118,21 +124,26 @@ export function optimizeSite(siteId) {
           paused = 1;
           reason = `No measured traffic in ${WINDOW_DAYS} days from ${s.mature} publications live for at least ${MATURITY_DAYS} days`;
         } else if (paused && reason && !prev.manual_override) {
+          // The evidence that paused it has aged out of the window, not been disproved:
+          // resume with one probe post at a time (see Autopilot) until it shows results.
           paused = 0;
           reason = null;
+          probation = 1;
         }
+        if (probation && (s.sessions > 0 || s.key_events > 0 || s.referral_sessions > 0)) probation = 0;
       }
       if (paused && !prev?.paused) log.warn(`Channel ${channel} paused: ${reason}`);
       q.run(
-        `INSERT INTO channel_stats (site_id, channel, attempts, published, verified, failures, sessions, key_events, revenue, historical, paused, pause_reason, exposure, prior_sessions, referral_sessions, updated_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        `INSERT INTO channel_stats (site_id, channel, attempts, published, verified, failures, sessions, key_events, revenue, historical, paused, pause_reason, exposure, prior_sessions, referral_sessions, probation, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
          ON CONFLICT(site_id, channel) DO UPDATE SET attempts = excluded.attempts, published = excluded.published, verified = excluded.verified, failures = excluded.failures,
            sessions = excluded.sessions, key_events = excluded.key_events, revenue = excluded.revenue, historical = excluded.historical,
            exposure = excluded.exposure, prior_sessions = excluded.prior_sessions, referral_sessions = excluded.referral_sessions,
            paused = CASE WHEN channel_stats.manual_override = 1 THEN channel_stats.paused ELSE excluded.paused END,
            pause_reason = CASE WHEN channel_stats.manual_override = 1 THEN channel_stats.pause_reason ELSE excluded.pause_reason END,
+           probation = CASE WHEN channel_stats.manual_override = 1 THEN channel_stats.probation ELSE excluded.probation END,
            updated_at = excluded.updated_at`,
-        siteId, channel, n, s.published, s.verified, s.failures, s.sessions, s.key_events, s.revenue, historical, paused, reason, s.exposure, s.prior_sessions, s.referral_sessions, now(),
+        siteId, channel, n, s.published, s.verified, s.failures, s.sessions, s.key_events, s.revenue, historical, paused, reason, s.exposure, s.prior_sessions, s.referral_sessions, probation, now(),
       );
       if (s.published >= 2 && ga4Connected) {
         insights.push({ type: 'channel', subject: channel, direction: s.sessions / s.published >= 5 ? 'up' : 'down', text: `${channel}: ${s.sessions} sessions and ${s.key_events} key events from ${s.published} publications`, evidence: { ...s } });
