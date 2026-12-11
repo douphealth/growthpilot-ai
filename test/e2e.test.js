@@ -521,3 +521,23 @@ test('opportunities expire when their thread is old or discovery stops confirmin
   assert.equal(st(freshThread).status, 'new');
   assert.equal(st(stale).status, 'expired');
 });
+
+test('Autopilot never pushes waiting work past its caps, even when it starts just below them', async () => {
+  const { MAX_PENDING_MANUAL } = await import('../server/engine/autopilot.js');
+  const manualNow = () => q.get(`SELECT COUNT(*) AS n FROM actions WHERE site_id = ? AND status = 'manual_todo'`, siteId).n;
+  const filler = [];
+  while (manualNow() < MAX_PENDING_MANUAL - 1) filler.push(insertAction({ status: 'manual_todo' }));
+  // Plenty of fresh manual candidates, and room for several per cycle.
+  for (let i = 0; i < 6; i++) {
+    q.run(`INSERT INTO opportunities (site_id, channel, kind, title, target, source, dedupe_key, status, score, priority, signals, compliance, details, discovered_at, updated_at)
+           VALUES (?, 'directory', 'listing', ?, ?, 'test', ?, 'new', 90, 90, '{"relevancePrior":0.9}', '{"risk":0.1}', '{}', ?, ?)`, siteId, `Cap test ${i}`, `cap-target-${i}`, `cap:${i}`, ts(), ts());
+  }
+  await call('PUT', '/settings', { autopilot: { min_score: 0, max_manual_tasks_per_cycle: 5 } });
+  q.run(`UPDATE sites SET autopilot = 1, next_cycle_at = NULL WHERE id = ?`, siteId);
+  await call('POST', `/sites/${siteId}/cycle`);
+  await runDueJobs();
+  assert.ok(manualNow() <= MAX_PENDING_MANUAL, `manual tasks ${manualNow()} > cap ${MAX_PENDING_MANUAL}`);
+  assert.ok(manualNow() >= MAX_PENDING_MANUAL - 1);
+  for (const id of filler) q.run(`UPDATE actions SET status = 'cancelled' WHERE id = ?`, id);
+  q.run(`UPDATE opportunities SET status = 'dismissed' WHERE dedupe_key LIKE 'cap:%'`);
+});

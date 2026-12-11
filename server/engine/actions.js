@@ -73,7 +73,21 @@ export function getAction(id) {
 }
 
 /** Plans an action for approved content: picks connector + mode from integrations and the approval policy. */
-export function createAction(contentId, { createdBy = 'user' } = {}) {
+/** A target this owner already pitched within the cooldown, across all their sites. */
+export class CooldownError extends Error {
+  constructor(target, days) {
+    super(`${target} was already targeted in the last ${days} days (portfolio-wide cooldown)`);
+    this.name = 'CooldownError';
+    this.permanent = true;
+  }
+}
+
+/**
+ * @param cooldownDays when set (Autopilot), refuses a target that any site of this workspace
+ *   targeted within that many days. Checked inside the same transaction that creates the
+ *   action, so two concurrent cycles cannot both claim it.
+ */
+export function createAction(contentId, { createdBy = 'user', cooldownDays = null } = {}) {
   const c = q.get('SELECT * FROM contents WHERE id = ?', contentId);
   if (!c) throw permanent('Content not found');
   if (['blocked', 'rejected'].includes(c.status)) throw permanent('Content must pass quality checks (edit it first) and not be rejected');
@@ -96,6 +110,15 @@ export function createAction(contentId, { createdBy = 'user' } = {}) {
   }
   const seal = status === 'approved' ? sealApproval(null, payload) : { approved_payload: null, approved_hash: null, approved_at: null, target_url: payload.link };
   const id = tx(() => {
+    if (cooldownDays && o.target) {
+      const since = new Date(Date.now() - cooldownDays * 86400_000).toISOString();
+      const clash = q.get(
+        `SELECT a.id FROM actions a JOIN opportunities x ON x.id = a.opportunity_id
+         WHERE x.target = ? AND a.created_at > ? AND a.status != 'cancelled' AND a.idempotency_key != ? LIMIT 1`,
+        o.target, since, `content:${c.id}`,
+      );
+      if (clash) throw new CooldownError(o.target, cooldownDays);
+    }
     const r = q.run(
       `INSERT INTO actions (site_id, opportunity_id, content_id, connector, integration_id, channel, type, mode, status, idempotency_key, created_by, created_at, updated_at,
          approved_payload, approved_hash, approved_at, target_url, predicted)
@@ -109,12 +132,13 @@ export function createAction(contentId, { createdBy = 'user' } = {}) {
     if (r.changes) {
       q.run(`UPDATE contents SET status = 'queued', updated_at = ? WHERE id = ?`, ts, c.id);
       q.run(`UPDATE opportunities SET status = 'queued', updated_at = ? WHERE id = ?`, ts, o.id);
+      // Same transaction as the action: an approved action always has its job.
+      if (status === 'approved') enqueue('execute_action', { actionId: row.id }, { dedupeKey: `exec:${row.id}`, siteId: c.site_id, maxAttempts: 4 });
     }
     return { id: row.id, created: r.changes > 0 };
   });
   if (id.created) {
     logger('actions', { siteId: c.site_id, actionId: id.id }).info(`Action #${id.id} created: ${type} via ${connector} (${status})`);
-    if (status === 'approved') enqueue('execute_action', { actionId: id.id }, { dedupeKey: `exec:${id.id}`, siteId: c.site_id, maxAttempts: 4 });
     emit('action', { id: id.id, status });
   }
   return id.id;
@@ -137,8 +161,8 @@ export function approveAction(id, { body, title } = {}) {
   tx(() => {
     q.run(`UPDATE contents SET body = ?, title = ?, quality = ?, status = 'approved', updated_at = ? WHERE id = ?`, final.body, final.title, quality, now(), c.id);
     touch(id, { status: 'approved', ...sealApproval(id, payload) });
+    enqueue('execute_action', { actionId: id }, { dedupeKey: `exec:${id}`, siteId: a.site_id, maxAttempts: 4 });
   });
-  enqueue('execute_action', { actionId: id }, { dedupeKey: `exec:${id}`, siteId: a.site_id, maxAttempts: 4 });
   logger('actions', { siteId: a.site_id, actionId: id }).info(`Action #${id} approved`);
 }
 
@@ -150,6 +174,51 @@ export function rejectAction(id, reason = 'Rejected by reviewer') {
   q.run(`UPDATE opportunities SET status = 'dismissed', status_reason = ?, updated_at = ? WHERE id = ?`, reason, now(), a.opportunity_id);
   q.run(`UPDATE jobs SET status = 'cancelled', finished_at = ? WHERE dedupe_key = ? AND status = 'queued'`, now(), `exec:${id}`);
   logger('actions', { siteId: a.site_id, actionId: id }).info(`Action #${id} cancelled: ${reason}`);
+}
+
+const liveJob = (key) => q.get(`SELECT id FROM jobs WHERE dedupe_key = ? AND status IN ('queued', 'running') LIMIT 1`, key);
+const lastJob = (key) => q.get(`SELECT status, last_error FROM jobs WHERE dedupe_key = ? ORDER BY id DESC LIMIT 1`, key);
+
+/**
+ * Brings actions and their jobs back into agreement after crashes, exhausted retries or an
+ * operator cancelling a job. Never sends anything itself and never re-sends a request whose
+ * outcome is unknown: those go to needs_review for a human to check the platform.
+ */
+export function reconcileActions() {
+  const out = { requeued: 0, failed: 0, cancelled: 0, review: 0, recovered: 0 };
+  const ts = now();
+  for (const a of q.all(`SELECT * FROM actions WHERE status IN ('approved', 'running')`)) {
+    const key = `exec:${a.id}`;
+    if (liveJob(key)) continue;
+    const last = lastJob(key);
+    const log = logger('actions', { siteId: a.site_id, actionId: a.id });
+    if (a.status === 'running') {
+      // The process stopped after the request may have been sent.
+      if (a.external_id) {
+        touch(a.id, { status: 'submitted', finished_at: a.finished_at || ts });
+        enqueue('verify_action', { actionId: a.id }, { dedupeKey: `verify:${a.id}`, siteId: a.site_id });
+        out.recovered++;
+      } else {
+        touch(a.id, { status: 'needs_review', last_error: 'Publishing was interrupted and its outcome is unknown. Check the platform for the post before retrying.' });
+        log.warn(`Action #${a.id}: interrupted mid-publish with no job left — needs review`);
+        out.review++;
+      }
+    } else if (last?.status === 'dead') {
+      touch(a.id, { status: 'failed', last_error: `Gave up after its retries: ${last.last_error || 'unknown error'}`, finished_at: ts });
+      log.error(`Action #${a.id} failed: execution retries exhausted`);
+      out.failed++;
+    } else if (last?.status === 'cancelled') {
+      touch(a.id, { status: 'cancelled', last_error: 'Its execution job was cancelled', finished_at: ts });
+      q.run(`UPDATE opportunities SET status = 'new', updated_at = ? WHERE id = ? AND status = 'queued'`, ts, a.opportunity_id);
+      out.cancelled++;
+    } else {
+      // Approved but never queued (or its job record was pruned): queue it now.
+      enqueue('execute_action', { actionId: a.id }, { dedupeKey: key, siteId: a.site_id, maxAttempts: 4 });
+      log.warn(`Action #${a.id} was approved with no execution job — queued`);
+      out.requeued++;
+    }
+  }
+  return out;
 }
 
 /** A human completed a manual task and reports where it went live. */

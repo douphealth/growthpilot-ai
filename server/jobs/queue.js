@@ -29,11 +29,20 @@ export function enqueue(type, payload = {}, { runAt = Date.now(), dedupeKey = nu
   }
 }
 
-/** Atomically claims the next runnable job (SQLite serializes writers, so UPDATE…RETURNING is race-free). */
+/**
+ * Atomically claims the next runnable job (SQLite serializes writers, so UPDATE…RETURNING is
+ * race-free). Fair across sites: among due jobs of equal priority, the site with the fewest
+ * jobs already running goes first, so one site's backlog cannot starve the others.
+ */
 export function claim(workerId) {
   const row = q.get(
     `UPDATE jobs SET status = 'running', locked_by = ?, locked_at = ?, attempts = attempts + 1
-     WHERE id = (SELECT id FROM jobs WHERE status = 'queued' AND run_at <= ? ORDER BY priority DESC, run_at ASC, id ASC LIMIT 1)
+     WHERE id = (
+       SELECT j.id FROM jobs j WHERE j.status = 'queued' AND j.run_at <= ?
+       ORDER BY j.priority DESC,
+         (SELECT COUNT(*) FROM jobs r WHERE r.status = 'running' AND r.site_id IS j.site_id AND j.site_id IS NOT NULL) ASC,
+         j.run_at ASC, j.id ASC
+       LIMIT 1)
      RETURNING *`,
     workerId, now(), now(),
   );
@@ -75,10 +84,25 @@ export function retryJob(id) {
   q.run(`UPDATE jobs SET status = 'queued', run_at = ?, attempts = 0, last_error = NULL, finished_at = NULL WHERE id = ? AND status IN ('dead', 'failed', 'cancelled')`, now(), id);
 }
 
-/** Jobs left 'running' by a crashed process are returned to the queue. */
+/**
+ * Jobs left 'running' by a crashed process are returned to the queue — unless they have used
+ * all their attempts: a job that keeps taking the process down must not loop forever.
+ */
 export function recoverStale(maxAgeMs = 15 * 60_000) {
-  const r = q.run(`UPDATE jobs SET status = 'queued', locked_by = NULL, run_at = ? WHERE status = 'running' AND locked_at < ?`, now(), iso(Date.now() - maxAgeMs));
-  return Number(r.changes);
+  const cutoff = iso(Date.now() - maxAgeMs);
+  const dead = q.run(
+    `UPDATE jobs SET status = 'dead', locked_by = NULL, finished_at = ?, last_error = 'Interrupted on every attempt (process restart or crash while running)'
+     WHERE status = 'running' AND locked_at < ? AND attempts >= max_attempts`,
+    now(), cutoff,
+  );
+  const r = q.run(`UPDATE jobs SET status = 'queued', locked_by = NULL, run_at = ? WHERE status = 'running' AND locked_at < ?`, now(), cutoff);
+  return Number(r.changes) + Number(dead.changes);
+}
+
+/** Age of the oldest job that is due but not yet started (ms), 0 when nothing is waiting. */
+export function oldestDueAgeMs() {
+  const t = q.get(`SELECT MIN(run_at) AS t FROM jobs WHERE status = 'queued' AND run_at <= ?`, now())?.t;
+  return t ? Math.max(0, Date.now() - Date.parse(t)) : 0;
 }
 
 export function queueStats() {

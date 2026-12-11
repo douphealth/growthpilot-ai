@@ -319,6 +319,8 @@ export function openDb(file = path.join(config.dataDir, 'growthpilot.db')) {
   const { DatabaseSync } = process.getBuiltinModule('node:sqlite');
   db = new DatabaseSync(file);
   durable = undefined;
+  // Statements prepared against a previously opened database must not be reused.
+  cache.clear();
   db.exec('PRAGMA journal_mode = WAL; PRAGMA foreign_keys = ON; PRAGMA busy_timeout = 5000; PRAGMA synchronous = NORMAL;');
   migrate();
   return db;
@@ -350,6 +352,10 @@ export function openDurableDb(storage) {
   return db;
 }
 
+/** Latest schema version this code knows, and the version the open database is at. */
+export const SCHEMA_VERSION = MIGRATIONS.length;
+export const currentSchemaVersion = () => schemaVersion();
+
 function schemaVersion(set) {
   if (!durable) {
     if (set === undefined) return db.prepare('PRAGMA user_version').get().user_version;
@@ -361,6 +367,8 @@ function schemaVersion(set) {
 }
 
 function migrate() {
+  // Small key/value table both runtimes use (scheduler heartbeat; schema version on Cloudflare).
+  db.exec('CREATE TABLE IF NOT EXISTS gp_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)');
   for (let v = schemaVersion(); v < MIGRATIONS.length; v++) {
     tx(() => {
       db.exec(MIGRATIONS[v]);

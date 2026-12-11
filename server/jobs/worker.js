@@ -7,7 +7,8 @@ import { analyzeSite } from '../engine/analyze.js';
 import { discover } from '../engine/discover.js';
 import { scoreSite } from '../engine/score.js';
 import { generateContent } from '../engine/content.js';
-import { executeAction, verifyAction, DeferError, HaltedError } from '../engine/actions.js';
+import { executeAction, verifyAction, reconcileActions, DeferError, HaltedError } from '../engine/actions.js';
+import { meta } from '../db.js';
 import { syncGsc, syncGa4, scanMentions, recheckBacklinks } from '../engine/monitor.js';
 import { runVisibility } from '../engine/visibility.js';
 import { optimizeSite } from '../engine/optimize.js';
@@ -15,6 +16,8 @@ import { runCycle, scheduleMonitors } from '../engine/autopilot.js';
 import { BudgetExceededError } from '../llm/index.js';
 
 const log = logger('worker');
+
+export const MONITOR_STEPS = { mentions: scanMentions, backlinks: recheckBacklinks, gsc: syncGsc, ga4: syncGa4 };
 
 export const HANDLERS = {
   analyze_site: ({ siteId }, ctx) => analyzeSite(siteId, ctx),
@@ -27,19 +30,31 @@ export const HANDLERS = {
   generate_content: ({ opportunityId }, ctx) => generateContent(opportunityId, ctx).then((id) => ({ contentId: id })),
   execute_action: ({ actionId }, ctx) => executeAction(actionId, ctx),
   verify_action: ({ actionId }, ctx) => verifyAction(actionId, ctx),
+  // Each step runs on its own; a step that fails for a transient reason gets its own job
+  // with its own retries and backoff, so one failing source never blocks or reruns the others.
   monitor_site: async ({ siteId }, ctx) => {
     const out = {};
-    for (const [k, fn] of Object.entries({ mentions: scanMentions, backlinks: recheckBacklinks, gsc: syncGsc, ga4: syncGa4 })) {
+    for (const k of Object.keys(MONITOR_STEPS)) {
       try {
-        out[k] = await fn(siteId, ctx);
+        out[k] = await MONITOR_STEPS[k](siteId, ctx);
       } catch (err) {
         if (ctx.signal.aborted) throw err;
-        out[k] = { error: err.message };
-        logger('monitor', { siteId }).warn(`${k} failed: ${err.message}`);
+        const retry = !err.permanent;
+        out[k] = { error: err.message, retry };
+        if (retry) enqueue('monitor_step', { siteId, step: k }, { dedupeKey: `monitor:${siteId}:${k}`, siteId, runAt: Date.now() + 5 * 60_000, maxAttempts: 4 });
+        logger('monitor', { siteId }).warn(`${k} failed${retry ? ' — retrying on its own' : ''}: ${err.message}`);
       }
     }
     optimizeSite(siteId);
-    return out;
+    const failed = Object.entries(out).filter(([, v]) => v?.error).map(([k]) => k);
+    return { ...out, partial: failed.length > 0, failed };
+  },
+  monitor_step: async ({ siteId, step }, ctx) => {
+    const fn = MONITOR_STEPS[step];
+    if (!fn) throw Object.assign(new Error(`Unknown monitor step ${step}`), { permanent: true });
+    const r = await fn(siteId, ctx);
+    if (step === 'gsc' || step === 'ga4') optimizeSite(siteId);
+    return r;
   },
   sync_analytics: async ({ siteId }) => ({ gsc: await syncGsc(siteId), ga4: await syncGa4(siteId), optimize: optimizeSite(siteId) }),
   visibility_run: ({ siteId, promptIds }, ctx) => runVisibility(siteId, { ...ctx, promptIds }),
@@ -122,8 +137,12 @@ function tick() {
 
 let lastMaintenance = 0;
 function schedule() {
+  // Heartbeat: readiness reports the scheduler as stalled when this stops advancing.
+  meta.set('scheduler_heartbeat', now());
   if (isKilled()) return;
   const ts = now();
+  const rec = reconcileActions();
+  if (rec.requeued || rec.failed || rec.cancelled || rec.review || rec.recovered) log.warn('Reconciled actions with their jobs', rec);
   // Due autopilot cycles. next_cycle_at is pushed ahead so a slow cycle isn't queued twice.
   for (const s of q.all(`SELECT id FROM sites WHERE autopilot = 1 AND (next_cycle_at IS NULL OR next_cycle_at <= ?)`, ts)) {
     enqueue('autopilot_cycle', { siteId: s.id }, { dedupeKey: `cycle:${s.id}`, siteId: s.id, maxAttempts: 3 });

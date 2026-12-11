@@ -6,13 +6,17 @@ import { analyzeSite, latestAnalysis } from './analyze.js';
 import { discover } from './discover.js';
 import { scoreSite } from './score.js';
 import { generateContent } from './content.js';
-import { createAction, EXECUTABLE, HaltedError } from './actions.js';
+import { createAction, EXECUTABLE, HaltedError, CooldownError } from './actions.js';
 import { optimizeSite } from './optimize.js';
 import { daysSince } from '../lib/text.js';
 import { logger, emit } from '../lib/log.js';
 import { BudgetExceededError, LlmUnavailableError } from '../llm/index.js';
 
 const today = () => new Date().toISOString().slice(0, 10);
+
+// Hard caps on work waiting for a human, per site. A cycle never pushes past them.
+export const MAX_PENDING_APPROVALS = 10;
+export const MAX_PENDING_MANUAL = 15;
 
 export function siteState(site) {
   return parseJson(site.autopilot_state, {});
@@ -78,10 +82,10 @@ export async function runCycle(siteId, { signal } = {}) {
   const pendingManual = q.get(`SELECT COUNT(*) AS n FROM actions WHERE site_id = ? AND status = 'manual_todo'`, siteId).n;
   const executable = candidates.filter((o) => EXECUTABLE[`${o.channel}:${o.kind}`] && loadIntegration(EXECUTABLE[`${o.channel}:${o.kind}`]));
   const manual = candidates.filter((o) => !executable.includes(o));
-  const selected = [
-    ...(pendingApprovals < 10 ? executable.slice(0, s.max_actions_per_cycle) : []),
-    ...(pendingManual < 15 ? manual.slice(0, s.max_manual_tasks_per_cycle) : []),
-  ];
+  const selected = [...executable.slice(0, s.max_actions_per_cycle), ...manual.slice(0, s.max_manual_tasks_per_cycle)];
+  // Room left under the caps; checked before each draft so the caps are never exceeded.
+  const room = { exec: MAX_PENDING_APPROVALS - pendingApprovals, manual: MAX_PENDING_MANUAL - pendingManual };
+  const cooldownDays = getSettings().same_target_cooldown_days;
   // never two selections for the same target in one cycle
   const usedTargets = new Set();
   let created = 0;
@@ -92,14 +96,22 @@ export async function runCycle(siteId, { signal } = {}) {
     // Turned off (or deleted) while this cycle was running: prepare nothing further.
     if (!stillOn()) break;
     if (o.target && usedTargets.has(o.target)) continue;
+    const lane = executable.includes(o) ? 'exec' : 'manual';
+    if (room[lane] <= 0) continue;
     usedTargets.add(o.target);
     try {
       const contentId = await generateContent(o.id, { signal, createdBy: 'autopilot' });
       const c = q.get('SELECT status FROM contents WHERE id = ?', contentId);
       if (c.status === 'blocked') continue;
-      createAction(contentId, { createdBy: 'autopilot' });
+      const actionId = createAction(contentId, { createdBy: 'autopilot', cooldownDays });
+      const st = q.get('SELECT status FROM actions WHERE id = ?', actionId)?.status;
+      if (st === 'pending_approval' || st === 'manual_todo') room[lane]--;
       created++;
     } catch (err) {
+      if (err instanceof CooldownError) {
+        log.info(`Skipped opportunity #${o.id}: ${err.message}`);
+        continue;
+      }
       if (err instanceof BudgetExceededError || err instanceof LlmUnavailableError) {
         generationStopped = err.message;
         log.warn(`Content generation stopped: ${err.message}`);
