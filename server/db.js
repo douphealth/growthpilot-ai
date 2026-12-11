@@ -283,6 +283,29 @@ const MIGRATIONS = [
   ALTER TABLE llm_usage ADD COLUMN pricing TEXT NOT NULL DEFAULT 'known';
   CREATE INDEX llm_usage_status ON llm_usage(status);
   `,
+  // v3 — expected-value ranking and Search Console demand
+  `
+  ALTER TABLE opportunities ADD COLUMN priority REAL;
+  ALTER TABLE opportunities ADD COLUMN expected_value TEXT;
+  CREATE INDEX opp_site_priority ON opportunities(site_id, status, priority DESC);
+  ALTER TABLE actions ADD COLUMN predicted TEXT;
+  ALTER TABLE channel_stats ADD COLUMN exposure REAL NOT NULL DEFAULT 0;
+  ALTER TABLE channel_stats ADD COLUMN prior_sessions REAL NOT NULL DEFAULT 0;
+  ALTER TABLE sites ADD COLUMN value_per_key_event REAL;
+  CREATE TABLE search_queries (
+    site_id INTEGER NOT NULL REFERENCES sites(id) ON DELETE CASCADE,
+    query TEXT NOT NULL,
+    page TEXT NOT NULL,
+    clicks REAL NOT NULL DEFAULT 0,
+    impressions REAL NOT NULL DEFAULT 0,
+    ctr REAL NOT NULL DEFAULT 0,
+    position REAL NOT NULL DEFAULT 0,
+    start_date TEXT NOT NULL,
+    end_date TEXT NOT NULL,
+    synced_at TEXT NOT NULL,
+    PRIMARY KEY (site_id, query, page)
+  );
+  `,
 ];
 
 let db;

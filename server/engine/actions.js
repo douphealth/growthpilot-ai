@@ -98,10 +98,12 @@ export function createAction(contentId, { createdBy = 'user' } = {}) {
   const id = tx(() => {
     const r = q.run(
       `INSERT INTO actions (site_id, opportunity_id, content_id, connector, integration_id, channel, type, mode, status, idempotency_key, created_by, created_at, updated_at,
-         approved_payload, approved_hash, approved_at, target_url)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(idempotency_key) DO NOTHING`,
+         approved_payload, approved_hash, approved_at, target_url, predicted)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(idempotency_key) DO NOTHING`,
       c.site_id, o.id, c.id, connector, integ?.id ?? null, o.channel, type, mode, status, `content:${c.id}`, createdBy, ts, ts,
       seal.approved_payload, seal.approved_hash, seal.approved_at, seal.target_url,
+      // What the value model expected when this was chosen; never updated, so it can be checked later.
+      o.expected_value ?? null,
     );
     const row = q.get('SELECT id FROM actions WHERE idempotency_key = ?', `content:${c.id}`);
     if (r.changes) {

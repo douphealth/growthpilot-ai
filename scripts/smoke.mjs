@@ -127,6 +127,13 @@ async function signedInChecks() {
       expect(!unreadable.length && !r.json.indexnowOwnerUnknown, `unreadable: ${unreadable.join(', ') || 'IndexNow owner list'}`);
       return r.json.siblings.map((x) => `${x.repo.split('/')[1]}=${x.state}`).join(' ');
     });
+    await check('search demand and value model respond', async () => {
+      const r = await req('GET', `/api/sites/${siteId}/search-demand`);
+      expect(r.status === 200 && Array.isArray(r.json?.queries) && r.json.value_model?.unit, `search-demand ${r.status}`);
+      const o = await req('GET', `/api/sites/${siteId}/opportunities?status=new`);
+      expect(o.status === 200 && Array.isArray(o.json), `opportunities ${o.status}`);
+      return `unit=${r.json.value_model.unit} queries=${r.json.queries.length} opportunities=${o.json.length}`;
+    });
     // Leave an existing instance as it was found.
     if (!existed) await req('DELETE', `/api/sites/${siteId}`);
   }

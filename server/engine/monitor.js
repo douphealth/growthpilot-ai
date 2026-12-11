@@ -6,6 +6,7 @@ import { domainOf, truncate } from '../lib/text.js';
 import { loadIntegration } from '../integrations.js';
 import { CONNECTORS } from '../connectors/index.js';
 import { logger } from '../lib/log.js';
+import { syncSearchQueries } from './demand.js';
 
 const day = (offset) => new Date(Date.now() - offset * 86400_000).toISOString().slice(0, 10);
 
@@ -39,8 +40,9 @@ export async function syncGsc(siteId) {
       putMetric(siteId, 'gsc', 'impressions', r.keys[0], r.impressions, 'page');
     }
   });
-  logger('monitor', { siteId }).info(`Search Console synced: ${(total.rows || []).length} days`);
-  return { days: (total.rows || []).length };
+  const queries = await syncSearchQueries(siteId, integ, site.gsc_property);
+  logger('monitor', { siteId }).info(`Search Console synced: ${(total.rows || []).length} days, ${queries} query/page rows`);
+  return { days: (total.rows || []).length, queries };
 }
 
 /** GA4: site totals, referral sources, and sessions/key events/revenue attributed to GrowthPilot UTM links. */

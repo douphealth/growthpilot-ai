@@ -1,0 +1,134 @@
+import { q, parseJson } from '../db.js';
+import { clamp01 } from '../lib/text.js';
+
+/**
+ * Expected-value model. Ranks opportunities by what they are expected to produce per hour of
+ * work, measured in the most valuable unit the site actually tracks:
+ *   money (GA4 revenue, plus key events × the site's value per key event)
+ *   → key events → sessions (when nothing better is measured).
+ *
+ * Starting assumptions are explicit priors (sessions a publication of each kind brings).
+ * Measured GA4 outcomes per channel replace them through Bayesian shrinkage, so a channel with
+ * little evidence stays near its prior and a channel with plenty of evidence follows its data.
+ */
+
+// Measurement window shared by outcomes and traffic, and how long a publication needs before
+// "no traffic" means anything (GA4 lags ~1-2 days; referral traffic builds over weeks).
+export const WINDOW_DAYS = 90;
+export const MATURITY_DAYS = 14;
+
+/** Prior: sessions one live publication of each kind brings over the window. Assumptions, labelled as such. */
+export const PRIOR_SESSIONS = {
+  discussion: 6, community: 12, launch: 40, link_submission: 15, listing: 8, publish: 15, social: 3,
+  indexing: 2, resource_page: 10, newsletter: 25, directory: 5, editorial: 30, podcast: 15,
+};
+/** Prior: minutes of human work per opportunity kind (writing, reading rules, submitting). */
+export const COST_MINUTES = {
+  discussion: 15, community: 25, launch: 60, link_submission: 10, listing: 20, publish: 30, social: 5,
+  indexing: 1, resource_page: 25, newsletter: 25, directory: 15, editorial: 60, podcast: 45,
+};
+export const REVIEW_MINUTES = 3; // automated channels: reading and approving a draft
+const SESSION_PSEUDO = 20; // prior strength, in sessions, of the per-channel calibration ratio
+const CONVERSION_PSEUDO = 200; // prior strength, in sessions, of per-channel conversion/revenue rates
+const DEFAULT_CONVERSION = 0.02; // key events per session when the site has no GA4 data
+
+export const priorSessions = (kind) => PRIOR_SESSIONS[kind] ?? 6;
+
+/** Share of the maturity period a publication has had, 0..1. */
+export const maturity = (finishedAt, nowMs = Date.now()) => clamp01((nowMs - Date.parse(finishedAt)) / (MATURITY_DAYS * 86400_000));
+
+/** Site-level and per-channel measurements the per-opportunity estimate draws on. */
+export function loadValueModel(siteId) {
+  const site = q.get('SELECT value_per_key_event, ga4_property FROM sites WHERE id = ?', siteId) || {};
+  const since = new Date(Date.now() - WINDOW_DAYS * 86400_000).toISOString().slice(0, 10);
+  const tot = q.get(
+    `SELECT SUM(CASE WHEN metric = 'sessions' THEN value END) AS sessions, SUM(CASE WHEN metric = 'key_events' THEN value END) AS key_events,
+            SUM(CASE WHEN metric = 'revenue' THEN value END) AS revenue, COUNT(*) AS n
+     FROM metrics WHERE site_id = ? AND source = 'ga4' AND dim = '' AND date >= ?`, siteId, since,
+  ) || {};
+  const ga4 = Boolean(site.ga4_property) && tot.n > 0;
+  const sessions = tot.sessions || 0;
+  const conv = ga4 && sessions > 0 ? (tot.key_events || 0) / sessions : DEFAULT_CONVERSION;
+  const revPerSession = ga4 && sessions > 0 ? (tot.revenue || 0) / sessions : 0;
+  const vpk = site.value_per_key_event > 0 ? site.value_per_key_event : 0;
+  const unit = revPerSession > 0 || vpk > 0 ? 'money' : ga4 && conv > 0 ? 'key_events' : 'sessions';
+  const channels = Object.fromEntries(q.all('SELECT * FROM channel_stats WHERE site_id = ?', siteId).map((r) => [r.channel, r]));
+  return { ga4, conv, revPerSession, vpk, unit, channels };
+}
+
+/**
+ * Expected value of one opportunity.
+ * @param o opportunity row
+ * @param factors heuristic factors from scoreOpportunity (relevance, traffic, ...)
+ * @param model loadValueModel(siteId)
+ * @param automated whether a connector publishes it (only a review is needed)
+ */
+export function expectedValue(o, factors, model, automated) {
+  const kind = o.kind;
+  const base = priorSessions(kind);
+  // How this opportunity compares to a typical one of its kind: relevance and reach.
+  const relevanceRatio = (factors.relevance ?? 0.6) / 0.6;
+  const KIND_REF = 0.5; // traffic factor of a typical opportunity, see score.js
+  const reachRatio = (factors.traffic ?? KIND_REF) / KIND_REF;
+  const multiplier = Math.min(3, Math.max(0.1, relevanceRatio * reachRatio));
+
+  const st = model.channels[o.channel];
+  // Calibration: measured sessions vs what the priors predicted for the same matured posts.
+  const expected = st?.prior_sessions || 0;
+  const observed = model.ga4 ? st?.sessions || 0 : 0;
+  const calibration = model.ga4 && expected > 0 ? (SESSION_PSEUDO + observed) / (SESSION_PSEUDO + expected) : 1;
+  const exposure = model.ga4 ? st?.exposure || 0 : 0;
+  const confidence = Math.round(100 * (exposure / (exposure + 5))) / 100;
+
+  const sessions = base * multiplier * calibration;
+  const chSessions = model.ga4 ? st?.sessions || 0 : 0;
+  const conv = (((model.ga4 ? st?.key_events || 0 : 0) + CONVERSION_PSEUDO * model.conv) / (chSessions + CONVERSION_PSEUDO));
+  const revPer = (((model.ga4 ? st?.revenue || 0 : 0) + CONVERSION_PSEUDO * model.revPerSession) / (chSessions + CONVERSION_PSEUDO));
+  const keyEvents = sessions * conv;
+  const revenue = sessions * revPer;
+  const pSuccess = st && st.attempts ? (1 + st.published) / (2 + st.attempts) : automated ? 0.85 : 0.7;
+  const value = model.unit === 'money' ? revenue + keyEvents * model.vpk : model.unit === 'key_events' ? keyEvents : sessions;
+  const costMinutes = automated ? REVIEW_MINUTES : COST_MINUTES[kind] ?? 20;
+  const ev = pSuccess * value;
+  const r = (x, d = 2) => Math.round(x * 10 ** d) / 10 ** d;
+  return {
+    unit: model.unit,
+    value: r(ev, 3),
+    per_hour: r(ev / (costMinutes / 60), 3),
+    sessions: r(pSuccess * sessions, 1),
+    key_events: r(pSuccess * keyEvents, 3),
+    revenue: r(pSuccess * revenue, 2),
+    p_success: r(pSuccess),
+    cost_minutes: costMinutes,
+    confidence,
+    basis: exposure > 0 ? 'measured' : 'prior',
+    evidence: exposure > 0
+      ? `${o.channel}: ${observed} sessions measured vs ${r(expected, 0)} predicted (×${r(calibration)}) over ${r(exposure, 1)} matured posts`
+      : model.ga4 ? `No matured ${o.channel} posts yet — prior of ${base} sessions per ${kind}` : `GA4 not connected — prior of ${base} sessions per ${kind}`,
+  };
+}
+
+/** Value-per-hour mapped to 0..100 against the site's median (50 = median opportunity). */
+export function valueScore(perHour, median) {
+  if (!(median > 0)) return perHour > 0 ? 100 : 0;
+  return 100 * (perHour / (perHour + median));
+}
+
+/**
+ * Final ranking. With no measurements the heuristic score leads and value-per-hour (priors and
+ * effort) contributes a third; as measured evidence accumulates the measured value takes over.
+ */
+export function priorityOf(score, ev, median, risk, riskPenalty) {
+  const w = 0.35 + 0.5 * ev.confidence;
+  const vs = valueScore(ev.per_hour, median) * (1 - riskPenalty * clamp01(risk));
+  return Math.round(10 * ((1 - w) * score + w * vs)) / 10;
+}
+
+export function median(xs) {
+  const s = xs.filter((x) => Number.isFinite(x)).sort((a, b) => a - b);
+  if (!s.length) return 0;
+  const m = Math.floor(s.length / 2);
+  return s.length % 2 ? s[m] : (s[m - 1] + s[m]) / 2;
+}
+
+export const parseValue = (v) => parseJson(v, null);

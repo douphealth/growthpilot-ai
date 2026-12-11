@@ -14,6 +14,9 @@ import { setAutopilot } from '../engine/autopilot.js';
 import { visibilitySummary } from '../engine/visibility.js';
 import { spentTodayUsd, llmAvailable } from '../llm/index.js';
 import { siblingReport } from '../engine/siblings.js';
+import { strikingDistance } from '../engine/demand.js';
+import { scoreSite } from '../engine/score.js';
+import { loadValueModel } from '../engine/value.js';
 import { adminExists, setupAdmin, setupTokenRequired, login, logout, isAuthenticated, requireAuth, changePassword } from './auth.js';
 
 const h = (fn) => async (req, res) => {
@@ -38,7 +41,7 @@ const mustSite = (siteId) => {
   return s;
 };
 const siteOut = (s) => ({ ...s, autopilot: Boolean(s.autopilot), autopilot_state: parseJson(s.autopilot_state, {}), brand_terms: parseJson(s.brand_terms, []), insights: parseJson(s.insights, []) });
-const oppOut = (o) => ({ ...o, details: parseJson(o.details, {}), signals: parseJson(o.signals, {}), compliance: parseJson(o.compliance, {}), score_breakdown: parseJson(o.score_breakdown, {}) });
+const oppOut = (o) => ({ ...o, details: parseJson(o.details, {}), signals: parseJson(o.signals, {}), compliance: parseJson(o.compliance, {}), score_breakdown: parseJson(o.score_breakdown, {}), expected_value: parseJson(o.expected_value, null) });
 const contentOut = (c) => ({ ...c, meta: parseJson(c.meta, {}), quality: parseJson(c.quality, {}) });
 const actionOut = (a) => ({ ...a, result: parseJson(a.result, {}) });
 
@@ -167,6 +170,15 @@ export function apiRouter() {
   }));
 
   r.get('/sites/:id/siblings', h(async (req) => siblingReport(mustSite(id(req)).domain)));
+  r.get('/sites/:id/search-demand', h((req) => {
+    const site = mustSite(id(req));
+    const synced = q.get('SELECT COUNT(*) AS n, MAX(synced_at) AS at, MAX(end_date) AS end_date FROM search_queries WHERE site_id = ?', site.id);
+    const m = loadValueModel(site.id);
+    return {
+      connected: Boolean(site.gsc_property), rows: synced.n, synced_at: synced.at, end_date: synced.end_date, queries: strikingDistance(site.id, { limit: 20 }),
+      value_model: { unit: m.unit, ga4: m.ga4, conversion_rate: Math.round(m.conv * 10000) / 10000, revenue_per_session: Math.round(m.revPerSession * 100) / 100, value_per_key_event: m.vpk || null },
+    };
+  }));
 
   r.patch('/sites/:id', h((req) => {
     const site = mustSite(id(req));
@@ -179,9 +191,15 @@ export function apiRouter() {
       if (b.ga4_property && !/^properties\/\d+$/.test(b.ga4_property)) throw bad('GA4 property must look like properties/123456');
       fields.ga4_property = b.ga4_property || null;
     }
+    if ('value_per_key_event' in b) {
+      const v = b.value_per_key_event === null || b.value_per_key_event === '' ? null : Number(b.value_per_key_event);
+      if (v !== null && !(Number.isFinite(v) && v >= 0 && v <= 1e6)) throw bad('Value per key event must be a number between 0 and 1,000,000');
+      fields.value_per_key_event = v;
+    }
     if ('brand_terms' in b) fields.brand_terms = (Array.isArray(b.brand_terms) ? b.brand_terms : String(b.brand_terms).split(',')).map((x) => String(x).trim()).filter(Boolean).slice(0, 10);
     const keys = Object.keys(fields);
     if (keys.length) q.run(`UPDATE sites SET ${keys.map((k) => `${k} = ?`).join(', ')}, updated_at = ? WHERE id = ?`, ...keys.map((k) => fields[k]), now(), site.id);
+    if ('value_per_key_event' in fields || 'brand_terms' in fields) scoreSite(site.id); // value unit or branded queries changed
     return siteOut(q.get('SELECT * FROM sites WHERE id = ?', site.id));
   }));
 
@@ -222,7 +240,7 @@ export function apiRouter() {
   r.get('/sites/:id/opportunities', h((req) => {
     const site = mustSite(id(req));
     const status = req.query.status ? String(req.query.status).split(',') : null;
-    const rows = q.all('SELECT * FROM opportunities WHERE site_id = ? ORDER BY score DESC, id DESC LIMIT 500', site.id);
+    const rows = q.all('SELECT * FROM opportunities WHERE site_id = ? ORDER BY COALESCE(priority, score) DESC, score DESC, id DESC LIMIT 500', site.id);
     return rows.filter((o) => !status || status.includes(o.status)).filter((o) => !req.query.channel || o.channel === req.query.channel).map(oppOut);
   }));
   r.patch('/opportunities/:id', h((req) => {
