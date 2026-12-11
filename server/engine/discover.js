@@ -341,7 +341,7 @@ export function expireOpportunities(siteId) {
 
 export const DISCOVERY_CONCURRENCY = 4;
 
-export async function discover(siteId, { signal, only } = {}) {
+export async function discover(siteId, { signal, only, concurrency = DISCOVERY_CONCURRENCY } = {}) {
   const log = logger('discover', { siteId });
   const site = q.get('SELECT * FROM sites WHERE id = ?', siteId);
   const analysis = latestAnalysis(siteId);
@@ -359,10 +359,16 @@ export async function discover(siteId, { signal, only } = {}) {
         report[src.id] = { status: 'unavailable', found: 0, ...(items?.unavailable ? { error: items.unavailable } : {}) };
         return;
       }
+      // A thread already past its channel's age limit would be revived only to be expired again.
+      const fresh = items.filter((o) => {
+        const lim = THREAD_MAX_AGE_DAYS[o.channel];
+        const age = (typeof o.signals === 'string' ? parseJson(o.signals, {}) : o.signals || {}).ageDays;
+        return !(lim && Number.isFinite(age) && age > lim);
+      });
       let added = 0;
       tx(() => {
         const ts = now();
-        for (const o of items) {
+        for (const o of fresh) {
           const exists = q.get('SELECT id FROM opportunities WHERE site_id = ? AND dedupe_key = ?', siteId, o.dedupe_key);
           q.run(
             `INSERT INTO opportunities (site_id, channel, kind, title, url, target, source, dedupe_key, details, signals, compliance, discovered_at, updated_at, confirmed_at)
@@ -376,7 +382,7 @@ export async function discover(siteId, { signal, only } = {}) {
         }
       });
       inserted += added;
-      report[src.id] = { status: 'ok', found: items.length, new: added };
+      report[src.id] = { status: 'ok', found: items.length, new: added, ...(items.length > fresh.length ? { too_old: items.length - fresh.length } : {}) };
   };
   // Sources are independent network calls, so up to DISCOVERY_CONCURRENCY run at once. Results
   // are written afterwards in SOURCES order (one transaction each), so a later source still wins
@@ -400,7 +406,7 @@ export async function discover(siteId, { signal, only } = {}) {
       timings[src.id] = Date.now() - t0;
     }
   };
-  await Promise.all(Array.from({ length: DISCOVERY_CONCURRENCY }, runOne));
+  await Promise.all(Array.from({ length: Math.max(1, concurrency) }, runOne));
   if (signal?.aborted) throw signal.reason instanceof Error ? signal.reason : new Error('Discovery cancelled');
   for (const src of chosen) {
     if (results.has(src.id)) store(src, results.get(src.id));
