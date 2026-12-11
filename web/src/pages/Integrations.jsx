@@ -1,14 +1,25 @@
 import { useEffect, useState } from 'react';
 import { api, useApi, go } from '../api.js';
-import { Button, Card, Badge, Modal, Field, Input, Spinner, StatusBadge, timeAgo, useAction, useToast } from '../components/ui.jsx';
+import { Button, Card, Badge, Modal, Field, Input, Spinner, StatusBadge, PageHeader, Icon, timeAgo, useAction, useToast, cx } from '../components/ui.jsx';
 
 const CATEGORIES = [
-  ['llm', 'AI model', 'Analysis and content generation.'],
-  ['analytics', 'Measurement', 'Search and traffic data used to measure outcomes and attribute conversions.'],
-  ['publishing', 'Publishing', 'Official APIs the engine can publish through. Each action follows your approval mode in Settings.'],
-  ['discovery', 'Discovery', 'Sources searched for promotion opportunities. Most work without credentials; keys raise rate limits.'],
-  ['visibility', 'AI visibility', 'Additional assistants sampled when measuring whether AI answers mention or cite you.'],
+  ['llm', 'AI model', 'Analysis and content generation.', 'sparkles'],
+  ['analytics', 'Measurement', 'Search and traffic data used to measure outcomes and attribute conversions.', 'chart'],
+  ['publishing', 'Publishing', 'Official APIs the engine can publish through. Each action follows your approval mode in Settings.', 'rocket'],
+  ['discovery', 'Discovery', 'Sources searched for promotion opportunities. Most work without credentials; keys raise rate limits.', 'search'],
+  ['visibility', 'AI visibility', 'Additional assistants sampled when measuring whether AI answers mention or cite you.', 'eye'],
 ];
+
+/** A monogram tile per connector, so the list scans by shape before reading. */
+function ConnectorTile({ name, connected }) {
+  const letters = name.replace(/[^A-Za-z0-9 ]/g, '').split(/\s+/).filter(Boolean).slice(0, 2).map((w) => w[0]).join('').toUpperCase();
+  return (
+    <span className={cx('relative flex size-10 shrink-0 items-center justify-center rounded-xl text-[13px] font-semibold ring-1 ring-inset', connected ? 'bg-accent-soft text-accent-strong ring-transparent' : 'bg-zinc-50 text-zinc-500 ring-line')}>
+      {letters}
+      {connected && <span className="absolute -bottom-0.5 -right-0.5 flex size-4 items-center justify-center rounded-full bg-success text-white ring-2 ring-surface"><Icon name="check" className="size-2.5" strokeWidth={3} /></span>}
+    </span>
+  );
+}
 
 function IntegrationForm({ def, existing, onClose, onSaved }) {
   const [values, setValues] = useState(() => {
@@ -30,13 +41,13 @@ function IntegrationForm({ def, existing, onClose, onSaved }) {
         <p className="text-sm text-zinc-600">{def.description}</p>
         <Field label="Label"><Input value={label} onChange={(e) => setLabel(e.target.value)} /></Field>
         {def.fields.map((f) => f.type === 'boolean' ? (
-          <label key={f.key} className="flex items-center gap-2 text-sm"><input type="checkbox" className="size-4 accent-[#257de0]" checked={!!values[f.key]} onChange={(e) => setValues({ ...values, [f.key]: e.target.checked })} />{f.label}</label>
+          <label key={f.key} className="flex items-center gap-2 text-sm"><input type="checkbox" className="size-4 accent-accent" checked={!!values[f.key]} onChange={(e) => setValues({ ...values, [f.key]: e.target.checked })} />{f.label}</label>
         ) : (
           <Field key={f.key} label={`${f.label}${f.required ? '' : ' (optional)'}`} help={[f.help, f.secret && existing?.secrets_set?.includes(f.key) ? 'Stored encrypted — leave blank to keep the current value.' : null, f.generate && !existing ? 'Leave blank to generate one.' : null].filter(Boolean).join(' ')}>
             <Input type={f.secret ? 'password' : f.type === 'url' ? 'url' : 'text'} autoComplete="off" placeholder={f.secret && existing?.secrets_set?.includes(f.key) ? '••••••••' : f.placeholder} value={values[f.key]} onChange={(e) => setValues({ ...values, [f.key]: e.target.value })} />
           </Field>
         ))}
-        {def.docsUrl && <a href={def.docsUrl} target="_blank" rel="noreferrer" className="text-xs text-[#1b64be] hover:underline">API documentation ↗</a>}
+        {def.docsUrl && <a href={def.docsUrl} target="_blank" rel="noreferrer" className="text-xs text-accent-strong hover:underline">API documentation ↗</a>}
       </div>
     </Modal>
   );
@@ -77,21 +88,19 @@ export default function Integrations({ query }) {
   };
   return (
     <div className="mx-auto max-w-5xl space-y-6">
-      <div>
-        <h1 className="text-xl font-semibold tracking-tight">Integrations</h1>
-        <p className="text-sm text-zinc-500">Credentials are encrypted at rest (AES-256-GCM) and never sent back to the browser. Only official APIs are used.</p>
-      </div>
-      {CATEGORIES.map(([cat, title, help]) => {
+      <PageHeader title="Integrations" subtitle="Credentials are encrypted at rest (AES-256-GCM) and never sent back to the browser. Only official APIs are used." />
+      {CATEGORIES.map(([cat, title, help, icon]) => {
         const defs = data.catalog.filter((d) => d.category === cat);
         if (!defs.length) return null;
         return (
-          <Card key={cat} title={title} subtitle={help} pad={false}>
-            <ul className="divide-y divide-zinc-100">
+          <Card key={cat} title={title} subtitle={help} icon={icon} pad={false}>
+            <ul className="divide-y divide-line">
               {defs.map((def) => {
                 const rows = byConnector[def.id] || [];
                 return (
                   <li key={def.id} className="px-5 py-4">
                     <div className="flex flex-wrap items-start justify-between gap-3">
+                      <ConnectorTile name={def.name} connected={rows.some((c) => ['ok', 'env'].includes(c.status)) || Boolean(data.env[def.id])} />
                       <div className="min-w-0 flex-1">
                         <div className="flex items-center gap-2 font-medium text-zinc-900">
                           {def.name}
@@ -100,18 +109,18 @@ export default function Integrations({ query }) {
                         </div>
                         <p className="mt-0.5 text-sm text-zinc-500">{def.description}</p>
                       </div>
-                      <Button size="sm" onClick={() => setEditing({ def })}>{rows.length ? 'Add another' : 'Connect'}</Button>
+                      <Button size="sm" variant={rows.length ? 'secondary' : 'primary'} onClick={() => setEditing({ def })}>{rows.length ? 'Add another' : <><Icon name="plus" className="size-3.5" />Connect</>}</Button>
                     </div>
-                    {def.oauth && <p className="mt-2 text-xs text-zinc-500">Authorized redirect URI to register: <code className="rounded bg-zinc-100 px-1">{data.google_redirect_uri}</code></p>}
+                    {def.oauth && <p className="ml-[52px] mt-2 text-xs text-zinc-500">Authorized redirect URI to register: <code className="break-all rounded bg-zinc-100 px-1">{data.google_redirect_uri}</code></p>}
                     {rows.length > 0 && (
                       <ul className="mt-3 space-y-2">
                         {rows.map((c) => (
-                          <li key={c.id} className="flex flex-wrap items-center gap-2 rounded-lg bg-zinc-50 px-3 py-2 text-sm">
+                          <li key={c.id} className="ml-[52px] flex flex-wrap items-center gap-2 rounded-xl bg-zinc-50 px-3 py-2 text-sm ring-1 ring-inset ring-line">
                             <StatusBadge status={c.status} />
                             <span className="font-medium">{c.label}</span>
                             {Object.entries(c.public).filter(([, v]) => v && typeof v !== 'boolean').map(([k, v]) => <span key={k} className="text-xs text-zinc-500">{String(v)}</span>)}
                             <span className="text-xs text-zinc-400">checked {timeAgo(c.last_checked_at)}</span>
-                            {c.last_error && <span className="w-full text-xs text-[#b92e2f]">{c.last_error}</span>}
+                            {c.last_error && <span className="w-full text-xs text-danger-strong">{c.last_error}</span>}
                             <span className="ml-auto flex gap-1">
                               {def.oauth && <Button size="sm" variant="primary" loading={busy === `o${c.id}`} onClick={() => oauth(c)}>{c.secrets_set.includes('refreshToken') ? 'Reconnect' : 'Authorize'}</Button>}
                               <Button size="sm" loading={busy === `t${c.id}`} onClick={() => test(c)}>Test</Button>

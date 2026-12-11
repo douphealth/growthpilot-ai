@@ -194,6 +194,22 @@ test('indexnow: auto mode executes without approval; acceptance is not "publishe
   assert.match(JSON.parse(a.result).note, /does not guarantee/);
 });
 
+test('no AI key: an IndexNow ping (nothing to write) can still be prepared; writing formats are refused', async () => {
+  const key = process.env.ANTHROPIC_API_KEY;
+  delete process.env.ANTHROPIC_API_KEY;
+  try {
+    const ping = opp('indexnow', 'indexing');
+    assert.equal((await call('POST', `/opportunities/${ping.id}/generate`)).status, 200);
+    const social = opp('mastodon', 'social');
+    const r = await call('POST', `/opportunities/${social.id}/generate`);
+    assert.equal(r.status, 400);
+    assert.match(r.body.error, /Write/);
+  } finally {
+    process.env.ANTHROPIC_API_KEY = key;
+    q.run(`UPDATE jobs SET status = 'cancelled' WHERE type = 'generate_content' AND status = 'queued'`);
+  }
+});
+
 test('siblings: IndexNow is held when a sibling already sent the exact URL after it changed', async () => {
   const { indexnowDecision, clearSiblingCache } = await import('../server/engine/siblings.js');
   const domain = new URL(mock.base).hostname;

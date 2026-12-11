@@ -1,6 +1,7 @@
 import { Fragment, useMemo, useState } from 'react';
 import { api, useApi, go } from '../api.js';
-import { Button, Card, Badge, Empty, Tabs, Toggle, StatusBadge, ScoreBar, Spinner, Select, Input, Modal, Stat, timeAgo, fmt, pct, usd, cx, useAction, CHANNEL_LABEL, KIND_LABEL } from '../components/ui.jsx';
+import { Button, Card, Badge, Empty, Tabs, Toggle, StatusBadge, ScoreBar, Spinner, Select, Input, Modal, Stat, Icon, Skeleton, PageSkeleton, timeAgo, fmt, pct, usd, cx, useAction, CHANNEL_LABEL, KIND_LABEL } from '../components/ui.jsx';
+import { SiteAvatar } from './Overview.jsx';
 import { ContentModal, ManualWriteModal, ScoreBreakdown, ActionItem, ValueCell } from '../components/work.jsx';
 import { LineChart, SERIES } from '../components/charts.jsx';
 
@@ -37,7 +38,7 @@ function OverviewTab({ d, reload }) {
         </Card>
         {d.site.insights?.length > 0 && (
           <Card title="Insights" subtitle="Derived from measured outcomes — each with its evidence">
-            <ul className="space-y-2 text-sm">{d.site.insights.map((i, k) => <li key={k} className="flex gap-2"><span className={i.direction === 'up' ? 'text-[#0f7d23]' : 'text-[#b92e2f]'}>{i.direction === 'up' ? '▲' : '▼'}</span><span>{i.text}</span></li>)}</ul>
+            <ul className="space-y-2 text-sm">{d.site.insights.map((i, k) => <li key={k} className="flex gap-2"><span className={i.direction === 'up' ? 'text-success' : 'text-danger-strong'}>{i.direction === 'up' ? '▲' : '▼'}</span><span>{i.text}</span></li>)}</ul>
           </Card>
         )}
       </div>
@@ -65,7 +66,7 @@ function OverviewTab({ d, reload }) {
             {d.competitors.map((c) => (
               <li key={c.id} className="flex items-center justify-between gap-2">
                 <span className="truncate">{c.name ? `${c.name} · ` : ''}<span className="text-zinc-500">{c.domain}</span></span>
-                <button className="text-xs text-zinc-400 hover:text-[#b92e2f]" onClick={() => run('d', () => api(`/competitors/${c.id}`, { method: 'DELETE' }).then(reload))}>Remove</button>
+                <button className="text-xs text-zinc-400 hover:text-danger-strong" onClick={() => run('d', () => api(`/competitors/${c.id}`, { method: 'DELETE' }).then(reload))}>Remove</button>
               </li>
             ))}
             {!d.competitors.length && <li className="text-xs text-zinc-500">None yet.</li>}
@@ -112,6 +113,9 @@ function OpportunitiesTab({ site }) {
   const [open, setOpen] = useState(null);
   const [writing, setWriting] = useState(null);
   const [busy, run] = useAction();
+  const { data: ov } = useApi('/overview', { live: [] });
+  // Without an AI key, writing it yourself is the action that works; don't lead with one that can't.
+  const aiOn = Boolean(ov?.llm_configured);
   const generate = (o) => run(`g${o.id}`, () => api(`/opportunities/${o.id}/generate`, { method: 'POST' }), 'Generating — it will appear under Content');
   const setSt = (o, st) => run(`s${o.id}`, () => api(`/opportunities/${o.id}`, { method: 'PATCH', body: { status: st } }).then(reload));
   return (
@@ -126,12 +130,12 @@ function OpportunitiesTab({ site }) {
         </Select>
         <Button className="ml-auto" loading={busy === 'disc'} onClick={() => run('disc', () => api(`/sites/${site.id}/discover`, { method: 'POST' }), 'Discovery queued')}>Discover now</Button>
       </div>
-      {loading && !data ? <div className="flex justify-center py-10"><Spinner /></div> : !data?.length ? <Empty title="No opportunities here">Run discovery, or change the filter.</Empty> : (
+      {loading && !data ? <div className="space-y-3">{[0, 1, 2].map((i) => <Skeleton key={i} className="h-20 rounded-2xl" />)}</div> : !data?.length ? <Empty title="No opportunities here">Run discovery, or change the filter.</Empty> : (
         <Card pad={false}>
           <div className="overflow-x-auto scroll-thin">
             <table className="w-full text-sm">
-              <thead className="border-b border-zinc-100 text-left text-xs text-zinc-500"><tr>{['Priority', 'Expected', 'Channel', 'Opportunity', 'Risk', 'Status', ''].map((h) => <th key={h} className="px-4 py-2.5 font-medium">{h}</th>)}</tr></thead>
-              <tbody className="divide-y divide-zinc-100">
+              <thead className="border-b border-line bg-surface-2 text-left text-[11px] uppercase tracking-wider text-zinc-500"><tr>{['Priority', 'Expected', 'Channel', 'Opportunity', 'Risk', 'Status', ''].map((h) => <th key={h} className="px-4 py-2.5 font-medium">{h}</th>)}</tr></thead>
+              <tbody className="divide-y divide-line">
                 {data.map((o) => (
                   <Fragment key={o.id}>
                     <tr className="cursor-pointer hover:bg-zinc-50" onClick={() => setOpen(open === o.id ? null : o.id)}>
@@ -140,18 +144,21 @@ function OpportunitiesTab({ site }) {
                       <td className="whitespace-nowrap px-4 py-3"><div className="font-medium">{CHANNEL_LABEL[o.channel] || o.channel}</div><div className="text-xs text-zinc-500">{KIND_LABEL[o.kind] || o.kind}</div></td>
                       <td className="max-w-md px-4 py-3">
                         <div className="line-clamp-2 text-zinc-900">{o.title}</div>
-                        {o.details?.search_query && <div className="truncate text-xs text-[#0f7d23]" title="A Search Console query your site ranks for">Search: “{o.details.search_query.query}” · position {o.details.search_query.position}</div>}
-                        <div className="truncate text-xs text-zinc-500">{o.target}{o.url && <> · <a className="text-[#1b64be] hover:underline" href={o.url} target="_blank" rel="noreferrer" onClick={(e) => e.stopPropagation()}>open ↗</a></>}</div>
+                        {o.details?.search_query && <div className="truncate text-xs text-success" title="A Search Console query your site ranks for">Search: “{o.details.search_query.query}” · position {o.details.search_query.position}</div>}
+                        <div className="truncate text-xs text-zinc-500">{o.target}{o.url && <> · <a className="text-accent-strong hover:underline" href={o.url} target="_blank" rel="noreferrer" onClick={(e) => e.stopPropagation()}>open ↗</a></>}</div>
                       </td>
                       <td className="px-4 py-3"><Badge tone={o.score_breakdown?.risk >= 0.6 ? 'red' : o.score_breakdown?.risk >= 0.35 ? 'amber' : 'green'}>{o.score_breakdown?.risk >= 0.6 ? 'High' : o.score_breakdown?.risk >= 0.35 ? 'Medium' : 'Low'}</Badge></td>
                       <td className="px-4 py-3"><StatusBadge status={o.status} title={o.status_reason || undefined} /></td>
                       <td className="whitespace-nowrap px-4 py-3 text-right" onClick={(e) => e.stopPropagation()}>
-                        {['new', 'drafted'].includes(o.status) && <>
-                          <Button size="sm" variant="primary" loading={busy === `g${o.id}`} onClick={() => generate(o)}>Draft with AI</Button>{' '}
-                          {o.kind !== 'indexing' && <Button size="sm" onClick={() => setWriting(o)}>Write</Button>}{' '}
-                        </>}
-                        {['new', 'blocked'].includes(o.status) && <Button size="sm" variant="ghost" onClick={() => setSt(o, 'dismissed')}>Dismiss</Button>}
-                        {['dismissed', 'expired'].includes(o.status) && <Button size="sm" variant="ghost" onClick={() => setSt(o, 'new')}>Restore</Button>}
+                        <div className="flex items-center justify-end gap-1.5">
+                          {['new', 'drafted'].includes(o.status) && <>
+                            {aiOn && <Button size="sm" variant="primary" loading={busy === `g${o.id}`} onClick={() => generate(o)}><Icon name="sparkles" className="size-3.5" />Draft with AI</Button>}
+                            {o.kind !== 'indexing' && <Button size="sm" variant={aiOn ? 'secondary' : 'primary'} onClick={() => setWriting(o)}><Icon name="edit" className="size-3.5" />Write</Button>}
+                            {!aiOn && o.kind === 'indexing' && <Button size="sm" variant="primary" loading={busy === `g${o.id}`} onClick={() => generate(o)}>Prepare ping</Button>}
+                          </>}
+                          {['new', 'blocked'].includes(o.status) && <button className="rounded-md p-1.5 text-zinc-400 transition hover:bg-zinc-100 hover:text-zinc-700" title="Dismiss" aria-label={`Dismiss ${o.title}`} onClick={() => setSt(o, 'dismissed')}><Icon name="close" className="size-3.5" /></button>}
+                          {['dismissed', 'expired'].includes(o.status) && <Button size="sm" variant="ghost" onClick={() => setSt(o, 'new')}>Restore</Button>}
+                        </div>
                       </td>
                     </tr>
                     {open === o.id && <tr><td colSpan={7} className="bg-zinc-50/70 px-4 py-4"><ScoreBreakdown o={o} /></td></tr>}
@@ -171,12 +178,12 @@ function OpportunitiesTab({ site }) {
 function ContentTab({ site }) {
   const { data, loading, reload } = useApi(`/sites/${site.id}/contents`);
   const [open, setOpen] = useState(null);
-  if (loading && !data) return <div className="flex justify-center py-10"><Spinner /></div>;
+  if (loading && !data) return <div className="space-y-3">{[0, 1, 2].map((i) => <Skeleton key={i} className="h-20 rounded-2xl" />)}</div>;
   if (!data?.length) return <Empty title="No content yet">Draft content from the Opportunities tab — with AI or by hand.</Empty>;
   return (
     <div className="grid gap-3 md:grid-cols-2 xl:grid-cols-3">
       {data.map((c) => (
-        <button key={c.id} onClick={() => setOpen(c)} className="flex flex-col rounded-xl border border-zinc-200 bg-white p-4 text-left shadow-[0_1px_2px_rgba(0,0,0,0.04)] transition hover:border-zinc-300 hover:shadow-sm">
+        <button key={c.id} onClick={() => setOpen(c)} className="flex flex-col rounded-xl border border-zinc-200 bg-surface p-4 text-left shadow-[0_1px_2px_rgba(0,0,0,0.04)] transition hover:border-zinc-300 hover:shadow-sm">
           <div className="mb-2 flex items-center gap-2">
             <StatusBadge status={c.status} />
             <span className="text-xs text-zinc-500">{CHANNEL_LABEL[c.channel]} · {c.format}</span>
@@ -206,7 +213,7 @@ function ActionsTab({ site }) {
         <option value="published,verified">Live</option>
         <option value="failed,cancelled">Failed / cancelled</option>
       </Select>
-      {loading && !data ? <div className="flex justify-center py-10"><Spinner /></div> : !data?.length ? <Empty title="No actions">Actions are created when you use a piece of content (or Autopilot does).</Empty> : (
+      {loading && !data ? <div className="space-y-3">{[0, 1, 2].map((i) => <Skeleton key={i} className="h-20 rounded-2xl" />)}</div> : !data?.length ? <Empty title="No actions">Actions are created when you use a piece of content (or Autopilot does).</Empty> : (
         <div className="space-y-3">{data.map((a) => <ActionItem key={`${a.id}-${a.status}`} a={a} onChanged={reload} />)}</div>
       )}
     </div>
@@ -229,12 +236,12 @@ function PerformanceTab({ site, reload: reloadSite }) {
     }
     return Object.entries(by).sort((a, b) => b[1].sessions - a[1].sessions);
   }, [data]);
-  if (loading && !data) return <div className="flex justify-center py-10"><Spinner /></div>;
+  if (loading && !data) return <div className="space-y-3">{[0, 1, 2].map((i) => <Skeleton key={i} className="h-20 rounded-2xl" />)}</div>;
   return (
     <div className="space-y-6">
       <Card title="Measurement sources" actions={<Button size="sm" loading={busy === 's'} onClick={() => run('s', () => api(`/sites/${site.id}/monitor`, { method: 'POST' }), 'Sync queued')}>Sync now</Button>}>
         {!props?.connected ? (
-          <p className="text-sm text-zinc-600">Connect Google on the <a className="text-[#1b64be] underline" href="#/integrations">Integrations</a> page to pull Search Console and GA4 data. Until then, GrowthPilot reports publication status, verified links and mentions only.</p>
+          <p className="text-sm text-zinc-600">Connect Google on the <a className="text-accent-strong underline" href="#/integrations">Integrations</a> page to pull Search Console and GA4 data. Until then, GrowthPilot reports publication status, verified links and mentions only.</p>
         ) : (
           <div className="grid gap-4 sm:grid-cols-2">
             <label className="text-sm"><span className="mb-1 block text-xs font-medium text-zinc-700">Search Console property</span>
@@ -257,8 +264,8 @@ function PerformanceTab({ site, reload: reloadSite }) {
         <Card title="Channel performance" subtitle="Measured outcomes feed opportunity scoring; channels that keep failing are paused automatically" pad={false}>
           {!data.channel_stats.length ? <p className="p-5 text-sm text-zinc-500">No executed actions yet.</p> : (
             <table className="w-full text-sm">
-              <thead className="border-b border-zinc-100 text-left text-xs text-zinc-500"><tr>{['Channel', 'Live / tried', 'Verified', 'Sessions', 'Key events', 'Learned', 'Active'].map((h) => <th key={h} className="px-3 py-2 font-medium">{h}</th>)}</tr></thead>
-              <tbody className="divide-y divide-zinc-100">
+              <thead className="border-b border-line bg-surface-2 text-left text-[11px] uppercase tracking-wider text-zinc-500"><tr>{['Channel', 'Live / tried', 'Verified', 'Sessions', 'Key events', 'Learned', 'Active'].map((h) => <th key={h} className="px-3 py-2 font-medium">{h}</th>)}</tr></thead>
+              <tbody className="divide-y divide-line">
                 {data.channel_stats.map((c) => (
                   <tr key={c.channel}>
                     <td className="px-3 py-2 font-medium">{CHANNEL_LABEL[c.channel] || c.channel}</td>
@@ -277,12 +284,12 @@ function PerformanceTab({ site, reload: reloadSite }) {
         <Card title="UTM-attributed results (GA4, 90 days)" subtitle="utm_campaign=growthpilot · utm_source = channel" pad={false}>
           {!attribution.length ? <p className="p-5 text-sm text-zinc-500">No attributed sessions yet{!data.ga4_property ? ' — select a GA4 property above' : ''}.</p> : (
             <table className="w-full text-sm">
-              <thead className="border-b border-zinc-100 text-left text-xs text-zinc-500"><tr>{['Source', 'Sessions', 'Key events', 'Revenue'].map((h) => <th key={h} className="px-4 py-2 font-medium">{h}</th>)}</tr></thead>
-              <tbody className="divide-y divide-zinc-100">{attribution.map(([src, v]) => <tr key={src}><td className="px-4 py-2">{CHANNEL_LABEL[src] || src}</td><td className="tnum px-4 py-2">{fmt(v.sessions)}</td><td className="tnum px-4 py-2">{fmt(v.key_events)}</td><td className="tnum px-4 py-2">{usd(v.revenue)}</td></tr>)}</tbody>
+              <thead className="border-b border-line bg-surface-2 text-left text-[11px] uppercase tracking-wider text-zinc-500"><tr>{['Source', 'Sessions', 'Key events', 'Revenue'].map((h) => <th key={h} className="px-4 py-2 font-medium">{h}</th>)}</tr></thead>
+              <tbody className="divide-y divide-line">{attribution.map(([src, v]) => <tr key={src}><td className="px-4 py-2">{CHANNEL_LABEL[src] || src}</td><td className="tnum px-4 py-2">{fmt(v.sessions)}</td><td className="tnum px-4 py-2">{fmt(v.key_events)}</td><td className="tnum px-4 py-2">{usd(v.revenue)}</td></tr>)}</tbody>
             </table>
           )}
           {data.referrals.length > 0 && (
-            <div className="border-t border-zinc-100 p-4">
+            <div className="border-t border-line p-4">
               <div className="mb-2 text-xs font-medium text-zinc-700">Top referral sources</div>
               <ul className="space-y-1 text-sm">{data.referrals.slice(0, 8).map((r) => <li key={r.source} className="flex justify-between"><span>{r.source}</span><span className="tnum text-zinc-600">{fmt(r.sessions)}</span></li>)}</ul>
             </div>
@@ -310,8 +317,8 @@ function SearchDemandCard({ site, onSaved }) {
           : !data.queries.length ? <p className="p-5 text-sm text-zinc-500">{data.rows ? `No striking-distance queries in ${fmt(data.rows)} synced rows.` : 'Not synced yet — click Sync now.'}</p> : (
             <div className="overflow-x-auto scroll-thin">
               <table className="w-full text-sm">
-                <thead className="border-b border-zinc-100 text-left text-xs text-zinc-500"><tr>{['Query', 'Position', 'Impressions', 'Clicks', 'Headroom'].map((h) => <th key={h} className="px-3 py-2 font-medium">{h}</th>)}</tr></thead>
-                <tbody className="divide-y divide-zinc-100">
+                <thead className="border-b border-line bg-surface-2 text-left text-[11px] uppercase tracking-wider text-zinc-500"><tr>{['Query', 'Position', 'Impressions', 'Clicks', 'Headroom'].map((h) => <th key={h} className="px-3 py-2 font-medium">{h}</th>)}</tr></thead>
+                <tbody className="divide-y divide-line">
                   {data.queries.map((r) => (
                     <tr key={r.query}>
                       <td className="max-w-xs px-3 py-2"><div className="truncate">{r.query}</div><div className="truncate text-[11px] text-zinc-500">{r.page}</div></td>
@@ -325,7 +332,7 @@ function SearchDemandCard({ site, onSaved }) {
               </table>
             </div>
           )}
-        {data.synced_at && <p className="border-t border-zinc-100 px-4 py-2 text-[11px] text-zinc-500">Synced {timeAgo(data.synced_at)} · data to {data.end_date}</p>}
+        {data.synced_at && <p className="border-t border-line px-4 py-2 text-[11px] text-zinc-500">Synced {timeAgo(data.synced_at)} · data to {data.end_date}</p>}
       </Card>
       <Card title="How opportunities are valued" subtitle="Ranking uses expected value per hour of your time, in the best unit this site measures">
         <dl className="grid grid-cols-2 gap-y-1.5 text-sm">
@@ -352,7 +359,7 @@ function VisibilityTab({ site }) {
   const [prompt, setPrompt] = useState('');
   const [busy, run] = useAction();
   const [detail, setDetail] = useState(null);
-  if (loading && !data) return <div className="flex justify-center py-10"><Spinner /></div>;
+  if (loading && !data) return <div className="space-y-3">{[0, 1, 2].map((i) => <Skeleton key={i} className="h-20 rounded-2xl" />)}</div>;
   const last = data.trend[data.trend.length - 1];
   const openRun = async (id) => setDetail(await api(`/visibility/runs/${id}`));
   return (
@@ -371,12 +378,12 @@ function VisibilityTab({ site }) {
       </Card>
       <div className="grid gap-6 lg:grid-cols-2">
         <Card title="Tracked prompts" subtitle="Questions real users ask where your page deserves to appear">
-          <ul className="divide-y divide-zinc-100 text-sm">
+          <ul className="divide-y divide-line text-sm">
             {data.prompts.map((p) => (
               <li key={p.id} className="flex items-center gap-3 py-2">
                 <Toggle checked={!!p.active} label="Active" onChange={(on) => run('t', () => api(`/visibility/prompts/${p.id}`, { method: 'PATCH', body: { active: on } }).then(reload))} />
                 <span className={cx('flex-1', !p.active && 'text-zinc-400')}>{p.prompt}</span>
-                <button className="text-xs text-zinc-400 hover:text-[#b92e2f]" onClick={() => run('d', () => api(`/visibility/prompts/${p.id}`, { method: 'DELETE' }).then(reload))}>Delete</button>
+                <button className="text-xs text-zinc-400 hover:text-danger-strong" onClick={() => run('d', () => api(`/visibility/prompts/${p.id}`, { method: 'DELETE' }).then(reload))}>Delete</button>
               </li>
             ))}
           </ul>
@@ -386,8 +393,8 @@ function VisibilityTab({ site }) {
           {!data.latest.length ? <p className="p-5 text-sm text-zinc-500">No runs yet. Requires Anthropic, OpenAI or Perplexity credentials.</p> : (
             <div className="max-h-[420px] overflow-y-auto scroll-thin">
               <table className="w-full text-sm">
-                <thead className="sticky top-0 border-b border-zinc-100 bg-white text-left text-xs text-zinc-500"><tr>{['Prompt', 'Provider', 'Mentioned', 'Cited', 'When'].map((h) => <th key={h} className="px-3 py-2 font-medium">{h}</th>)}</tr></thead>
-                <tbody className="divide-y divide-zinc-100">
+                <thead className="sticky top-0 border-b border-line bg-surface-2 text-left text-[11px] uppercase tracking-wider text-zinc-500"><tr>{['Prompt', 'Provider', 'Mentioned', 'Cited', 'When'].map((h) => <th key={h} className="px-3 py-2 font-medium">{h}</th>)}</tr></thead>
+                <tbody className="divide-y divide-line">
                   {data.latest.map((r) => (
                     <tr key={r.id} className="cursor-pointer hover:bg-zinc-50" onClick={() => openRun(r.id)}>
                       <td className="max-w-[220px] truncate px-3 py-2">{r.prompt}</td>
@@ -414,12 +421,12 @@ function VisibilityTab({ site }) {
             </div>
             {Object.keys(detail.competitor_hits).length > 0 && <div className="text-xs"><span className="font-medium">Competitors seen:</span> {Object.entries(detail.competitor_hits).map(([d, h]) => `${d} (mentioned ${h.mentioned}, cited ${h.cited})`).join(' · ')}</div>}
             <div className="text-xs"><span className="font-medium">Cited domains:</span> {Object.entries(detail.cited_domains).sort((a, b) => b[1] - a[1]).map(([d, n]) => `${d} ×${n}`).join(', ') || 'none'}</div>
-            {detail.error && <p className="text-xs text-[#b92e2f]">Error: {detail.error}</p>}
+            {detail.error && <p className="text-xs text-danger-strong">Error: {detail.error}</p>}
             {detail.responses.map((r, i) => (
               <div key={i} className="rounded-lg border border-zinc-200 p-3">
                 <div className="mb-1 flex gap-2"><Badge tone={r.mentioned ? 'green' : 'gray'}>{r.mentioned ? 'Mentioned' : 'Not mentioned'}</Badge><Badge tone={r.cited ? 'green' : 'gray'}>{r.cited ? 'Cited' : 'Not cited'}</Badge><span className="text-xs text-zinc-400">sample {i + 1}</span></div>
                 <p className="prose-pre text-sm text-zinc-700">{r.text}</p>
-                {r.citations.length > 0 && <ul className="mt-2 space-y-0.5 text-xs">{r.citations.map((c) => <li key={c} className="truncate"><a className="text-[#1b64be] hover:underline" href={c} target="_blank" rel="noreferrer">{c}</a></li>)}</ul>}
+                {r.citations.length > 0 && <ul className="mt-2 space-y-0.5 text-xs">{r.citations.map((c) => <li key={c} className="truncate"><a className="text-accent-strong hover:underline" href={c} target="_blank" rel="noreferrer">{c}</a></li>)}</ul>}
               </div>
             ))}
           </div>
@@ -440,11 +447,11 @@ function LinksTab({ site }) {
       <Card title="Backlinks" subtitle="Earned through executed actions or found during discovery; re-checked daily" pad={false}>
         {!links?.length ? <p className="p-5 text-sm text-zinc-500">No backlinks recorded yet.</p> : (
           <table className="w-full text-sm">
-            <thead className="border-b border-zinc-100 text-left text-xs text-zinc-500"><tr>{['Source', 'rel', 'Status', 'Checked'].map((h) => <th key={h} className="px-4 py-2 font-medium">{h}</th>)}</tr></thead>
-            <tbody className="divide-y divide-zinc-100">
+            <thead className="border-b border-line bg-surface-2 text-left text-[11px] uppercase tracking-wider text-zinc-500"><tr>{['Source', 'rel', 'Status', 'Checked'].map((h) => <th key={h} className="px-4 py-2 font-medium">{h}</th>)}</tr></thead>
+            <tbody className="divide-y divide-line">
               {links.map((b) => (
                 <tr key={b.id}>
-                  <td className="max-w-xs px-4 py-2"><a className="block truncate text-[#1b64be] hover:underline" href={b.source_url} target="_blank" rel="noreferrer">{b.source_url}</a><div className="text-[11px] text-zinc-400">{b.origin}{b.anchor ? ` · “${b.anchor}”` : ''}</div></td>
+                  <td className="max-w-xs px-4 py-2"><a className="block truncate text-accent-strong hover:underline" href={b.source_url} target="_blank" rel="noreferrer">{b.source_url}</a><div className="text-[11px] text-zinc-400">{b.origin}{b.anchor ? ` · “${b.anchor}”` : ''}</div></td>
                   <td className="px-4 py-2"><code className="text-xs">{b.rel || 'follow'}</code></td>
                   <td className="px-4 py-2"><StatusBadge status={b.status} /></td>
                   <td className="whitespace-nowrap px-4 py-2 text-xs text-zinc-500">{timeAgo(b.last_checked)}</td>
@@ -456,7 +463,7 @@ function LinksTab({ site }) {
       </Card>
       <Card title="Mentions" subtitle="Hacker News, Reddit, Bluesky, Mastodon" actions={<Select value={kind} onChange={(e) => setKind(e.target.value)} className="h-8 w-auto py-0 text-xs"><option value="own">Your brand & domain</option><option value="competitor">Competitors</option></Select>} pad={false}>
         {!shown.length ? <p className="p-5 text-sm text-zinc-500">No mentions found yet.</p> : (
-          <ul className="max-h-[520px] divide-y divide-zinc-100 overflow-y-auto scroll-thin">
+          <ul className="max-h-[520px] divide-y divide-line overflow-y-auto scroll-thin">
             {shown.map((m) => (
               <li key={m.id} className="px-4 py-3 text-sm">
                 <div className="flex items-center gap-2 text-xs text-zinc-500"><Badge>{m.source}</Badge>{m.competitor_domain && <Badge tone="violet">{m.competitor_domain}</Badge>}<span>{m.author}</span><span className="ml-auto">{timeAgo(m.published_at || m.found_at)}</span></div>
@@ -476,7 +483,7 @@ export default function SiteDetail({ id, tab }) {
   const { data: d, loading, error, reload } = useApi(`/sites/${id}`);
   const [busy, run] = useAction();
   const [confirmDelete, setConfirmDelete] = useState(false);
-  if (loading && !d) return <div className="flex justify-center py-20"><Spinner /></div>;
+  if (loading && !d) return <PageSkeleton rows={2} />;
   if (error && !d) return <Empty title="Site not found" action={<Button onClick={() => go('/sites')}>Back to sites</Button>} />;
   const s = d.site;
   const oc = d.counts.opportunities;
@@ -490,25 +497,41 @@ export default function SiteDetail({ id, tab }) {
     { id: 'visibility', label: 'AI visibility' },
     { id: 'links', label: 'Links & mentions' },
   ];
+  // Only work happening now; retries and re-checks scheduled for later aren't "working".
+  const working = d.jobs.filter((j) => j.status === 'running' || Date.parse(j.run_at) <= Date.now());
   const toggle = (on) => run('ap', () => api(`/sites/${s.id}`, { method: 'PATCH', body: { autopilot: on } }).then(reload), on ? 'Autopilot enabled — first cycle starting' : 'Autopilot paused');
   return (
     <div className="mx-auto max-w-7xl space-y-5">
-      <div className="flex flex-wrap items-start justify-between gap-4">
-        <div className="min-w-0">
-          <a href="#/sites" className="text-xs text-zinc-500 hover:text-zinc-800">← Sites</a>
-          <h1 className="mt-1 flex items-center gap-2 text-xl font-semibold tracking-tight">{s.name || s.domain} <StatusBadge status={s.status} title={s.last_error || undefined} /></h1>
-          <a href={s.url} target="_blank" rel="noreferrer" className="text-sm text-zinc-500 hover:underline">{s.url}</a>
-          {d.jobs.length > 0 && <div className="mt-1 flex items-center gap-1.5 text-xs text-[#1b64be]"><Spinner className="size-3" />{d.jobs.map((j) => j.type.replace('_', ' ')).join(', ')}</div>}
-        </div>
-        <div className="flex flex-wrap items-center gap-2">
-          <div className="flex items-center gap-2 rounded-lg border border-zinc-200 bg-white px-3 py-1.5 text-sm shadow-sm">
-            <span className="font-medium">Autopilot</span>
-            <Toggle checked={s.autopilot} disabled={busy === 'ap' || s.status !== 'ready'} onChange={toggle} label="Autopilot" />
+      <section className="anim-in hero-glow relative overflow-hidden rounded-3xl border border-line bg-surface p-5 shadow-card md:p-6">
+        <a href="#/sites" className="inline-flex items-center gap-1 text-xs font-medium text-zinc-500 transition hover:text-zinc-900"><Icon name="arrowRight" className="size-3 rotate-180" />All sites</a>
+        <div className="mt-3 flex flex-wrap items-start justify-between gap-4">
+          <div className="flex min-w-0 items-center gap-4">
+            <SiteAvatar domain={s.domain} className="size-12 text-lg" />
+            <div className="min-w-0">
+              <h1 className="flex flex-wrap items-center gap-2 text-2xl font-semibold tracking-[-0.02em] text-zinc-900">{s.name || s.domain} <StatusBadge status={s.status} title={s.last_error || undefined} /></h1>
+              <a href={s.url} target="_blank" rel="noreferrer" className="mt-0.5 inline-flex max-w-full items-center gap-1 truncate text-sm text-zinc-500 hover:text-accent-strong">{s.url}<Icon name="external" className="size-3" /></a>
+              {working.length > 0 && <div className="mt-1.5 flex items-center gap-1.5 text-xs font-medium text-accent-strong"><Spinner className="size-3" />Working: {[...new Set(working.map((j) => j.type.replace(/_/g, ' ')))].join(', ')}</div>}
+            </div>
           </div>
-          {s.autopilot && <Button loading={busy === 'cy'} onClick={() => run('cy', () => api(`/sites/${s.id}/cycle`, { method: 'POST' }), 'Cycle queued')}>Run cycle now</Button>}
-          <Button variant="ghost" onClick={() => setConfirmDelete(true)}>Delete</Button>
+          <div className="flex flex-wrap items-center gap-2">
+            <label className={cx('flex cursor-pointer items-center gap-2.5 rounded-lg px-3 py-1.5 text-sm ring-1 ring-inset transition', s.autopilot ? 'bg-accent-soft text-accent-strong ring-transparent' : 'bg-surface text-zinc-700 ring-zinc-200')}>
+              <Icon name="bolt" className="size-4" />
+              <span className="font-medium">Autopilot</span>
+              <Toggle checked={s.autopilot} disabled={busy === 'ap' || s.status !== 'ready'} onChange={toggle} label="Autopilot" />
+            </label>
+            {s.autopilot && <Button loading={busy === 'cy'} onClick={() => run('cy', () => api(`/sites/${s.id}/cycle`, { method: 'POST' }), 'Cycle queued')}><Icon name="play" className="size-3.5" />Run cycle now</Button>}
+            <Button variant="ghost" onClick={() => setConfirmDelete(true)}>Delete</Button>
+          </div>
         </div>
-      </div>
+        <div className="mt-5 grid grid-cols-2 gap-2 sm:grid-cols-4">
+          {[['Open opportunities', oc.new || 0, 'target'], ['Awaiting you', (ac.pending_approval || 0) + (ac.manual_todo || 0) + (ac.needs_review || 0), 'inbox'], ['Live', (ac.published || 0) + (ac.verified || 0), 'rocket'], ['Next cycle', s.autopilot ? timeAgo(s.next_cycle_at) : 'Off', 'clock']].map(([k, v, icon]) => (
+            <div key={k} className="flex items-center gap-3 rounded-xl bg-zinc-50/80 px-3 py-2.5 ring-1 ring-inset ring-line">
+              <Icon name={icon} className="size-4 text-zinc-400" />
+              <div className="min-w-0"><div className="tnum truncate text-sm font-semibold text-zinc-900">{typeof v === 'number' ? fmt(v) : v}</div><div className="truncate text-[11px] text-zinc-500">{k}</div></div>
+            </div>
+          ))}
+        </div>
+      </section>
       <Tabs tabs={tabs} active={tab} onChange={(t) => go(`/sites/${s.id}/${t}`)} />
       {tab === 'overview' && <OverviewTab d={d} reload={reload} />}
       {tab === 'opportunities' && <OpportunitiesTab site={s} />}
