@@ -71,7 +71,7 @@ export async function runCycle(siteId, { signal } = {}) {
     q.all(`SELECT DISTINCT o.target FROM actions a JOIN opportunities o ON o.id = a.opportunity_id WHERE a.created_at > ? AND a.status != 'cancelled' AND o.target IS NOT NULL`, cooldownSince).map((r) => r.target),
   );
   const candidates = q
-    .all(`SELECT * FROM opportunities WHERE site_id = ? AND status = 'new' AND score >= ? ORDER BY score DESC LIMIT 200`, siteId, s.min_score)
+    .all(`SELECT * FROM opportunities WHERE site_id = ? AND status = 'new' AND score >= ? ORDER BY COALESCE(priority, score) DESC, score DESC LIMIT 200`, siteId, s.min_score)
     .filter((o) => !paused.has(o.channel) && !(o.target && cooled.has(o.target)));
 
   const pendingApprovals = q.get(`SELECT COUNT(*) AS n FROM actions WHERE site_id = ? AND status = 'pending_approval'`, siteId).n;

@@ -3,6 +3,9 @@ import { getSettings } from '../settings.js';
 import { topicalRelevance, logScale, clamp01 } from '../lib/text.js';
 import { latestAnalysis } from './analyze.js';
 import { opportunityText } from './discover.js';
+import { loadValueModel, expectedValue, priorityOf, median } from './value.js';
+import { EXECUTABLE } from './actions.js';
+import { loadIntegration } from '../integrations.js';
 
 /**
  * Platform priors (0..1). These are explicit starting assumptions, shown in every score
@@ -76,6 +79,17 @@ export function scoreOpportunity(o, ctx) {
       relevance *= 0.5;
       evidence.relevance += ' (in the text only, not the title)';
     }
+    // A Search Console query the site already ranks for is proven relevance: judge the thread
+    // against that query's own words as well, and keep whichever match is stronger.
+    const sq = parseJson(o.details, {}).search_query;
+    if (sq?.query) {
+      const words = sq.query.split(/\s+/).filter((w) => w.length >= 3);
+      const qr = topicalRelevance(o.title || '', { core: [sq.query], terms: words });
+      if (qr.onTopic && qr.relevance > relevance) {
+        relevance = qr.relevance;
+        evidence.relevance = `title matches your search query "${sq.query}" (${qr.matched.slice(0, 4).join(', ')})`;
+      }
+    }
   }
 
   // audience — measured size where the platform exposes it
@@ -135,7 +149,25 @@ export function loadScoringContext(siteId) {
   const settings = getSettings();
   const channelStats = Object.fromEntries(q.all('SELECT * FROM channel_stats WHERE site_id = ?', siteId).map((r) => [r.channel, r]));
   const autoChannels = Object.fromEntries(Object.entries(settings.approval).filter(([, m]) => m === 'auto'));
-  return { analysis: analysis?.data || {}, settings, channelStats, autoChannels, citationShare: measuredCitationShare(siteId) };
+  return { analysis: analysis?.data || {}, settings, channelStats, autoChannels, citationShare: measuredCitationShare(siteId), valueModel: loadValueModel(siteId) };
+}
+
+/** Heuristic score plus expected value per hour, blended into the priority used for ranking. */
+export function rankOpportunities(rows, ctx) {
+  const connected = {};
+  const scored = rows.map((o) => {
+    const r = scoreOpportunity(o, ctx);
+    // Published by a connected integration: the human cost is reviewing the draft.
+    const conn = EXECUTABLE[`${o.channel}:${o.kind}`];
+    if (conn && !(conn in connected)) connected[conn] = Boolean(loadIntegration(conn));
+    const automated = Boolean(conn && connected[conn]);
+    const ev = expectedValue(o, r.breakdown.factors, ctx.valueModel, automated);
+    return { o, r, ev };
+  });
+  // Reference point: the median value-per-hour of the opportunities still open.
+  const med = median(scored.filter((x) => x.o.status === 'new').map((x) => x.ev.per_hour));
+  for (const x of scored) x.priority = priorityOf(x.r.score, x.ev, med, x.r.breakdown.risk, ctx.settings.scoring.risk_penalty);
+  return scored;
 }
 
 /** Rescores open opportunities. New ones that are non-compliant or off-topic are set aside with a reason. */
@@ -143,9 +175,9 @@ export function scoreSite(siteId) {
   const ctx = loadScoringContext(siteId);
   const rows = q.all(`SELECT * FROM opportunities WHERE site_id = ? AND status IN ('new', 'blocked', 'dismissed') `, siteId);
   let scored = 0;
+  const ranked = rankOpportunities(rows, ctx);
   tx(() => {
-    for (const o of rows) {
-      const r = scoreOpportunity(o, ctx);
+    for (const { o, r, ev, priority } of ranked) {
       let status = o.status;
       let reason = o.status_reason;
       if (o.status === 'new' && r.blocked) {
@@ -155,7 +187,7 @@ export function scoreSite(siteId) {
         status = 'dismissed';
         reason = 'Low topical relevance';
       }
-      q.run('UPDATE opportunities SET score = ?, score_breakdown = ?, status = ?, status_reason = ?, updated_at = ? WHERE id = ?', r.score, r.breakdown, status, reason, now(), o.id);
+      q.run('UPDATE opportunities SET score = ?, score_breakdown = ?, priority = ?, expected_value = ?, status = ?, status_reason = ?, updated_at = ? WHERE id = ?', r.score, r.breakdown, priority, ev, status, reason, now(), o.id);
       scored++;
     }
   });

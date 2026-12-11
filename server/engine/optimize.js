@@ -1,5 +1,6 @@
 import { q, now, parseJson, tx } from '../db.js';
 import { scoreSite } from './score.js';
+import { WINDOW_DAYS, MATURITY_DAYS, maturity, priorSessions } from './value.js';
 import { logger } from '../lib/log.js';
 
 const REFERRAL_CHANNEL = [
@@ -10,10 +11,7 @@ const REFERRAL_CHANNEL = [
 ];
 const channelForReferrer = (src) => REFERRAL_CHANNEL.find(([re]) => re.test(String(src).toLowerCase()))?.[1] || null;
 
-// Measurement window shared by outcomes and traffic, and how long a publication needs
-// before "no traffic" means anything (GA4 lags ~1-2 days; referral traffic builds over weeks).
-export const WINDOW_DAYS = 90;
-export const MATURITY_DAYS = 14;
+export { WINDOW_DAYS, MATURITY_DAYS };
 
 /** Resolved outcome of an action, or null while it is still in flight / awaiting verification. */
 function outcome(a) {
@@ -35,12 +33,14 @@ export function optimizeSite(siteId) {
   const since = sinceIso.slice(0, 10);
   const matureBefore = Date.now() - MATURITY_DAYS * 86400_000;
   // Same window for outcomes and for the traffic they are judged by.
-  const actions = q.all('SELECT * FROM actions WHERE site_id = ? AND COALESCE(finished_at, updated_at) >= ?', siteId, sinceIso).map((a) => ({ ...a, result: parseJson(a.result, {}) }));
+  const actions = q
+    .all('SELECT a.*, o.kind AS opp_kind FROM actions a LEFT JOIN opportunities o ON o.id = a.opportunity_id WHERE a.site_id = ? AND COALESCE(a.finished_at, a.updated_at) >= ?', siteId, sinceIso)
+    .map((a) => ({ ...a, result: parseJson(a.result, {}), predicted: parseJson(a.predicted, null) }));
   const ga4Connected = Boolean(site.ga4_property) && q.get(`SELECT COUNT(*) AS n FROM metrics WHERE site_id = ? AND source = 'ga4'`, siteId).n > 0;
   const ga4From = q.get(`SELECT MIN(date) AS d FROM metrics WHERE site_id = ? AND source IN ('ga4', 'ga4_utm', 'ga4_referral')`, siteId)?.d;
 
   const stats = {};
-  const ch = (c) => (stats[c] = stats[c] || { attempts: 0, published: 0, verified: 0, failures: 0, mature: 0, sessions: 0, key_events: 0, revenue: 0 });
+  const ch = (c) => (stats[c] = stats[c] || { attempts: 0, published: 0, verified: 0, failures: 0, mature: 0, exposure: 0, prior_sessions: 0, sessions: 0, key_events: 0, revenue: 0 });
   for (const a of actions) {
     const out = outcome(a);
     if (!out) continue; // in flight or awaiting verification: neither success nor failure yet
@@ -54,7 +54,14 @@ export function optimizeSite(siteId) {
     if (out === 'verified') s.verified++;
     // Only publications old enough, and fully inside the GA4 data range, can show "no traffic".
     const at = Date.parse(a.finished_at || a.updated_at);
-    if (at <= matureBefore && ga4From && a.finished_at?.slice(0, 10) >= ga4From) s.mature++;
+    if (ga4From && a.finished_at?.slice(0, 10) >= ga4From) {
+      if (at <= matureBefore) s.mature++;
+      // Exposure: how much of its maturity period each post has had, and what the priors
+      // predicted for that much exposure. The value model compares this with measured sessions.
+      const f = maturity(a.finished_at);
+      s.exposure += f;
+      s.prior_sessions += f * priorSessions(a.opp_kind || 'discussion');
+    }
   }
   // UTM-attributed outcomes (utm_source = channel, utm_content = opp<ID>)
   const oppOutcome = {};
@@ -101,14 +108,15 @@ export function optimizeSite(siteId) {
       }
       if (paused && !prev?.paused) log.warn(`Channel ${channel} paused: ${reason}`);
       q.run(
-        `INSERT INTO channel_stats (site_id, channel, attempts, published, verified, failures, sessions, key_events, revenue, historical, paused, pause_reason, updated_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        `INSERT INTO channel_stats (site_id, channel, attempts, published, verified, failures, sessions, key_events, revenue, historical, paused, pause_reason, exposure, prior_sessions, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
          ON CONFLICT(site_id, channel) DO UPDATE SET attempts = excluded.attempts, published = excluded.published, verified = excluded.verified, failures = excluded.failures,
            sessions = excluded.sessions, key_events = excluded.key_events, revenue = excluded.revenue, historical = excluded.historical,
+           exposure = excluded.exposure, prior_sessions = excluded.prior_sessions,
            paused = CASE WHEN channel_stats.manual_override = 1 THEN channel_stats.paused ELSE excluded.paused END,
            pause_reason = CASE WHEN channel_stats.manual_override = 1 THEN channel_stats.pause_reason ELSE excluded.pause_reason END,
            updated_at = excluded.updated_at`,
-        siteId, channel, n, s.published, s.verified, s.failures, s.sessions, s.key_events, s.revenue, historical, paused, reason, now(),
+        siteId, channel, n, s.published, s.verified, s.failures, s.sessions, s.key_events, s.revenue, historical, paused, reason, s.exposure, s.prior_sessions, now(),
       );
       if (s.published >= 2 && ga4Connected) {
         insights.push({ type: 'channel', subject: channel, direction: s.sessions / s.published >= 5 ? 'up' : 'down', text: `${channel}: ${s.sessions} sessions and ${s.key_events} key events from ${s.published} publications`, evidence: { ...s } });
@@ -134,6 +142,27 @@ export function optimizeSite(siteId) {
     const bottom = rankedAngles[rankedAngles.length - 1];
     insights.push({ type: 'angle', subject: top.angle, direction: 'up', text: `Angle "${top.angle}" averaged ${top.per.toFixed(1)} weighted sessions per post`, evidence: top });
     insights.push({ type: 'angle', subject: bottom.angle, direction: 'down', text: `Angle "${bottom.angle}" averaged ${bottom.per.toFixed(1)} weighted sessions per post`, evidence: bottom });
+  }
+
+  // Prediction accuracy: what the value model predicted for matured posts vs what GA4 measured.
+  if (ga4Connected) {
+    let predicted = 0;
+    let measured = 0;
+    let n = 0;
+    for (const a of actions) {
+      if (!a.predicted || !['published', 'verified'].includes(outcome(a)) || !a.opportunity_id) continue;
+      if (!(Date.parse(a.finished_at || a.updated_at) <= matureBefore) || !(a.finished_at?.slice(0, 10) >= ga4From)) continue;
+      predicted += a.predicted.sessions || 0;
+      measured += oppOutcome[a.opportunity_id]?.sessions || 0;
+      n++;
+    }
+    if (n >= 3) {
+      insights.push({
+        type: 'prediction', subject: 'sessions', direction: measured >= predicted ? 'up' : 'down',
+        text: `Value model: ${Math.round(predicted)} sessions predicted for ${n} matured posts, ${measured} measured`,
+        evidence: { predicted: Math.round(predicted * 10) / 10, measured, posts: n },
+      });
+    }
   }
 
   // Search Console trend: last 7 days vs the 7 before (GSC data lags ~2–3 days).
