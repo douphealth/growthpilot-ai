@@ -25,8 +25,13 @@ const day = (offset) => new Date(Date.now() - offset * 86400_000).toISOString().
 export async function syncSearchQueries(siteId, integ, gscProperty) {
   const startDate = day(28);
   const endDate = day(1);
-  const res = await CONNECTORS.google.gscQuery(integ, gscProperty, { startDate, endDate, dimensions: ['query', 'page'], rowLimit: 5000, dataState: 'all' });
-  const rows = res.rows || [];
+  const rows = [];
+  // Page through up to 25,000 rows (Search Console returns at most 25,000 per request).
+  for (let startRow = 0; startRow < 25000; startRow += 5000) {
+    const res = await CONNECTORS.google.gscQuery(integ, gscProperty, { startDate, endDate, dimensions: ['query', 'page'], rowLimit: 5000, startRow, dataState: 'final' });
+    rows.push(...(res.rows || []));
+    if ((res.rows || []).length < 5000) break;
+  }
   const ts = now();
   tx(() => {
     q.run('DELETE FROM search_queries WHERE site_id = ?', siteId);

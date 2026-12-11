@@ -75,10 +75,18 @@ export function optimizeSite(siteId) {
       oppOutcome[opp][m.metric] += m.v;
     }
   }
-  // Plain referrals for channels where links carry no UTM (communities, lists, directories)
-  for (const m of q.all(`SELECT dim, SUM(value) AS v FROM metrics WHERE site_id = ? AND source = 'ga4_referral' AND metric = 'sessions' AND date >= ? GROUP BY dim`, siteId, since)) {
+  // Plain referrals for channels where links carry no UTM (communities, lists, directories).
+  // Only from the day of that channel's first publication on: referrals before it cannot be
+  // ours (an unrelated thread linking the site is not a result of GrowthPilot's work).
+  const firstPub = {};
+  for (const a of actions) {
+    if (!['published', 'verified'].includes(outcome(a)) || !a.finished_at) continue;
+    const d = a.finished_at.slice(0, 10);
+    if (!firstPub[a.channel] || d < firstPub[a.channel]) firstPub[a.channel] = d;
+  }
+  for (const m of q.all(`SELECT dim, date, SUM(value) AS v FROM metrics WHERE site_id = ? AND source = 'ga4_referral' AND metric = 'sessions' AND date >= ? GROUP BY dim, date`, siteId, since)) {
     const c = channelForReferrer(m.dim);
-    if (c && stats[c]) stats[c].sessions += m.v;
+    if (c && stats[c] && firstPub[c] && m.date >= firstPub[c]) stats[c].sessions += m.v;
   }
 
   const existing = Object.fromEntries(q.all('SELECT * FROM channel_stats WHERE site_id = ?', siteId).map((r) => [r.channel, r]));

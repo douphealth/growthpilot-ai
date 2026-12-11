@@ -18,14 +18,34 @@ export function putMetric(siteId, source, metric, date, value, dim = '') {
   );
 }
 
-/** Search Console: daily clicks/impressions/CTR/position for the site property (and the submitted page). */
+// First sync of a source backfills the whole learning window; later syncs refresh 30 days.
+export const BACKFILL_DAYS = 90;
+const hasHistory = (siteId, source) => Boolean(q.get('SELECT 1 FROM metrics WHERE site_id = ? AND source = ? LIMIT 1', siteId, source));
+
+/** Runs a GA4 report page by page until every row is read (the API caps one page at 100k). */
+export async function ga4AllRows(g, integ, property, body, { pageSize = 10000, maxRows = 200000 } = {}) {
+  const rows = [];
+  for (let offset = 0; offset < maxRows; offset += pageSize) {
+    const res = await g.ga4Report(integ, property, { ...body, limit: pageSize, offset });
+    rows.push(...(res.rows || []));
+    if (!res.rows?.length || rows.length >= (res.rowCount ?? 0)) break;
+  }
+  return rows;
+}
+
+/**
+ * Search Console: daily clicks/impressions/CTR/position for the site property (and the submitted
+ * page). Only finalised days are stored: the most recent 2-3 days are still incomplete and would
+ * make every week-over-week comparison look like a drop.
+ */
 export async function syncGsc(siteId) {
   const site = q.get('SELECT * FROM sites WHERE id = ?', siteId);
   const integ = loadIntegration('google');
   if (!integ?.config?.refreshToken) return { skipped: 'google not connected' };
   if (!site.gsc_property) return { skipped: 'no Search Console property selected for this site' };
   const g = CONNECTORS.google;
-  const body = { startDate: day(30), endDate: day(1), dimensions: ['date'], rowLimit: 1000, dataState: 'all' };
+  const days = hasHistory(siteId, 'gsc') ? 30 : BACKFILL_DAYS;
+  const body = { startDate: day(days), endDate: day(1), dimensions: ['date'], rowLimit: 1000, dataState: 'final' };
   const total = await g.gscQuery(integ, site.gsc_property, body);
   const page = await g.gscQuery(integ, site.gsc_property, { ...body, dimensionFilterGroups: [{ filters: [{ dimension: 'page', operator: 'equals', expression: site.url }] }] });
   tx(() => {
@@ -42,7 +62,7 @@ export async function syncGsc(siteId) {
   });
   const queries = await syncSearchQueries(siteId, integ, site.gsc_property);
   logger('monitor', { siteId }).info(`Search Console synced: ${(total.rows || []).length} days, ${queries} query/page rows`);
-  return { days: (total.rows || []).length, queries };
+  return { days: (total.rows || []).length, queries, backfill: days === BACKFILL_DAYS };
 }
 
 /** GA4: site totals, referral sources, and sessions/key events/revenue attributed to GrowthPilot UTM links. */
@@ -52,30 +72,41 @@ export async function syncGa4(siteId) {
   if (!integ?.config?.refreshToken) return { skipped: 'google not connected' };
   if (!site.ga4_property) return { skipped: 'no GA4 property selected for this site' };
   const g = CONNECTORS.google;
-  const dateRanges = [{ startDate: '30daysAgo', endDate: 'yesterday' }];
+  const days = hasHistory(siteId, 'ga4') ? 30 : BACKFILL_DAYS;
+  const dateRanges = [{ startDate: `${days}daysAgo`, endDate: 'yesterday' }];
   const metrics = [{ name: 'sessions' }, { name: 'keyEvents' }, { name: 'totalRevenue' }];
-  const totals = await g.ga4Report(integ, site.ga4_property, { dateRanges, dimensions: [{ name: 'date' }], metrics });
-  const campaign = await g.ga4Report(integ, site.ga4_property, {
-    dateRanges, metrics, limit: 10000,
+  // A GA4 property can be shared by several sites: count only this site's hostname.
+  const host = { filter: { fieldName: 'hostName', inListFilter: { values: [site.domain, `www.${site.domain}`] } } };
+  const filter = (...f) => ({ andGroup: { expressions: [host, ...f] } });
+  const totals = await ga4AllRows(g, integ, site.ga4_property, { dateRanges, dimensions: [{ name: 'date' }], metrics, dimensionFilter: host });
+  const campaignAll = await ga4AllRows(g, integ, site.ga4_property, {
+    dateRanges, metrics,
     dimensions: [{ name: 'date' }, { name: 'sessionSource' }, { name: 'sessionManualAdContent' }],
-    dimensionFilter: { filter: { fieldName: 'sessionCampaignName', stringFilter: { matchType: 'EXACT', value: 'growthpilot' } } },
+    dimensionFilter: filter({ filter: { fieldName: 'sessionCampaignName', stringFilter: { matchType: 'EXACT', value: 'growthpilot' } } }),
   });
-  const referral = await g.ga4Report(integ, site.ga4_property, {
-    dateRanges, metrics: [{ name: 'sessions' }], limit: 2000,
+  // utm_content is opp<ID>; IDs are global, so only this site's opportunities are its results.
+  const ownOpps = new Set(q.all('SELECT id FROM opportunities WHERE site_id = ?', siteId).map((r) => `opp${r.id}`));
+  const campaign = { rows: campaignAll.filter((r) => ownOpps.has(r.dimensionValues[2]?.value)) };
+  // Plain referrals, excluding sessions that came through GrowthPilot's own tagged links.
+  const referral = { rows: await ga4AllRows(g, integ, site.ga4_property, {
+    dateRanges, metrics: [{ name: 'sessions' }],
     dimensions: [{ name: 'date' }, { name: 'sessionSource' }],
-    dimensionFilter: { filter: { fieldName: 'sessionMedium', stringFilter: { matchType: 'EXACT', value: 'referral' } } },
-  });
+    dimensionFilter: filter(
+      { filter: { fieldName: 'sessionMedium', stringFilter: { matchType: 'EXACT', value: 'referral' } } },
+      { notExpression: { filter: { fieldName: 'sessionCampaignName', stringFilter: { matchType: 'EXACT', value: 'growthpilot' } } } },
+    ),
+  }) };
   const ymd = (s) => `${s.slice(0, 4)}-${s.slice(4, 6)}-${s.slice(6, 8)}`;
   const val = (r, i) => Number(r.metricValues[i]?.value || 0);
   tx(() => {
-    for (const r of totals.rows || []) {
+    for (const r of totals) {
       const d = ymd(r.dimensionValues[0].value);
       putMetric(siteId, 'ga4', 'sessions', d, val(r, 0));
       putMetric(siteId, 'ga4', 'key_events', d, val(r, 1));
       putMetric(siteId, 'ga4', 'revenue', d, val(r, 2));
     }
     // Clear the attributed window first so re-syncs replace rather than double-count.
-    q.run(`DELETE FROM metrics WHERE site_id = ? AND source = 'ga4_utm' AND date >= ?`, siteId, day(31));
+    q.run(`DELETE FROM metrics WHERE site_id = ? AND source = 'ga4_utm' AND date >= ?`, siteId, day(days + 1));
     for (const r of campaign.rows || []) {
       const d = ymd(r.dimensionValues[0].value);
       const dim = `${r.dimensionValues[1].value}|${r.dimensionValues[2].value}`;
@@ -83,13 +114,14 @@ export async function syncGa4(siteId) {
       putMetric(siteId, 'ga4_utm', 'key_events', d, val(r, 1), dim);
       putMetric(siteId, 'ga4_utm', 'revenue', d, val(r, 2), dim);
     }
-    q.run(`DELETE FROM metrics WHERE site_id = ? AND source = 'ga4_referral' AND date >= ?`, siteId, day(31));
+    q.run(`DELETE FROM metrics WHERE site_id = ? AND source = 'ga4_referral' AND date >= ?`, siteId, day(days + 1));
     for (const r of referral.rows || []) {
       putMetric(siteId, 'ga4_referral', 'sessions', ymd(r.dimensionValues[0].value), val(r, 0), r.dimensionValues[1].value);
     }
   });
-  logger('monitor', { siteId }).info(`GA4 synced: ${(totals.rows || []).length} days, ${(campaign.rows || []).length} attributed rows`);
-  return { days: (totals.rows || []).length, attributed: (campaign.rows || []).length };
+  const foreign = campaignAll.length - campaign.rows.length;
+  logger('monitor', { siteId }).info(`GA4 synced: ${totals.length} days, ${campaign.rows.length} attributed rows${foreign ? `, ${foreign} rows of other sites' posts ignored` : ''}`);
+  return { days: totals.length, attributed: campaign.rows.length, ignored_foreign: foreign, backfill: days === BACKFILL_DAYS };
 }
 
 function saveMention(siteId, m) {
