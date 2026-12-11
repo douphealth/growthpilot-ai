@@ -90,7 +90,8 @@ const dayOf = (iso) => String(iso || '').slice(0, 10);
  * May GrowthPilot send `url` to IndexNow? Held when a sibling owns IndexNow for the domain,
  * or when a sibling sent this exact URL within 30 days and on or after the day the page
  * last changed (`changedAt`). Claims marked `exact: false` hold nothing (their day is only
- * an upper bound). Returns { go, reason, unknown[] }.
+ * an upper bound). Unreadable ownership or claims hold the send ({ go: false, defer: true }).
+ * Returns { go, defer?, reason, unknown[] }.
  */
 export async function indexnowDecision(domain, url, { changedAt = null, today = new Date() } = {}) {
   const s = settings();
@@ -111,7 +112,10 @@ export async function indexnowDecision(domain, url, { changedAt = null, today = 
       return { go: false, reason: `${s.owner}/${repo} sent this URL to IndexNow on ${c.day}`, unknown };
     }
   }
-  return { go: true, reason: unknown.length ? `No sibling claim found (unreadable: ${unknown.join(', ')})` : 'No sibling has sent this URL since it changed', unknown };
+  // Fail closed: when ownership or a sibling's claims cannot be read, nothing is sent; the
+  // ping is held and retried later rather than risking a duplicate submission.
+  if (unknown.length) return { go: false, defer: true, reason: `Could not confirm no sibling engine handles this (unreadable: ${unknown.join(', ')})`, unknown };
+  return { go: true, reason: 'No sibling has sent this URL since it changed', unknown };
 }
 
 /** Per-sibling summary for the dashboard. */

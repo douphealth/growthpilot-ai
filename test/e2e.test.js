@@ -165,8 +165,9 @@ test('mastodon: generate → approval → publish → verify (idempotent)', asyn
   assert.equal(a.status, 'verified');
 });
 
-test('dev.to: publish with canonical URL, verify link on live page', async () => {
+test('dev.to: a republication carries the original page as canonical; verify link on live page', async () => {
   const o = opp('devto', 'publish');
+  q.run(`UPDATE opportunities SET details = json_set(details, '$.mode', 'syndicate') WHERE id = ?`, o.id);
   await call('POST', `/opportunities/${o.id}/generate`);
   await runDueJobs();
   const content = q.get('SELECT * FROM contents WHERE opportunity_id = ?', o.id);
@@ -194,14 +195,16 @@ test('indexnow: auto mode executes without approval; acceptance is not "publishe
   assert.match(JSON.parse(a.result).note, /does not guarantee/);
 });
 
-test('no AI key: an IndexNow ping (nothing to write) can still be prepared; writing formats are refused', async () => {
+test('no AI key: pings and page-fact formats are prepared with no model; original writing is refused', async () => {
   const key = process.env.ANTHROPIC_API_KEY;
   delete process.env.ANTHROPIC_API_KEY;
   try {
     const ping = opp('indexnow', 'indexing');
     assert.equal((await call('POST', `/opportunities/${ping.id}/generate`)).status, 200);
     const social = opp('mastodon', 'social');
-    const r = await call('POST', `/opportunities/${social.id}/generate`);
+    assert.equal((await call('POST', `/opportunities/${social.id}/generate`)).status, 200);
+    const article = opp('devto', 'publish');
+    const r = await call('POST', `/opportunities/${article.id}/generate`);
     assert.equal(r.status, 400);
     assert.match(r.body.error, /Write/);
   } finally {
