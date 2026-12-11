@@ -323,9 +323,10 @@ export const UNCONFIRMED_MAX_DAYS = 60;
 export function expireOpportunities(siteId) {
   let n = 0;
   const ts = now();
-  for (const o of q.all(`SELECT id, channel, signals, updated_at FROM opportunities WHERE site_id = ? AND status = 'new'`, siteId)) {
+  for (const o of q.all(`SELECT id, channel, signals, COALESCE(confirmed_at, updated_at) AS confirmed_at FROM opportunities WHERE site_id = ? AND status = 'new'`, siteId)) {
     const s = parseJson(o.signals, {});
-    const sinceSeen = daysSince(o.updated_at);
+    // Measured from the last time discovery actually saw it, not from scoring or edits.
+    const sinceSeen = daysSince(o.confirmed_at);
     const limit = THREAD_MAX_AGE_DAYS[o.channel];
     let reason = null;
     if (limit && Number.isFinite(s.ageDays) && s.ageDays + sinceSeen > limit) reason = `Thread is ${Math.round(s.ageDays + sinceSeen)} days old (limit ${limit} for ${o.channel}); a reply there is rarely seen`;
@@ -337,6 +338,8 @@ export function expireOpportunities(siteId) {
   }
   return n;
 }
+
+export const DISCOVERY_CONCURRENCY = 4;
 
 export async function discover(siteId, { signal, only } = {}) {
   const log = logger('discover', { siteId });
@@ -351,13 +354,10 @@ export async function discover(siteId, { signal, only } = {}) {
   if (ctx.indexnowOwner) log.info(`IndexNow skipped: handled by ${ctx.indexnowOwner}`);
   const report = {};
   let inserted = 0;
-  for (const src of SOURCES) {
-    if (only && !only.includes(src.id)) continue;
-    try {
-      const items = await src.fn(ctx);
+  const store = (src, items) => {
       if (items === null || items?.unavailable) {
         report[src.id] = { status: 'unavailable', found: 0, ...(items?.unavailable ? { error: items.unavailable } : {}) };
-        continue;
+        return;
       }
       let added = 0;
       tx(() => {
@@ -365,23 +365,46 @@ export async function discover(siteId, { signal, only } = {}) {
         for (const o of items) {
           const exists = q.get('SELECT id FROM opportunities WHERE site_id = ? AND dedupe_key = ?', siteId, o.dedupe_key);
           q.run(
-            `INSERT INTO opportunities (site_id, channel, kind, title, url, target, source, dedupe_key, details, signals, compliance, discovered_at, updated_at)
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-             ON CONFLICT(site_id, dedupe_key) DO UPDATE SET signals = excluded.signals, details = excluded.details, compliance = excluded.compliance, updated_at = excluded.updated_at,
+            `INSERT INTO opportunities (site_id, channel, kind, title, url, target, source, dedupe_key, details, signals, compliance, discovered_at, updated_at, confirmed_at)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+             ON CONFLICT(site_id, dedupe_key) DO UPDATE SET signals = excluded.signals, details = excluded.details, compliance = excluded.compliance, updated_at = excluded.updated_at, confirmed_at = excluded.confirmed_at,
                status = CASE WHEN opportunities.status = 'expired' THEN 'new' ELSE opportunities.status END,
                status_reason = CASE WHEN opportunities.status = 'expired' THEN NULL ELSE opportunities.status_reason END`,
-            siteId, o.channel, o.kind, truncate(o.title, 300), o.url, o.target, o.source, o.dedupe_key, o.details, o.signals, o.compliance, ts, ts,
+            siteId, o.channel, o.kind, truncate(o.title, 300), o.url, o.target, o.source, o.dedupe_key, o.details, o.signals, o.compliance, ts, ts, ts,
           );
           if (!exists) added++;
         }
       });
       inserted += added;
       report[src.id] = { status: 'ok', found: items.length, new: added };
-    } catch (err) {
-      if (signal?.aborted) throw err;
-      report[src.id] = { status: 'error', error: err.message };
-      log.warn(`Source ${src.id} failed: ${err.message}`);
+  };
+  // Sources are independent network calls, so up to DISCOVERY_CONCURRENCY run at once. Results
+  // are written afterwards in SOURCES order (one transaction each), so a later source still wins
+  // when two find the same thread. One failing source never stops the rest.
+  const chosen = SOURCES.filter((src) => !only || only.includes(src.id));
+  const queue = [...chosen];
+  const results = new Map();
+  for (const src of queue) report[src.id] = { status: 'pending' };
+  const timings = {};
+  const runOne = async () => {
+    for (let src = queue.shift(); src; src = queue.shift()) {
+      if (signal?.aborted) return;
+      const t0 = Date.now();
+      try {
+        results.set(src.id, await src.fn(ctx));
+      } catch (err) {
+        if (signal?.aborted) return;
+        report[src.id] = { status: 'error', error: err.message };
+        log.warn(`Source ${src.id} failed: ${err.message}`);
+      }
+      timings[src.id] = Date.now() - t0;
     }
+  };
+  await Promise.all(Array.from({ length: DISCOVERY_CONCURRENCY }, runOne));
+  if (signal?.aborted) throw signal.reason instanceof Error ? signal.reason : new Error('Discovery cancelled');
+  for (const src of chosen) {
+    if (results.has(src.id)) store(src, results.get(src.id));
+    report[src.id].ms = timings[src.id];
   }
   for (const l of ctx.existingListings) {
     q.run(`INSERT INTO backlinks (site_id, source_url, status, origin, first_seen, last_checked) VALUES (?, ?, 'live', 'discovered', ?, ?) ON CONFLICT(site_id, source_url) DO NOTHING`, siteId, l.url, now(), now());

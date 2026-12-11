@@ -188,7 +188,11 @@ export function scoreSite(siteId) {
         status = 'dismissed';
         reason = 'Low topical relevance';
       }
-      q.run('UPDATE opportunities SET score = ?, score_breakdown = ?, priority = ?, expected_value = ?, status = ?, status_reason = ?, updated_at = ? WHERE id = ?', r.score, r.breakdown, priority, ev, status, reason, now(), o.id);
+      // Scoring is not a confirmation that the opportunity still exists (confirmed_at), and it
+      // only counts as a modification (updated_at) when it changes the status.
+      const ts = now();
+      q.run('UPDATE opportunities SET score = ?, score_breakdown = ?, priority = ?, expected_value = ?, status = ?, status_reason = ?, scored_at = ?, updated_at = ? WHERE id = ?',
+        r.score, r.breakdown, priority, ev, status, reason, ts, status !== o.status ? ts : o.updated_at, o.id);
       scored++;
     }
   });
