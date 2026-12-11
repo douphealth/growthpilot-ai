@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { Fragment, useEffect, useState } from 'react';
 import { api } from '../api.js';
 import { Button, Badge, Modal, Field, Input, Textarea, StatusBadge, timeAgo, cx, useAction, CHANNEL_LABEL, KIND_LABEL } from './ui.jsx';
 
@@ -117,9 +117,48 @@ export function ManualWriteModal({ opp, onClose, onDone }) {
   );
 }
 
+const UNIT = { money: 'value', key_events: 'key events', sessions: 'sessions' };
+
+/** "≈ 4.2 sessions" — expected value in the unit the site measures. */
+export function evText(ev) {
+  if (!ev) return '—';
+  const d = ev.unit === 'sessions' ? 1 : 2;
+  return `≈ ${Number(ev.value).toFixed(d)} ${UNIT[ev.unit] || ev.unit}`;
+}
+
+export function ValueCell({ ev }) {
+  if (!ev) return <span className="text-zinc-400">—</span>;
+  return (
+    <div className="whitespace-nowrap" title={ev.evidence}>
+      <div className="tnum text-zinc-900">{evText(ev)}</div>
+      <div className="text-[11px] text-zinc-500">{ev.cost_minutes} min · {ev.basis === 'measured' ? `${Math.round(ev.confidence * 100)}% measured` : 'estimate'}</div>
+    </div>
+  );
+}
+
+function ExpectedValue({ ev }) {
+  if (!ev) return null;
+  const rows = [
+    ['Expected sessions', Number(ev.sessions).toFixed(1)],
+    ['Expected key events', Number(ev.key_events).toFixed(3)],
+    ...(ev.unit === 'money' ? [['Expected value', Number(ev.value).toFixed(2)]] : []),
+    ['Chance it goes live', `${Math.round(ev.p_success * 100)}%`],
+    ['Your time', `${ev.cost_minutes} min`],
+    [`Per hour (${UNIT[ev.unit] || ev.unit})`, Number(ev.per_hour).toFixed(2)],
+  ];
+  return (
+    <div className="mt-4">
+      <div className="mb-2 text-xs font-medium text-zinc-700">Expected value {ev.basis === 'measured' ? `(measured, ${Math.round(ev.confidence * 100)}% confidence)` : '(estimate from starting assumptions)'}</div>
+      <dl className="grid grid-cols-2 gap-x-4 gap-y-1 text-xs">{rows.map(([k, v]) => <Fragment key={k}><dt className="text-zinc-600">{k}</dt><dd className="tnum text-right text-zinc-900">{v}</dd></Fragment>)}</dl>
+      <p className="mt-2 text-[11px] text-zinc-500">{ev.evidence}</p>
+    </div>
+  );
+}
+
 export function ScoreBreakdown({ o }) {
   const b = o.score_breakdown || {};
   const f = b.factors || {};
+  const sq = o.details?.search_query;
   return (
     <div className="grid gap-4 md:grid-cols-2">
       <div>
@@ -141,6 +180,7 @@ export function ScoreBreakdown({ o }) {
         {b.evidence && Object.keys(b.evidence).length > 0 && (
           <ul className="mt-3 space-y-0.5 text-[11px] text-zinc-500">{Object.entries(b.evidence).map(([k, v]) => <li key={k}><span className="capitalize">{k.replace('_', ' ')}</span>: {v}</li>)}</ul>
         )}
+        <ExpectedValue ev={o.expected_value} />
       </div>
       <div className="space-y-3 text-xs">
         {(o.compliance?.notes || []).length > 0 && (
@@ -153,6 +193,12 @@ export function ScoreBreakdown({ o }) {
           <div>
             <div className="mb-1 font-medium text-zinc-700">Community rules (read from the platform)</div>
             <ul className="max-h-40 list-disc space-y-0.5 overflow-y-auto pl-4 text-zinc-600 scroll-thin">{(o.compliance?.rules || o.details?.rules).map((n) => <li key={n}>{n}</li>)}</ul>
+          </div>
+        )}
+        {sq && (
+          <div>
+            <div className="mb-1 font-medium text-zinc-700">Search demand (Search Console, {sq.period})</div>
+            <p className="text-zinc-600">People search “{sq.query}” — {sq.impressions} impressions, your page ranks around position {sq.position}. The reply links to <a className="break-all text-[#1b64be] hover:underline" href={sq.page} target="_blank" rel="noreferrer">{sq.page}</a>.</p>
           </div>
         )}
         {o.details?.text && <div><div className="mb-1 font-medium text-zinc-700">Thread excerpt</div><p className="whitespace-pre-wrap text-zinc-600">{o.details.text}</p></div>}

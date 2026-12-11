@@ -9,6 +9,7 @@ import { PLATFORMS } from './catalog.js';
 import { latestAnalysis } from './analyze.js';
 import { logger } from '../lib/log.js';
 import { indexnowOwner } from './siblings.js';
+import { searchDemand } from './demand.js';
 
 const RECOMMEND_RE = /\b(recommend|recommendation|alternative|alternatives|looking for|best (tool|way|app|resource)|any (good|tools?)|suggest|which (tool|app|service)|what do you use|how do (i|you))\b/i;
 const SELF_PROMO_BAN_RE = /(no|don't|do not|zero)[^.]{0,40}(self[- ]?promo|promotion|advertis|spam|marketing|links to your own)/i;
@@ -303,6 +304,8 @@ export const SOURCES = [
   { id: 'web', fn: webSearch },
   { id: 'catalog', fn: catalog },
   { id: 'own-channels', fn: ownChannels },
+  // Last, so its Search Console context is what is kept when a thread was also found by keyword.
+  { id: 'search', fn: searchDemand },
 ];
 
 /** Runs every source, upserts opportunities (dedupe per site), and returns a per-source report. */

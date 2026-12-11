@@ -81,9 +81,21 @@ const GenSchema = z.object({
   }),
 });
 
+/** The page to link: the one that ranks for the thread's search query when there is one, else the site URL. */
+export function targetPageFor(site, o) {
+  const page = parseJson(o.details, {}).target_page;
+  try {
+    if (page && domainOf(page) === site.domain && /^https?:$/.test(new URL(page).protocol)) return page;
+  } catch {
+    // not a URL: fall back to the site
+  }
+  return site.url;
+}
+
 function linkFor(site, o, spec) {
-  if (!spec.utm) return site.url;
-  return utmUrl(site.url, { source: o.channel, medium: spec.utm.medium, campaign: 'growthpilot', content: `opp${o.id}` });
+  const page = targetPageFor(site, o);
+  if (!spec.utm) return page;
+  return utmUrl(page, { source: o.channel, medium: spec.utm.medium, campaign: 'growthpilot', content: `opp${o.id}` });
 }
 
 function buildPrompt({ site, o, spec, a, page, link, avoidAngles, winningAngles, feedback }) {
@@ -110,6 +122,7 @@ Title: ${o.title}
 ${o.url ? `URL: ${o.url}` : ''}
 ${d.description ? `Description: ${d.description}` : ''}
 ${d.text ? `Thread text: ${d.text}` : ''}
+${d.search_query ? `Search demand: people search Google for "${d.search_query.query}" and the site's page ${d.search_query.page} ranks around position ${d.search_query.position} for it. Answer the thread's question directly; the link points to that page. Do not describe that page beyond the facts above.` : ''}
 ${d.entry_format_example ? `Existing list entry format: ${d.entry_format_example}` : ''}
 ${d.mode === 'syndicate' ? 'Mode: republish/adapt the original page content as an article with the canonical link set to the original.' : ''}
 ${(comp.rules || []).length ? `Community rules (must follow):\n${comp.rules.map((r) => `- ${r}`).join('\n')}` : ''}

@@ -1,7 +1,7 @@
 import { Fragment, useMemo, useState } from 'react';
 import { api, useApi, go } from '../api.js';
 import { Button, Card, Badge, Empty, Tabs, Toggle, StatusBadge, ScoreBar, Spinner, Select, Input, Modal, Stat, timeAgo, fmt, pct, usd, cx, useAction, CHANNEL_LABEL, KIND_LABEL } from '../components/ui.jsx';
-import { ContentModal, ManualWriteModal, ScoreBreakdown, ActionItem } from '../components/work.jsx';
+import { ContentModal, ManualWriteModal, ScoreBreakdown, ActionItem, ValueCell } from '../components/work.jsx';
 import { LineChart, SERIES } from '../components/charts.jsx';
 
 // ------------------------------------------------------------------ overview / analysis
@@ -130,15 +130,17 @@ function OpportunitiesTab({ site }) {
         <Card pad={false}>
           <div className="overflow-x-auto scroll-thin">
             <table className="w-full text-sm">
-              <thead className="border-b border-zinc-100 text-left text-xs text-zinc-500"><tr>{['Score', 'Channel', 'Opportunity', 'Risk', 'Status', ''].map((h) => <th key={h} className="px-4 py-2.5 font-medium">{h}</th>)}</tr></thead>
+              <thead className="border-b border-zinc-100 text-left text-xs text-zinc-500"><tr>{['Priority', 'Expected', 'Channel', 'Opportunity', 'Risk', 'Status', ''].map((h) => <th key={h} className="px-4 py-2.5 font-medium">{h}</th>)}</tr></thead>
               <tbody className="divide-y divide-zinc-100">
                 {data.map((o) => (
                   <Fragment key={o.id}>
                     <tr className="cursor-pointer hover:bg-zinc-50" onClick={() => setOpen(open === o.id ? null : o.id)}>
-                      <td className="px-4 py-3"><ScoreBar score={o.score} /></td>
+                      <td className="px-4 py-3"><ScoreBar score={Math.round(o.priority ?? o.score)} /></td>
+                      <td className="px-4 py-3"><ValueCell ev={o.expected_value} /></td>
                       <td className="whitespace-nowrap px-4 py-3"><div className="font-medium">{CHANNEL_LABEL[o.channel] || o.channel}</div><div className="text-xs text-zinc-500">{KIND_LABEL[o.kind] || o.kind}</div></td>
                       <td className="max-w-md px-4 py-3">
                         <div className="line-clamp-2 text-zinc-900">{o.title}</div>
+                        {o.details?.search_query && <div className="truncate text-xs text-[#0f7d23]" title="A Search Console query your site ranks for">Search: “{o.details.search_query.query}” · position {o.details.search_query.position}</div>}
                         <div className="truncate text-xs text-zinc-500">{o.target}{o.url && <> · <a className="text-[#1b64be] hover:underline" href={o.url} target="_blank" rel="noreferrer" onClick={(e) => e.stopPropagation()}>open ↗</a></>}</div>
                       </td>
                       <td className="px-4 py-3"><Badge tone={o.score_breakdown?.risk >= 0.6 ? 'red' : o.score_breakdown?.risk >= 0.35 ? 'amber' : 'green'}>{o.score_breakdown?.risk >= 0.6 ? 'High' : o.score_breakdown?.risk >= 0.35 ? 'Medium' : 'Low'}</Badge></td>
@@ -152,7 +154,7 @@ function OpportunitiesTab({ site }) {
                         {['dismissed', 'expired'].includes(o.status) && <Button size="sm" variant="ghost" onClick={() => setSt(o, 'new')}>Restore</Button>}
                       </td>
                     </tr>
-                    {open === o.id && <tr><td colSpan={6} className="bg-zinc-50/70 px-4 py-4"><ScoreBreakdown o={o} /></td></tr>}
+                    {open === o.id && <tr><td colSpan={7} className="bg-zinc-50/70 px-4 py-4"><ScoreBreakdown o={o} /></td></tr>}
                   </Fragment>
                 ))}
               </tbody>
@@ -244,6 +246,7 @@ function PerformanceTab({ site, reload: reloadSite }) {
           </div>
         )}
       </Card>
+      <SearchDemandCard site={site} onSaved={() => { reload(); reloadSite(); }} />
       <div className="grid gap-6 md:grid-cols-2">
         <Card><LineChart title="Search clicks per day (Search Console)" series={[{ name: 'Clicks', points: series('gsc', 'clicks') }]} caption="Search Console data lags 2–3 days." /></Card>
         <Card><LineChart title="Search impressions per day" series={[{ name: 'Impressions', points: series('gsc', 'impressions') }]} /></Card>
@@ -286,6 +289,59 @@ function PerformanceTab({ site, reload: reloadSite }) {
           )}
         </Card>
       </div>
+    </div>
+  );
+}
+
+const UNIT_LABEL = { money: 'value (revenue + key events × your value)', key_events: 'key events', sessions: 'sessions' };
+
+function SearchDemandCard({ site, onSaved }) {
+  const { data, reload } = useApi(`/sites/${site.id}/search-demand`);
+  const [busy, run] = useAction();
+  const [vpk, setVpk] = useState(null);
+  if (!data) return null;
+  const m = data.value_model;
+  const value = vpk ?? (m.value_per_key_event ?? '');
+  const save = () => run('v', () => api(`/sites/${site.id}`, { method: 'PATCH', body: { value_per_key_event: value === '' ? null : Number(value) } }).then(() => { setVpk(null); reload(); onSaved?.(); }), 'Saved — opportunities re-ranked');
+  return (
+    <div className="grid gap-6 lg:grid-cols-2">
+      <Card title="Search demand" subtitle="Queries you rank 4–20 for (28 days, non-branded). Discovery looks for threads asking exactly these." pad={false}>
+        {!data.connected ? <p className="p-5 text-sm text-zinc-500">Choose a Search Console property above, then Sync now.</p>
+          : !data.queries.length ? <p className="p-5 text-sm text-zinc-500">{data.rows ? `No striking-distance queries in ${fmt(data.rows)} synced rows.` : 'Not synced yet — click Sync now.'}</p> : (
+            <div className="overflow-x-auto scroll-thin">
+              <table className="w-full text-sm">
+                <thead className="border-b border-zinc-100 text-left text-xs text-zinc-500"><tr>{['Query', 'Position', 'Impressions', 'Clicks', 'Headroom'].map((h) => <th key={h} className="px-3 py-2 font-medium">{h}</th>)}</tr></thead>
+                <tbody className="divide-y divide-zinc-100">
+                  {data.queries.map((r) => (
+                    <tr key={r.query}>
+                      <td className="max-w-xs px-3 py-2"><div className="truncate">{r.query}</div><div className="truncate text-[11px] text-zinc-500">{r.page}</div></td>
+                      <td className="tnum px-3 py-2">{r.position}</td>
+                      <td className="tnum px-3 py-2">{fmt(r.impressions)}</td>
+                      <td className="tnum px-3 py-2">{fmt(r.clicks)}</td>
+                      <td className="tnum px-3 py-2" title="Extra clicks a top-3 position would bring at a 10% click-through rate (a ranking aid, not a forecast)">{fmt(r.headroom)}</td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          )}
+        {data.synced_at && <p className="border-t border-zinc-100 px-4 py-2 text-[11px] text-zinc-500">Synced {timeAgo(data.synced_at)} · data to {data.end_date}</p>}
+      </Card>
+      <Card title="How opportunities are valued" subtitle="Ranking uses expected value per hour of your time, in the best unit this site measures">
+        <dl className="grid grid-cols-2 gap-y-1.5 text-sm">
+          <dt className="text-zinc-600">Unit</dt><dd className="text-right">{UNIT_LABEL[m.unit]}</dd>
+          <dt className="text-zinc-600">GA4 data</dt><dd className="text-right">{m.ga4 ? 'Connected' : 'Not connected — estimates only'}</dd>
+          <dt className="text-zinc-600">Key events per session</dt><dd className="tnum text-right">{m.ga4 ? `${(m.conversion_rate * 100).toFixed(2)}%` : '2% (assumed)'}</dd>
+          <dt className="text-zinc-600">Revenue per session</dt><dd className="tnum text-right">{m.ga4 ? m.revenue_per_session.toFixed(2) : '—'}</dd>
+        </dl>
+        <div className="mt-4 flex items-end gap-2">
+          <label className="flex-1 text-sm"><span className="mb-1 block text-xs font-medium text-zinc-700">Value of one key event (your currency; optional)</span>
+            <Input type="number" min="0" step="0.01" value={value} placeholder="e.g. 25" onChange={(e) => setVpk(e.target.value)} />
+          </label>
+          <Button loading={busy === 'v'} disabled={vpk === null} onClick={save}>Save</Button>
+        </div>
+        <p className="mt-2 text-[11px] text-zinc-500">Set this if a sign-up or lead is worth money to you but GA4 records no revenue for it. Measured channel results replace the starting estimates as posts mature (14 days).</p>
+      </Card>
     </div>
   );
 }
