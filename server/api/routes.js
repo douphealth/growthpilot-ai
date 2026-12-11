@@ -255,7 +255,8 @@ export function apiRouter() {
   r.post('/opportunities/:id/generate', h((req) => {
     const o = q.get('SELECT * FROM opportunities WHERE id = ?', id(req));
     if (!o) throw bad('Opportunity not found', 404);
-    if (!llmAvailable()) throw bad('AI writing needs Anthropic — connect it on the Integrations page, or use Write to write this yourself');
+    // Formats with nothing to write (an IndexNow ping) never need a model.
+    if (!specFor(o.channel, o.kind)?.noGeneration && !llmAvailable()) throw bad('AI writing needs Anthropic — connect it on the Integrations page, or use Write to write this yourself');
     return enqueue('generate_content', { opportunityId: o.id }, { dedupeKey: `gen:${o.id}`, siteId: o.site_id, priority: 10, maxAttempts: 2 });
   }));
 
