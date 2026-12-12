@@ -55,7 +55,7 @@ export const google = {
   },
   async api(integ, url, opts = {}) {
     const token = await this.accessToken(integ);
-    return (await http(url, { ...opts, headers: { ...(opts.headers || {}), authorization: `Bearer ${token}` }, retries: opts.retries ?? 2, timeoutMs: 60000 })).json();
+    return (await http(url, { ...opts, headers: { ...(opts.headers || {}), authorization: `Bearer ${token}` }, retries: opts.retries ?? 2, timeoutMs: 60000, signal: opts.signal })).json();
   },
   async test(cfg, integ) {
     if (!cfg.refreshToken) return 'Credentials saved. Click "Connect Google account" to authorize read-only access.';
@@ -78,10 +78,10 @@ export const google = {
     }
     return out;
   },
-  async gscQuery(integ, siteUrl, body) {
-    return this.api(integ, `https://www.googleapis.com/webmasters/v3/sites/${encodeURIComponent(siteUrl)}/searchAnalytics/query`, { method: 'POST', json: body });
+  async gscQuery(integ, siteUrl, body, signal) {
+    return this.api(integ, `https://www.googleapis.com/webmasters/v3/sites/${encodeURIComponent(siteUrl)}/searchAnalytics/query`, { method: 'POST', json: body, signal });
   },
-  async ga4Report(integ, property, body) {
-    return this.api(integ, `https://analyticsdata.googleapis.com/v1beta/${property}:runReport`, { method: 'POST', json: body });
+  async ga4Report(integ, property, body, signal) {
+    return this.api(integ, `https://analyticsdata.googleapis.com/v1beta/${property}:runReport`, { method: 'POST', json: body, signal });
   },
 };

@@ -326,6 +326,14 @@ const MIGRATIONS = [
   `
   ALTER TABLE channel_stats ADD COLUMN referral_sessions REAL NOT NULL DEFAULT 0;
   `,
+  // v6 — discovery confirmation and scoring tracked apart from edits, so scoring never
+  // makes a stale opportunity look freshly confirmed
+  `
+  ALTER TABLE opportunities ADD COLUMN confirmed_at TEXT;
+  ALTER TABLE opportunities ADD COLUMN scored_at TEXT;
+  UPDATE opportunities SET confirmed_at = updated_at;
+  ALTER TABLE channel_stats ADD COLUMN probation INTEGER NOT NULL DEFAULT 0;
+  `,
 ];
 
 let db;

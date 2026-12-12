@@ -27,14 +27,15 @@ const hasHistory = (siteId, source) => Boolean(q.get('SELECT 1 FROM metrics WHER
  * Throws when the report has more rows than `maxRows`: a partial import would replace
  * complete data with a truncated window, so nothing is stored instead.
  */
-export async function ga4AllRows(g, integ, property, body, { pageSize = 10000, maxRows = 200000 } = {}) {
+export async function ga4AllRows(g, integ, property, body, { pageSize = 10000, maxRows = 200000, signal } = {}) {
   const rows = [];
-  let total = 0;
+  let total = null;
   for (let offset = 0; ; offset += pageSize) {
-    const res = await g.ga4Report(integ, property, { ...body, limit: pageSize, offset });
+    const res = await g.ga4Report(integ, property, { ...body, limit: pageSize, offset }, signal);
     total = res.rowCount ?? total;
     rows.push(...(res.rows || []));
-    if (!res.rows?.length || rows.length >= total) break;
+    // Without a rowCount, only a short page proves the report is complete.
+    if (!res.rows?.length || (total !== null ? rows.length >= total : res.rows.length < pageSize)) break;
     if (rows.length >= maxRows) throw new Error(`GA4 report has ${total} rows, more than the ${maxRows} one sync reads; the previous data was kept`);
   }
   return rows;
@@ -45,7 +46,7 @@ export async function ga4AllRows(g, integ, property, body, { pageSize = 10000, m
  * page). Only finalised days are stored: the most recent 2-3 days are still incomplete and would
  * make every week-over-week comparison look like a drop.
  */
-export async function syncGsc(siteId) {
+export async function syncGsc(siteId, { signal } = {}) {
   const site = q.get('SELECT * FROM sites WHERE id = ?', siteId);
   const integ = loadIntegration('google');
   if (!integ?.config?.refreshToken) return { skipped: 'google not connected' };
@@ -53,8 +54,10 @@ export async function syncGsc(siteId) {
   const g = CONNECTORS.google;
   const days = hasHistory(siteId, 'gsc') ? 30 : BACKFILL_DAYS;
   const body = { startDate: day(days), endDate: day(1), dimensions: ['date'], rowLimit: 1000, dataState: 'final' };
-  const total = await g.gscQuery(integ, site.gsc_property, body);
-  const page = await g.gscQuery(integ, site.gsc_property, { ...body, dimensionFilterGroups: [{ filters: [{ dimension: 'page', operator: 'equals', expression: site.url }] }] });
+  const total = await g.gscQuery(integ, site.gsc_property, body, signal);
+  const page = await g.gscQuery(integ, site.gsc_property, { ...body, dimensionFilterGroups: [{ filters: [{ dimension: 'page', operator: 'equals', expression: site.url }] }] }, signal);
+  // A cancelled or timed-out job must not write after it has given up its claim.
+  signal?.throwIfAborted();
   tx(() => {
     for (const r of total.rows || []) {
       putMetric(siteId, 'gsc', 'clicks', r.keys[0], r.clicks);
@@ -67,13 +70,13 @@ export async function syncGsc(siteId) {
       putMetric(siteId, 'gsc', 'impressions', r.keys[0], r.impressions, 'page');
     }
   });
-  const queries = await syncSearchQueries(siteId, integ, site.gsc_property);
+  const queries = await syncSearchQueries(siteId, integ, site.gsc_property, { signal });
   logger('monitor', { siteId }).info(`Search Console synced: ${(total.rows || []).length} days, ${queries} query/page rows`);
   return { days: (total.rows || []).length, queries, backfill: days === BACKFILL_DAYS };
 }
 
 /** GA4: site totals, referral sources, and sessions/key events/revenue attributed to GrowthPilot UTM links. */
-export async function syncGa4(siteId) {
+export async function syncGa4(siteId, { signal } = {}) {
   const site = q.get('SELECT * FROM sites WHERE id = ?', siteId);
   const integ = loadIntegration('google');
   if (!integ?.config?.refreshToken) return { skipped: 'google not connected' };
@@ -85,12 +88,12 @@ export async function syncGa4(siteId) {
   // A GA4 property can be shared by several sites: count only this site's hostname.
   const host = { filter: { fieldName: 'hostName', inListFilter: { values: [site.domain, `www.${site.domain}`] } } };
   const filter = (...f) => ({ andGroup: { expressions: [host, ...f] } });
-  const totals = await ga4AllRows(g, integ, site.ga4_property, { dateRanges, dimensions: [{ name: 'date' }], metrics, dimensionFilter: host });
+  const totals = await ga4AllRows(g, integ, site.ga4_property, { dateRanges, dimensions: [{ name: 'date' }], metrics, dimensionFilter: host }, { signal });
   const campaignAll = await ga4AllRows(g, integ, site.ga4_property, {
     dateRanges, metrics,
     dimensions: [{ name: 'date' }, { name: 'sessionSource' }, { name: 'sessionManualAdContent' }],
     dimensionFilter: filter({ filter: { fieldName: 'sessionCampaignName', stringFilter: { matchType: 'EXACT', value: 'growthpilot' } } }),
-  });
+  }, { signal });
   // utm_content is opp<ID>; IDs are global, so only this site's opportunities are its results.
   const ownOpps = new Set(q.all('SELECT id FROM opportunities WHERE site_id = ?', siteId).map((r) => `opp${r.id}`));
   const campaign = { rows: campaignAll.filter((r) => ownOpps.has(r.dimensionValues[2]?.value)) };
@@ -102,7 +105,8 @@ export async function syncGa4(siteId) {
       { filter: { fieldName: 'sessionMedium', stringFilter: { matchType: 'EXACT', value: 'referral' } } },
       { notExpression: { filter: { fieldName: 'sessionCampaignName', stringFilter: { matchType: 'EXACT', value: 'growthpilot' } } } },
     ),
-  }) };
+  }, { signal }) };
+  signal?.throwIfAborted();
   const ymd = (s) => `${s.slice(0, 4)}-${s.slice(4, 6)}-${s.slice(6, 8)}`;
   const val = (r, i) => Number(r.metricValues[i]?.value || 0);
   tx(() => {

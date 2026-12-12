@@ -19,7 +19,7 @@ export function enqueue(type, payload = {}, { runAt = Date.now(), dedupeKey = nu
       type, payload, 'queued', priority, iso(typeof runAt === 'number' ? runAt : Date.parse(runAt)), maxAttempts, dedupeKey, siteId ?? payload.siteId ?? null, now(),
     );
     const id = Number(r.lastInsertRowid);
-    emit('job', { id, type, status: 'queued' });
+    emit('job', { id, type, siteId: siteId ?? payload.siteId ?? null, status: 'queued' });
     return { id, deduped: false };
   } catch (err) {
     if (dedupeKey && /UNIQUE/.test(err.message)) {
@@ -59,7 +59,7 @@ export function claim(workerId) {
 const FENCE = `AND status = 'running' AND locked_by IS ?`;
 const held = (r, job) => {
   if (r.changes) return true;
-  emit('job', { id: job.id, type: job.type, status: 'fenced' });
+  emit('job', { id: job.id, type: job.type, siteId: job.site_id ?? null, status: 'fenced' });
   return false;
 };
 
@@ -67,7 +67,7 @@ const held = (r, job) => {
 export function complete(job, result = null) {
   const r = q.run(`UPDATE jobs SET status = 'done', result = ?, finished_at = ?, locked_by = NULL, last_error = NULL WHERE id = ? ${FENCE}`, result, now(), job.id, job.locked_by ?? null);
   if (!held(r, job)) return false;
-  emit('job', { id: job.id, type: job.type, status: 'done' });
+  emit('job', { id: job.id, type: job.type, siteId: job.site_id ?? null, status: 'done' });
   return true;
 }
 
@@ -84,7 +84,7 @@ export function fail(job, err, { permanent = false } = {}) {
     r = q.run(`UPDATE jobs SET status = 'queued', last_error = ?, run_at = ?, locked_by = NULL WHERE id = ? ${FENCE}`, message, iso(Date.now() + wait), job.id, job.locked_by ?? null);
   }
   if (!held(r, job)) return dead;
-  emit('job', { id: job.id, type: job.type, status: dead ? 'dead' : 'retrying', error: message });
+  emit('job', { id: job.id, type: job.type, siteId: job.site_id ?? null, status: dead ? 'dead' : 'retrying', error: message });
   return dead;
 }
 
@@ -92,7 +92,7 @@ export function fail(job, err, { permanent = false } = {}) {
 export function defer(job, runAtMs, reason) {
   const r = q.run(`UPDATE jobs SET status = 'queued', run_at = ?, attempts = MAX(0, attempts - 1), locked_by = NULL, last_error = ? WHERE id = ? ${FENCE}`, iso(runAtMs), reason || null, job.id, job.locked_by ?? null);
   if (!held(r, job)) return;
-  emit('job', { id: job.id, type: job.type, status: 'deferred', reason });
+  emit('job', { id: job.id, type: job.type, siteId: job.site_id ?? null, status: 'deferred', reason });
 }
 
 export function cancelJob(id) {
@@ -103,7 +103,7 @@ export function cancelJob(id) {
 export function cancelClaimed(job, reason) {
   const r = q.run(`UPDATE jobs SET status = 'cancelled', finished_at = ?, locked_by = NULL, last_error = ? WHERE id = ? ${FENCE}`, now(), reason, job.id, job.locked_by ?? null);
   if (!held(r, job)) return;
-  emit('job', { id: job.id, type: job.type, status: 'cancelled' });
+  emit('job', { id: job.id, type: job.type, siteId: job.site_id ?? null, status: 'cancelled' });
 }
 
 export function retryJob(id) {

@@ -5,6 +5,7 @@ import { extractKeywords, domainOf, normalizeUrl } from '../lib/text.js';
 import { http } from '../lib/http.js';
 import { generateStructured, llmAvailable, BudgetExceededError } from '../llm/index.js';
 import { logger } from '../lib/log.js';
+import { sha256 } from '../lib/crypto.js';
 
 export const SITE_TYPES = ['saas', 'tool', 'app', 'open_source', 'article', 'blog', 'ecommerce', 'docs', 'newsletter', 'community', 'service', 'other'];
 
@@ -100,6 +101,19 @@ export async function analyzeSite(siteId, { signal } = {}) {
     const page = await fetchPage(site.url, { signal });
     if (!/html|xml/i.test(page.contentType) && page.contentType) throw Object.assign(new Error(`URL did not return HTML (${page.contentType})`), { permanent: true });
     const ex = extractPage(page.html, page.url);
+    // Unchanged page: reuse the previous analysis instead of paying for the same AI call (and
+    // competitor checks) again. A heuristic analysis is redone once an AI provider is available.
+    const contentHash = sha256(JSON.stringify([ex.title, ex.description, ex.headings, ex.text])).slice(0, 32);
+    const prev = latestAnalysis(siteId);
+    if (prev && prev.page?.content_hash === contentHash && (prev.method !== 'heuristic' || !llmAvailable())) {
+      tx(() => {
+        const ts = now();
+        q.run('INSERT INTO analyses (site_id, method, data, page, created_at) VALUES (?, ?, ?, ?, ?)', siteId, prev.method, prev.data, { ...prev.page, reused_from: prev.id }, ts);
+        q.run(`UPDATE sites SET status = 'ready', last_error = NULL, updated_at = ? WHERE id = ?`, ts, siteId);
+      });
+      log.info('Page unchanged since the last analysis; reused it (no AI call)');
+      return { method: prev.method, keywords: (prev.data.keywords || []).length, reused: true };
+    }
     if (ex.wordCount < 40) log.warn('Very little text extracted — the page may render client-side; analysis quality will be limited', { words: ex.wordCount });
 
     let data = heuristicAnalysis(ex, site);
@@ -136,7 +150,7 @@ export async function analyzeSite(siteId, { signal } = {}) {
 
     const pageSnapshot = {
       url: page.url, title: ex.title, description: ex.description, headings: ex.headings, h1: ex.h1, signals: ex.signals,
-      wordCount: ex.wordCount, jsonLd: ex.jsonLd, ogImage: ex.ogImage, canonical: ex.canonical, links: ex.links, text: ex.text.slice(0, 20000),
+      wordCount: ex.wordCount, content_hash: contentHash, jsonLd: ex.jsonLd, ogImage: ex.ogImage, canonical: ex.canonical, links: ex.links, text: ex.text.slice(0, 20000),
     };
 
     tx(() => {

@@ -4,6 +4,7 @@ import { getJson } from '../lib/http.js';
 import { domainOf, truncate, daysSince } from '../lib/text.js';
 import { loadIntegration } from '../integrations.js';
 import { CONNECTORS } from '../connectors/index.js';
+import { logger } from '../lib/log.js';
 
 /**
  * Search demand from Search Console. Queries where the site already ranks on page one or two
@@ -22,16 +23,19 @@ export const MAX_DEMAND_QUERIES = 5;
 const day = (offset) => new Date(Date.now() - offset * 86400_000).toISOString().slice(0, 10);
 
 /** Replaces the site's query × page rows with the last 28 days from Search Console. */
-export async function syncSearchQueries(siteId, integ, gscProperty) {
+export async function syncSearchQueries(siteId, integ, gscProperty, { signal } = {}) {
   const startDate = day(28);
   const endDate = day(1);
   const rows = [];
   // Page through up to 25,000 rows (Search Console returns at most 25,000 per request).
   for (let startRow = 0; startRow < 25000; startRow += 5000) {
-    const res = await CONNECTORS.google.gscQuery(integ, gscProperty, { startDate, endDate, dimensions: ['query', 'page'], rowLimit: 5000, startRow, dataState: 'final' });
+    const res = await CONNECTORS.google.gscQuery(integ, gscProperty, { startDate, endDate, dimensions: ['query', 'page'], rowLimit: 5000, startRow, dataState: 'final' }, signal);
     rows.push(...(res.rows || []));
     if ((res.rows || []).length < 5000) break;
   }
+  signal?.throwIfAborted();
+  // Search Console sorts by clicks, so a capped read keeps the most-clicked rows; it is logged.
+  if (rows.length >= 25000) logger('demand', { siteId }).warn('Search Console has more than 25,000 query/page rows; the 25,000 with most clicks were kept');
   const ts = now();
   tx(() => {
     q.run('DELETE FROM search_queries WHERE site_id = ?', siteId);

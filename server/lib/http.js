@@ -1,6 +1,7 @@
 import dns from 'node:dns/promises';
 import net from 'node:net';
 import { config } from '../config.js';
+import { runtime } from './runtime.js';
 
 export class HttpError extends Error {
   constructor(message, { status = 0, body = '', retryAfterMs = 0, url = '', network = false, circuit = false } = {}) {
@@ -86,6 +87,38 @@ export async function assertPublicUrl(rawUrl) {
     throw new HttpError(`Refusing to fetch private or unresolvable address: ${u.hostname}`, { url: rawUrl });
   }
   return u;
+}
+
+/**
+ * Node only: a fetch whose connection is made to an address validated at connect time.
+ * assertPublicUrl checks DNS before the request, but a hostname can re-resolve to a private
+ * address a moment later (DNS rebinding); here the socket only ever opens to an address that
+ * passed the check. (Cloudflare Workers cannot reach private networks, so they use fetch.)
+ */
+export async function fetchPinned(url, { method = 'GET', headers = {}, body, signal } = {}) {
+  const u = new URL(url);
+  const mod = process.getBuiltinModule(u.protocol === 'https:' ? 'node:https' : 'node:http');
+  const { Readable } = process.getBuiltinModule('node:stream');
+  const lookup = (hostname, opts, cb) => {
+    dns.lookup(hostname, { all: true }).then((addrs) => {
+      if (!addrs.length || addrs.some((a) => isPrivateIp(a.address))) {
+        return cb(Object.assign(new Error(`${hostname} resolves to a private address`), { code: 'EPRIVATE' }));
+      }
+      return opts?.all ? cb(null, addrs) : cb(null, addrs[0].address, addrs[0].family);
+    }, cb);
+  };
+  return new Promise((resolve, reject) => {
+    // Compressed bodies are not decoded here, so ask for none.
+    const req = mod.request(u, { method, headers: { ...headers, 'accept-encoding': 'identity' }, lookup, signal }, (res) => {
+      const h = new Headers();
+      for (const [k, v] of Object.entries(res.headers)) for (const x of [].concat(v)) h.append(k, x);
+      const empty = method === 'HEAD' || [204, 205, 304].includes(res.statusCode);
+      if (empty) res.resume();
+      resolve(new Response(empty ? null : Readable.toWeb(res), { status: res.statusCode, statusText: res.statusMessage, headers: h }));
+    });
+    req.on('error', reject);
+    req.end(body);
+  });
 }
 
 async function readCapped(res, maxBytes) {
@@ -178,7 +211,10 @@ export async function http(url, opts = {}) {
         await politeness(new URL(current).host);
         const sig = signal ? AbortSignal.any([signal, AbortSignal.timeout(timeoutMs)]) : AbortSignal.timeout(timeoutMs);
         try {
-          res = await fetch(current, { method, headers: h, body: payload, signal: sig, redirect: publicOnly ? 'manual' : 'follow' });
+          const pinned = publicOnly && !config.allowPrivateFetch && runtime.kind === 'node';
+          res = pinned
+            ? await fetchPinned(current, { method, headers: h, body: payload, signal: sig })
+            : await fetch(current, { method, headers: h, body: payload, signal: sig, redirect: publicOnly ? 'manual' : 'follow' });
         } catch (err) {
           if (signal?.aborted) throw err;
           // Name the real cause (TLS, DNS, reset, timeout…): "Error" alone is undiagnosable.

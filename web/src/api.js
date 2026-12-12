@@ -1,8 +1,9 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 
-export async function api(path, { method = 'GET', body } = {}) {
+export async function api(path, { method = 'GET', body, signal } = {}) {
   const res = await fetch(`/api${path}`, {
     method,
+    signal,
     headers: { 'content-type': 'application/json', 'x-gp-csrf': '1' },
     body: body !== undefined ? JSON.stringify(body) : undefined,
     credentials: 'same-origin',
@@ -40,13 +41,16 @@ export function disconnectEvents() {
 }
 
 /** Subscribe to live events; the callback is debounced so bursts cause one refresh. */
-export function useLive(types, cb, delay = 600) {
+export function useLive(types, cb, delay = 600, accept = null) {
+  const acceptRef = useRef(accept);
+  acceptRef.current = accept;
   const ref = useRef(cb);
   ref.current = cb;
   useEffect(() => {
     let t;
     const l = (type, payload) => {
       if (types && !types.includes(type)) return;
+      if (acceptRef.current && !acceptRef.current(type, payload)) return;
       clearTimeout(t);
       t = setTimeout(() => ref.current(type, payload), delay);
     };
@@ -61,12 +65,21 @@ export function useLive(types, cb, delay = 600) {
 /** Fetches `path`, refetches when deps change or when matching live events arrive. */
 export function useApi(path, { live = ['job', 'action', 'site'], deps = [] } = {}) {
   const [state, setState] = useState({ data: null, error: null, loading: true });
+  // Only the newest request may set state: an earlier, slower response (say, for the previous
+  // filter) is aborted and, if it still lands, ignored.
+  const seq = useRef(0);
+  const inflight = useRef(null);
   const reload = useCallback(async () => {
     if (!path) return;
+    const mine = ++seq.current;
+    inflight.current?.abort();
+    const ac = new AbortController();
+    inflight.current = ac;
     try {
-      const data = await api(path);
-      setState({ data, error: null, loading: false });
+      const data = await api(path, { signal: ac.signal });
+      if (mine === seq.current) setState({ data, error: null, loading: false });
     } catch (error) {
+      if (mine !== seq.current || error.name === 'AbortError') return;
       setState((s) => ({ ...s, error, loading: false }));
     }
   }, [path, ...deps]);
@@ -74,7 +87,13 @@ export function useApi(path, { live = ['job', 'action', 'site'], deps = [] } = {
     setState((s) => ({ ...s, loading: true }));
     reload();
   }, [reload]);
-  useLive(live, reload);
+  useEffect(() => () => inflight.current?.abort(), []);
+  // Site pages refresh only for events about their own site (or events that name no site).
+  const scope = /^\/sites\/(\d+)/.exec(path || '')?.[1];
+  useLive(live, reload, 600, scope ? (type, p) => {
+    const sid = type === 'site' ? p?.id : p?.siteId;
+    return sid == null || String(sid) === scope;
+  } : null);
   return { ...state, reload };
 }
 

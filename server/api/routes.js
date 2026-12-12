@@ -33,6 +33,15 @@ const h = (fn) => async (req, res) => {
   }
 };
 const bad = (msg, status = 400) => Object.assign(new Error(msg), { status });
+// Opaque keyset cursors: [rank, score, id] of the last row returned.
+const encodeCursor = (k) => Buffer.from(JSON.stringify(k)).toString('base64url');
+const decodeCursor = (c) => {
+  try {
+    const k = JSON.parse(Buffer.from(String(c), 'base64url').toString());
+    if (Array.isArray(k) && k.length === 3 && k.every((v) => Number.isFinite(v))) return k;
+  } catch { /* fall through */ }
+  throw bad('Invalid cursor');
+};
 const id = (req, k = 'id') => {
   const n = Number(req.params[k]);
   if (!Number.isInteger(n) || n <= 0) throw bad('Invalid id');
@@ -252,9 +261,33 @@ export function apiRouter() {
   // ---------- opportunities
   r.get('/sites/:id/opportunities', h((req) => {
     const site = mustSite(id(req));
-    const status = req.query.status ? String(req.query.status).split(',') : null;
-    const rows = q.all('SELECT * FROM opportunities WHERE site_id = ? ORDER BY COALESCE(priority, score) DESC, score DESC, id DESC LIMIT 500', site.id);
-    return rows.filter((o) => !status || status.includes(o.status)).filter((o) => !req.query.channel || o.channel === req.query.channel).map(oppOut);
+    // Filters run in SQL before the limit, so a filtered view is never emptied by rows it hides.
+    // ?limit= turns on keyset pagination: { items, next_cursor, total }.
+    const status = req.query.status ? String(req.query.status).split(',').slice(0, 10) : null;
+    const where = ['site_id = ?'];
+    const params = [site.id];
+    if (status) { where.push(`status IN (${status.map(() => '?').join(',')})`); params.push(...status); }
+    if (req.query.channel) { where.push('channel = ?'); params.push(String(req.query.channel)); }
+    const paged = req.query.limit !== undefined || req.query.cursor !== undefined;
+    const limit = paged ? Math.min(200, Math.max(1, Number(req.query.limit) || 50)) : 500;
+    const base = where.join(' AND ');
+    const keyed = [...where];
+    const keyParams = [...params];
+    if (req.query.cursor) {
+      const c = decodeCursor(req.query.cursor);
+      keyed.push('(COALESCE(priority, score), score, id) < (?, ?, ?)');
+      keyParams.push(c[0], c[1], c[2]);
+    }
+    const rows = q.all(`SELECT * FROM opportunities WHERE ${keyed.join(' AND ')} ORDER BY COALESCE(priority, score) DESC, score DESC, id DESC LIMIT ?`, ...keyParams, limit + 1);
+    const more = rows.length > limit;
+    const items = rows.slice(0, limit).map(oppOut);
+    if (!paged) return items;
+    const last = rows[limit - 1];
+    return {
+      items,
+      next_cursor: more ? encodeCursor([last.priority ?? last.score, last.score, last.id]) : null,
+      total: q.get(`SELECT COUNT(*) AS n FROM opportunities WHERE ${base}`, ...params).n,
+    };
   }));
   r.patch('/opportunities/:id', h((req) => {
     const oid = id(req);

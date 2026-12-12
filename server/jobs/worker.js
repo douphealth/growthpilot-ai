@@ -56,7 +56,7 @@ export const HANDLERS = {
     if (step === 'gsc' || step === 'ga4') optimizeSite(siteId);
     return r;
   },
-  sync_analytics: async ({ siteId }) => ({ gsc: await syncGsc(siteId), ga4: await syncGa4(siteId), optimize: optimizeSite(siteId) }),
+  sync_analytics: async ({ siteId }, { signal } = {}) => ({ gsc: await syncGsc(siteId, { signal }), ga4: await syncGa4(siteId, { signal }), optimize: optimizeSite(siteId) }),
   visibility_run: ({ siteId, promptIds }, ctx) => runVisibility(siteId, { ...ctx, promptIds }),
   optimize: ({ siteId }) => optimizeSite(siteId),
   autopilot_cycle: ({ siteId }, ctx) => runCycle(siteId, ctx),
