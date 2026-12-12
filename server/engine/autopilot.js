@@ -14,6 +14,8 @@ import { BudgetExceededError, LlmUnavailableError } from '../llm/index.js';
 import { NeedsWriterError } from './drafts.js';
 import { rulesHold } from './policy.js';
 import { MATURITY_DAYS } from './value.js';
+import { actionLane, connectionLookup } from './planning.js';
+import { opportunityExpiryReason } from './discover.js';
 
 const today = () => new Date().toISOString().slice(0, 10);
 
@@ -84,7 +86,7 @@ export function eligibleCandidates(siteId, s = getSettings().autopilot) {
        ORDER BY COALESCE(priority, score) DESC, score DESC, id DESC LIMIT 200 OFFSET ?`,
       siteId, s.min_score, JSON.stringify(pausedList), JSON.stringify(cooledList), offset,
     );
-    candidates.push(...page.filter((o) => !rulesHold(o)).slice(0, 200 - candidates.length));
+    candidates.push(...page.filter((o) => !rulesHold(o) && !opportunityExpiryReason(o)).slice(0, 200 - candidates.length));
     if (page.length < 200) break;
   }
   return { candidates, cooldownSince };
@@ -109,14 +111,20 @@ export async function runCycle(siteId, { signal } = {}) {
     await analyzeSite(siteId, { signal });
     analysis = latestAnalysis(siteId);
   }
+  signal?.throwIfAborted();
+  if (isKilled()) throw new HaltedError();
   const disc = await discover(siteId, { signal });
+  signal?.throwIfAborted();
+  if (isKilled()) throw new HaltedError();
   scoreSite(siteId);
 
   const { candidates } = eligibleCandidates(siteId, s);
 
   const pendingApprovals = q.get(`SELECT COUNT(*) AS n FROM actions WHERE site_id = ? AND status = 'pending_approval'`, siteId).n;
   const pendingManual = q.get(`SELECT COUNT(*) AS n FROM actions WHERE site_id = ? AND status = 'manual_todo'`, siteId).n;
-  const executable = candidates.filter((o) => EXECUTABLE[`${o.channel}:${o.kind}`] && loadIntegration(EXECUTABLE[`${o.channel}:${o.kind}`]));
+  const policy = getSettings();
+  const connected = connectionLookup();
+  const executable = candidates.filter((o) => actionLane(o, policy, connected) === 'exec');
   const manual = candidates.filter((o) => !executable.includes(o));
   const selected = [...executable.slice(0, s.max_actions_per_cycle), ...manual.slice(0, s.max_manual_tasks_per_cycle)];
   // Room left under the caps; checked before each draft so the caps are never exceeded.
@@ -126,6 +134,7 @@ export async function runCycle(siteId, { signal } = {}) {
   const usedTargets = new Set();
   let created = 0;
   let generationStopped = null;
+  let budgetStopped = false;
   let awaitingWriter = 0;
   const stillOn = () => q.get('SELECT autopilot FROM sites WHERE id = ?', siteId)?.autopilot === 1;
   for (const o of selected) {
@@ -138,8 +147,15 @@ export async function runCycle(siteId, { signal } = {}) {
     usedTargets.add(o.target);
     try {
       const contentId = await generateContent(o.id, { signal, createdBy: 'autopilot' });
+      signal?.throwIfAborted();
+      if (isKilled()) throw new HaltedError();
+      if (!stillOn()) break;
       const c = q.get('SELECT status FROM contents WHERE id = ?', contentId);
       if (c.status === 'blocked') continue;
+      // Account configuration may change while a draft is being generated. Recheck the
+      // actual lane and its remaining capacity before creating the action.
+      const actualLane = actionLane(o, getSettings(), connectionLookup());
+      if (actualLane !== lane || room[actualLane] <= 0) continue;
       const actionId = createAction(contentId, { createdBy: 'autopilot', cooldownDays });
       const st = q.get('SELECT status FROM actions WHERE id = ?', actionId)?.status;
       if (st === 'pending_approval' || st === 'manual_todo') room[lane]--;
@@ -157,14 +173,18 @@ export async function runCycle(siteId, { signal } = {}) {
       }
       if (err instanceof BudgetExceededError || err instanceof LlmUnavailableError) {
         generationStopped = err.message;
+        budgetStopped = err instanceof BudgetExceededError;
         log.warn(`Content generation stopped: ${err.message}`);
         break;
       }
-      if (signal?.aborted) throw err;
+      if (signal?.aborted || err instanceof HaltedError) throw err;
       log.warn(`Could not prepare opportunity #${o.id}: ${err.message}`);
     }
   }
 
+  signal?.throwIfAborted();
+  if (isKilled()) throw new HaltedError();
+  if (!stillOn()) return { skipped: 'autopilot turned off or site deleted during cycle' };
   scheduleMonitors(siteId);
   optimizeSite(siteId);
 
@@ -194,7 +214,14 @@ export async function runCycle(siteId, { signal } = {}) {
   } else {
     state.paused_reason = null;
   }
-  const next = new Date(Date.now() + intervalH * 3600_000).toISOString();
+  // Preserve the monitor marker written by scheduleMonitors, rather than overwriting it
+  // with the pre-cycle snapshot. Resume budget-blocked generation in the next UTC window.
+  const monitorDate = parseJson(current.autopilot_state, {}).last_monitor_date;
+  if (monitorDate) state.last_monitor_date = monitorDate;
+  const normalNext = Date.now() + intervalH * 3600_000;
+  const budgetNext = new Date();
+  budgetNext.setUTCHours(24, 5, 0, 0);
+  const next = new Date(budgetStopped ? budgetNext.getTime() : normalNext).toISOString();
   saveState(siteId, state, { autopilot, next_cycle_at: autopilot ? next : null, last_cycle_at: now() });
   if (!autopilot && current.autopilot === 1) log.warn(`Autopilot paused: ${state.paused_reason}`);
   log.info(`Cycle done: ${disc.inserted} new opportunities, ${qualified} qualified, ${created} actions prepared; next in ${intervalH}h`);

@@ -16,6 +16,7 @@ import { clamp01 } from '../lib/text.js';
 // "no traffic" means anything (GA4 lags ~1-2 days; referral traffic builds over weeks).
 export const WINDOW_DAYS = 90;
 export const MATURITY_DAYS = 14;
+export const VALUE_DATA_MAX_AGE_DAYS = 4;
 
 /** Prior: sessions one live publication of each kind brings over the window. Assumptions, labelled as such. */
 export const PRIOR_SESSIONS = {
@@ -43,17 +44,18 @@ export function loadValueModel(siteId) {
   const since = new Date(Date.now() - WINDOW_DAYS * 86400_000).toISOString().slice(0, 10);
   const tot = q.get(
     `SELECT SUM(CASE WHEN metric = 'sessions' THEN value END) AS sessions, SUM(CASE WHEN metric = 'key_events' THEN value END) AS key_events,
-            SUM(CASE WHEN metric = 'revenue' THEN value END) AS revenue, COUNT(*) AS n
+            SUM(CASE WHEN metric = 'revenue' THEN value END) AS revenue, COUNT(*) AS n, MAX(CASE WHEN metric = 'sessions' THEN date END) AS latest
      FROM metrics WHERE site_id = ? AND source = 'ga4' AND dim = '' AND date >= ?`, siteId, since,
   ) || {};
-  const ga4 = Boolean(site.ga4_property) && tot.n > 0;
+  const cutoff = new Date(Date.now() - VALUE_DATA_MAX_AGE_DAYS * 86400_000).toISOString().slice(0, 10);
+  const ga4 = Boolean(site.ga4_property) && tot.n > 0 && Boolean(tot.latest) && tot.latest >= cutoff;
   const sessions = tot.sessions || 0;
   const conv = ga4 && sessions > 0 ? (tot.key_events || 0) / sessions : DEFAULT_CONVERSION;
   const revPerSession = ga4 && sessions > 0 ? (tot.revenue || 0) / sessions : 0;
   const vpk = site.value_per_key_event > 0 ? site.value_per_key_event : 0;
   const unit = revPerSession > 0 || vpk > 0 ? 'money' : ga4 && conv > 0 ? 'key_events' : 'sessions';
   const channels = Object.fromEntries(q.all('SELECT * FROM channel_stats WHERE site_id = ?', siteId).map((r) => [r.channel, r]));
-  return { ga4, conv, revPerSession, vpk, unit, channels };
+  return { ga4, ga4_configured: Boolean(site.ga4_property), conv, revPerSession, vpk, unit, channels };
 }
 
 /**
@@ -106,7 +108,7 @@ export function expectedValue(o, factors, model, automated) {
     basis: exposure > 0 ? 'measured' : 'prior',
     evidence: exposure > 0
       ? `${o.channel}: ${observed} sessions measured vs ${r(expected, 0)} predicted (×${r(calibration)}) over ${r(exposure, 1)} matured posts`
-      : model.ga4 ? `No matured ${o.channel} posts yet — prior of ${base} sessions per ${kind}` : `GA4 not connected — prior of ${base} sessions per ${kind}`,
+      : model.ga4 ? `No matured ${o.channel} posts yet — prior of ${base} sessions per ${kind}` : `${model.ga4_configured ? 'GA4 data stale or unavailable' : 'GA4 not connected'} — prior of ${base} sessions per ${kind}`,
   };
 }
 

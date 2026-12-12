@@ -7,6 +7,8 @@ export const DEFAULT_SETTINGS = {
     provider: 'anthropic',
     model: 'claude-opus-5-5',
     effort: 'medium',
+    // Optional Anthropic purpose-specific routing. Empty means the configured default model.
+    routes: { analysis: '', content: '' },
     // USD per million tokens, used to meter spend against the daily budget.
     pricing: {
       'claude-opus-5-5': { input: 4, output: 20 },
@@ -122,6 +124,9 @@ export function updateSettings(patch) {
     if (!(v >= 0 && v <= 1)) throw new Error(`scoring.weights.${k} must be between 0 and 1`);
   }
   if (!['anthropic', 'openai_compatible'].includes(next.llm?.provider ?? 'anthropic')) throw new Error('llm.provider must be anthropic or openai_compatible');
+  if (!isObj(next.llm.routes) || Object.entries(next.llm.routes).some(([purpose, model]) => !['analysis', 'content'].includes(purpose) || typeof model !== 'string' || (model && !Object.hasOwn(next.llm.pricing, model)))) {
+    throw new Error('llm.routes must select a configured, priced model or the default for analysis/content');
+  }
   const sib = next.siblings || {};
   const ghName = /^[A-Za-z0-9_.-]{1,100}$/;
   if (!ghName.test(sib.owner || '') || !ghName.test(sib.branch || '') || !Array.isArray(sib.repos) || !sib.repos.every((r) => ghName.test(r)) || !(sib.indexnow_owner === '' || ghName.test(sib.indexnow_owner || ''))) {

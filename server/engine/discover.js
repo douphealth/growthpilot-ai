@@ -316,6 +316,18 @@ export const THREAD_MAX_AGE_DAYS = { hackernews: 14, reddit: 30, stackexchange: 
 // Anything discovery has not re-confirmed for this long is treated as no longer eligible.
 export const UNCONFIRMED_MAX_DAYS = 60;
 
+/** Shared, read-only freshness check for scheduling and discovery. */
+export function opportunityExpiryReason(o, at = Date.now()) {
+  const s = parseJson(o.signals, {}) || {};
+  const seen = Date.parse(o.confirmed_at || o.updated_at);
+  if (!Number.isFinite(seen)) return 'No valid discovery confirmation';
+  const sinceSeen = Math.max(0, (at - seen) / 86400_000);
+  const limit = THREAD_MAX_AGE_DAYS[o.channel];
+  if (limit && Number.isFinite(s.ageDays) && s.ageDays + sinceSeen > limit) return `Thread is ${Math.round(s.ageDays + sinceSeen)} days old (limit ${limit} for ${o.channel}); a reply there is rarely seen`;
+  if (sinceSeen > UNCONFIRMED_MAX_DAYS) return `Not re-confirmed by discovery for ${Math.round(sinceSeen)} days`;
+  return null;
+}
+
 /**
  * Retires opportunities that are no longer worth acting on. Expired ones come back as new
  * if a later discovery finds them again (their eligibility is then re-confirmed).
@@ -324,13 +336,7 @@ export function expireOpportunities(siteId) {
   let n = 0;
   const ts = now();
   for (const o of q.all(`SELECT id, channel, signals, COALESCE(confirmed_at, updated_at) AS confirmed_at FROM opportunities WHERE site_id = ? AND status = 'new'`, siteId)) {
-    const s = parseJson(o.signals, {});
-    // Measured from the last time discovery actually saw it, not from scoring or edits.
-    const sinceSeen = daysSince(o.confirmed_at);
-    const limit = THREAD_MAX_AGE_DAYS[o.channel];
-    let reason = null;
-    if (limit && Number.isFinite(s.ageDays) && s.ageDays + sinceSeen > limit) reason = `Thread is ${Math.round(s.ageDays + sinceSeen)} days old (limit ${limit} for ${o.channel}); a reply there is rarely seen`;
-    else if (sinceSeen > UNCONFIRMED_MAX_DAYS) reason = `Not re-confirmed by discovery for ${Math.round(sinceSeen)} days`;
+    const reason = opportunityExpiryReason(o);
     if (reason) {
       q.run(`UPDATE opportunities SET status = 'expired', status_reason = ?, updated_at = ? WHERE id = ? AND status = 'new'`, reason, ts, o.id);
       n++;

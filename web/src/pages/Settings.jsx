@@ -106,10 +106,11 @@ export default function Settings() {
             <NumberField label="Executed actions per day" value={s.budgets.max_actions_per_day} onChange={(v) => set('budgets.max_actions_per_day', v)} help="Across all sites and connectors." />
           </div>
         </Card>
-        <Card title="AI model">
+        <Card title="AI model" subtitle="Anthropic routing uses configured, priced models. Compatible endpoints keep their configured model.">
           <div className="grid gap-4 sm:grid-cols-2">
             <Field label="Model"><Select value={s.llm.model} onChange={(e) => set('llm.model', e.target.value)}>{MODELS.map(([v, l]) => <option key={v} value={v}>{l}</option>)}</Select></Field>
             <Field label="Effort" help="Higher effort reasons longer and costs more."><Select value={s.llm.effort} onChange={(e) => set('llm.effort', e.target.value)}>{['low', 'medium', 'high', 'xhigh', 'max'].map((v) => <option key={v} value={v}>{v}</option>)}</Select></Field>
+            {['analysis','content'].map(purpose => <Field key={purpose} label={purpose === 'analysis' ? 'Analysis model' : 'Writing model'} help="Optional; the daily budget still applies."><Select value={s.llm.routes?.[purpose] || ''} onChange={e=>set(`llm.routes.${purpose}`, e.target.value)}><option value="">Default model</option>{Object.keys(s.llm.pricing).map(m=><option key={m} value={m}>{m}</option>)}</Select></Field>)}
           </div>
         </Card>
       </div>

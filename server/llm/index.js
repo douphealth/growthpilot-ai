@@ -192,10 +192,11 @@ export async function generateStructured({ system, prompt, schema, purpose, site
   if (!provider) throw new LlmUnavailableError();
   if (provider.kind === 'openai_compatible') return generateCompatible({ cfg: provider.config, system, prompt, schema, purpose, siteId, maxTokens, signal });
   const s = getSettings().llm;
+  const model = s.routes?.[purpose] || s.model;
   const api = client();
   const { res } = await withBudget(
     {
-      model: s.model, purpose, siteId, maxOutputTokens: maxTokens,
+      model, purpose, siteId, maxOutputTokens: maxTokens,
       // prompt + system + the JSON schema sent with the request
       inputTokens: estimateTokens(system, prompt) + 2000,
       settle: (r) => {
@@ -205,7 +206,7 @@ export async function generateStructured({ system, prompt, schema, purpose, site
     },
     () => api.beta.messages.parse(
       {
-        model: s.model,
+        model,
         max_tokens: maxTokens,
         system,
         messages: [{ role: 'user', content: prompt }],

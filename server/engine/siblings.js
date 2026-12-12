@@ -16,6 +16,8 @@ const SCHEMA = 'portfolio-coord/1';
 const CLAIM_DAYS = 30;
 const TTL_MS = 60 * 60 * 1000;
 const cache = new Map();
+const inFlight = new Map();
+const MAX_CACHE_ENTRIES = 2000;
 
 function settings() {
   const s = getSettings().siblings || {};
@@ -33,19 +35,28 @@ const bareDomain = (d) => String(d || '').toLowerCase().replace(/^www\./, '');
 
 async function cached(key, load) {
   const hit = cache.get(key);
-  if (hit && hit.at > Date.now() - TTL_MS) return hit.value;
-  const value = await load();
-  cache.set(key, { at: Date.now(), value });
-  return value;
+  if (hit && hit.expires > Date.now()) return hit.value;
+  if (inFlight.has(key)) return inFlight.get(key);
+  const pending = Promise.resolve().then(load).then(value => {
+    if (inFlight.get(key) === pending) {
+      const unknown = value === null || value?.state === 'unknown';
+      if (cache.size >= MAX_CACHE_ENTRIES) cache.delete(cache.keys().next().value);
+      cache.set(key, { expires: Date.now() + (unknown ? 60_000 : TTL_MS), value });
+    }
+    return value;
+  }).finally(() => { if (inFlight.get(key) === pending) inFlight.delete(key); });
+  inFlight.set(key, pending);
+  return pending;
 }
 
 export function clearSiblingCache() {
   cache.clear();
+  inFlight.clear();
 }
 
 /** One sibling's coord file for a domain: { repo, state: ok|none|unknown, acts, claims, updated, note }. */
 async function readCoord(s, repo, domain) {
-  return cached(`coord:${repo}:${domain}`, async () => {
+  return cached(`coord:${s.owner}:${s.branch}:${repo}:${domain}`, async () => {
     try {
       const doc = await getJson(rawUrl(s, repo, `data/coord/${domain}.json`), { retries: 1, timeoutMs: 8000 });
       if (doc?.schema !== SCHEMA || bareDomain(doc.domain) !== domain) {
@@ -63,7 +74,7 @@ async function readCoord(s, repo, domain) {
 
 /** Domains listed in a sibling's sites.yaml (`- domain: example.com`); [] when it has none, null when unreadable. */
 async function siteList(s, repo) {
-  return cached(`sites:${repo}`, async () => {
+  return cached(`sites:${s.owner}:${s.branch}:${repo}`, async () => {
     try {
       const { text } = await http(rawUrl(s, repo, 'sites.yaml'), { retries: 1, timeoutMs: 8000 });
       return [...text.matchAll(/^\s*-\s*domain:\s*["']?([a-z0-9.-]+)["']?/gim)].map((m) => bareDomain(m[1]));

@@ -13,6 +13,7 @@ import { syncGsc, syncGa4, scanMentions, recheckBacklinks } from '../engine/moni
 import { runVisibility } from '../engine/visibility.js';
 import { optimizeSite } from '../engine/optimize.js';
 import { runCycle, scheduleMonitors } from '../engine/autopilot.js';
+import { scheduleDueCycles } from '../engine/portfolio.js';
 import { BudgetExceededError } from '../llm/index.js';
 
 const log = logger('worker');
@@ -152,10 +153,14 @@ function schedule() {
   const ts = now();
   const rec = reconcileActions();
   if (rec.requeued || rec.failed || rec.cancelled || rec.review || rec.recovered) log.warn('Reconciled actions with their jobs', rec);
-  // Due autopilot cycles. next_cycle_at is pushed ahead so a slow cycle isn't queued twice.
-  for (const s of q.all(`SELECT id FROM sites WHERE autopilot = 1 AND (next_cycle_at IS NULL OR next_cycle_at <= ?)`, ts)) {
-    enqueue('autopilot_cycle', { siteId: s.id }, { dedupeKey: `cycle:${s.id}`, siteId: s.id, maxAttempts: 3 });
-    q.run('UPDATE sites SET next_cycle_at = ? WHERE id = ?', new Date(Date.now() + 3600_000).toISOString(), s.id);
+  // Rank due cycles across the portfolio, without promoting them over critical jobs.
+  // If a planning input is unavailable, the original scheduler remains the safe fallback.
+  try { scheduleDueCycles(); } catch {
+    log.warn('Portfolio planner unavailable; using ordinary scheduling');
+    for (const s of q.all(`SELECT id FROM sites WHERE autopilot = 1 AND (next_cycle_at IS NULL OR next_cycle_at <= ?) ORDER BY id`, ts)) {
+      enqueue('autopilot_cycle', { siteId: s.id }, { dedupeKey: `cycle:${s.id}`, siteId: s.id, maxAttempts: 3 });
+      q.run('UPDATE sites SET next_cycle_at = ? WHERE id = ?', new Date(Date.now() + 3600_000).toISOString(), s.id);
+    }
   }
   // Daily monitoring for every analysed site that has activity, even without autopilot.
   for (const s of q.all(`SELECT DISTINCT s.id FROM sites s JOIN actions a ON a.site_id = s.id WHERE s.status = 'ready' AND s.autopilot = 0`)) scheduleMonitors(s.id);

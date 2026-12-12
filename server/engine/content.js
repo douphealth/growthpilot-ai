@@ -4,7 +4,7 @@ import { generateStructured, llmAvailable, LlmUnavailableError } from '../llm/in
 import { utmUrl, domainOf, truncate } from '../lib/text.js';
 import { latestAnalysis } from './analyze.js';
 import { checkQuality, qualityContext } from './quality.js';
-import { pageFacts, templateDraft, NeedsWriterError } from './drafts.js';
+import { pageFacts, templateDraft, NeedsWriterError, draftableWithoutAi } from './drafts.js';
 import { logger } from '../lib/log.js';
 
 /** Platform specifications: format, limits, link and disclosure policy, writing guidance. */
@@ -181,6 +181,9 @@ export async function generateContent(opportunityId, { signal, createdBy = 'user
     q.run(`UPDATE opportunities SET status = 'drafted', updated_at = ? WHERE id = ?`, ts, o.id);
     return Number(r.lastInsertRowid);
   }
+  // Do not fetch a page when this format cannot be drafted without a writer.
+  if (!llmAvailable() && !draftableWithoutAi(spec)) throw new NeedsWriterError(spec.label);
+  signal?.throwIfAborted();
   // Every draft is checked against the exact page it links to, not the site's home page.
   const facts = await pageFacts(target, analysis.page, { signal });
   const qctx = qualityContext(o.site_id, null, { source: facts, strict: true });
@@ -224,6 +227,7 @@ export async function generateContent(opportunityId, { signal, createdBy = 'user
     log.info(`Draft for opportunity #${o.id} failed quality checks; regenerating`, { failed: quality.checks.filter((c) => !c.ok).map((c) => c.id) });
   }
 
+  signal?.throwIfAborted();
   const g = result.data;
   const status = quality.passed ? 'draft' : 'blocked';
   const meta = draftMeta(spec, o, facts, a, { tags: g.tags.slice(0, 5), value_summary: g.value_summary, extras: g.extras, created_by: createdBy, generator: 'ai' });

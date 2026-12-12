@@ -20,6 +20,7 @@ import { scoreSite } from '../engine/score.js';
 import { loadValueModel } from '../engine/value.js';
 import { operationalStatus } from '../engine/health.js';
 import { exportSnapshot } from '../engine/backup.js';
+import { portfolioOverview } from '../engine/portfolio.js';
 import { adminExists, setupAdmin, setupTokenRequired, login, logout, isAuthenticated, requireAuth, changePassword } from './auth.js';
 
 const h = (fn) => async (req, res) => {
@@ -155,6 +156,9 @@ export function apiRouter() {
       recent: q.all(`SELECT * FROM logs WHERE level IN ('info', 'warn', 'error') ORDER BY id DESC LIMIT 25`).map((l) => ({ ...l, data: parseJson(l.data, null) })),
     };
   }));
+
+  // ---------- portfolio intelligence (authenticated, read-only)
+  r.get('/portfolio', h(() => portfolioOverview()));
 
   // ---------- sites
   r.get('/sites', h(() => q.all(`

@@ -1,6 +1,7 @@
 import { useApi, go } from '../api.js';
 import { Card, Stat, Badge, Icon, Button, PageSkeleton, StatusBadge, Meter, timeAgo, fmt, usd, cx } from '../components/ui.jsx';
 import { BarChart } from '../components/charts.jsx';
+import PortfolioPanel from './PortfolioPanel.jsx';
 
 const LEVEL_TONE = { info: 'blue', warn: 'amber', error: 'red', debug: 'gray' };
 const LEVEL_DOT = { info: 'bg-blue-700', warn: 'bg-amber-600', error: 'bg-red-700', debug: 'bg-zinc-400' };
@@ -27,7 +28,7 @@ function greeting() {
 }
 
 /** The few things most worth doing next, ranked: problems first, then decisions, then setup, then pipeline. */
-function nextActions(ov, sites, steps) {
+function nextActions(ov, portfolio, steps) {
   const out = [];
   if (ov.kill_switch) out.push({ tone: 'red', icon: 'stop', title: 'Emergency stop is on', text: 'Nothing runs or publishes until you resume processing.', href: '#/ops', cta: 'Review' });
   if (ov.needs_review) out.push({ tone: 'red', icon: 'alert', title: `${ov.needs_review} publication${ov.needs_review === 1 ? '' : 's'} need a check`, text: 'The outcome is uncertain. Check the platform before retrying so nothing posts twice.', href: '#/inbox', cta: 'Check now' });
@@ -35,8 +36,8 @@ function nextActions(ov, sites, steps) {
   if (ov.manual_pending) out.push({ tone: 'amber', icon: 'edit', title: `${ov.manual_pending} manual task${ov.manual_pending === 1 ? '' : 's'} ready to post`, text: 'Text is written for you. Post it, then paste the live URL so it can be verified.', href: '#/inbox', cta: 'Open' });
   const next = steps.find((s) => !s.done);
   if (next) out.push({ tone: 'accent', icon: 'rocket', title: next.label, text: next.why, href: next.href, cta: 'Set up' });
-  for (const s of [...(sites || [])].filter((x) => x.open_opportunities > 0).sort((a, b) => b.open_opportunities - a.open_opportunities).slice(0, 3)) {
-    out.push({ tone: 'accent', icon: 'target', title: `${s.open_opportunities} opportunit${s.open_opportunities === 1 ? 'y' : 'ies'} for ${s.name || s.domain}`, text: 'Ranked by expected value per hour of your time.', href: `#/sites/${s.id}/opportunities`, cta: 'Review' });
+  if (!ov.kill_switch) for (const s of (portfolio?.sites || []).filter(x => x.enabled && x.top).slice(0, 3)) {
+    out.push({ tone: 'accent', icon: 'target', title: `${s.name || s.domain}: ${s.top.title}`, text: `Portfolio priority ${s.score}/100 · ${s.top.basis === 'measured_inputs' ? 'Measured inputs' : 'Estimate'}`, href: `#/sites/${s.site_id}/opportunities`, cta: 'Review' });
   }
   return out.slice(0, 5);
 }
@@ -51,6 +52,7 @@ export default function Overview() {
   const { data: ov, loading } = useApi('/overview', { live: ['action', 'job', 'log', 'site'] });
   const { data: integ } = useApi('/integrations', { live: [] });
   const { data: sites } = useApi('/sites', { live: ['site', 'action'] });
+  const portfolio = useApi('/portfolio', { live: ['site', 'action'] });
   if (loading && !ov) return <PageSkeleton />;
   if (!ov) return null;
   const a = ov.actions_30d || {};
@@ -65,7 +67,7 @@ export default function Overview() {
     { done: ov.autopilot_on > 0, label: 'Turn on Autopilot', why: 'Discovers, ranks and prepares work for a site every day.', href: '#/sites' },
   ];
   const doneSteps = steps.filter((s) => s.done).length;
-  const todo = nextActions(ov, sites, steps);
+  const todo = nextActions(ov, portfolio.data, steps);
   const awaiting = ov.approvals_pending + ov.manual_pending + ov.needs_review;
   const days = [];
   for (let i = 29; i >= 0; i--) {
@@ -130,6 +132,8 @@ export default function Overview() {
           </ol>
         </Card>
       </div>
+
+      <PortfolioPanel {...portfolio} />
 
       <div className="grid grid-cols-2 gap-3 md:grid-cols-3 xl:grid-cols-6">
         <Stat icon="globe" label="Sites" value={fmt(ov.sites)} hint={`${ov.autopilot_on} on Autopilot`} onClick={() => go('/sites')} />
