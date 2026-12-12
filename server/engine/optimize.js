@@ -9,6 +9,8 @@ const REFERRAL_CHANNEL = [
   [/(^|\.)hashnode\.(com|dev)$/, 'hashnode'], [/^bsky\.app$/, 'bluesky'], [/(^|\.)producthunt\.com$/, 'directory'],
   [/(^|\.)alternativeto\.net$/, 'directory'],
 ];
+// GA4 normally processes a day within 1-2 days; older than this, its data is stale.
+export const GA4_STALE_DAYS = 4;
 const channelForReferrer = (src) => REFERRAL_CHANNEL.find(([re]) => re.test(String(src).toLowerCase()))?.[1] || null;
 
 export { WINDOW_DAYS, MATURITY_DAYS };
@@ -36,11 +38,15 @@ export function optimizeSite(siteId) {
   const actions = q
     .all('SELECT a.*, o.kind AS opp_kind FROM actions a LEFT JOIN opportunities o ON o.id = a.opportunity_id WHERE a.site_id = ? AND COALESCE(a.finished_at, a.updated_at) >= ?', siteId, sinceIso)
     .map((a) => ({ ...a, result: parseJson(a.result, {}), predicted: parseJson(a.predicted, null) }));
-  const ga4Connected = Boolean(site.ga4_property) && q.get(`SELECT COUNT(*) AS n FROM metrics WHERE site_id = ? AND source = 'ga4'`, siteId).n > 0;
+  // GA4 counts only while its data is current: a sync that stopped days ago must not make
+  // every recent publication look like it brought no traffic.
+  const ga4Latest = q.get(`SELECT MAX(date) AS d FROM metrics WHERE site_id = ? AND source = 'ga4'`, siteId)?.d;
+  const ga4Fresh = Boolean(ga4Latest) && ga4Latest >= new Date(Date.now() - GA4_STALE_DAYS * 86400_000).toISOString().slice(0, 10);
+  const ga4Connected = Boolean(site.ga4_property) && ga4Fresh;
   const ga4From = q.get(`SELECT MIN(date) AS d FROM metrics WHERE site_id = ? AND source IN ('ga4', 'ga4_utm', 'ga4_referral')`, siteId)?.d;
 
   const stats = {};
-  const ch = (c) => (stats[c] = stats[c] || { attempts: 0, published: 0, verified: 0, failures: 0, mature: 0, exposure: 0, prior_sessions: 0, sessions: 0, key_events: 0, revenue: 0 });
+  const ch = (c) => (stats[c] = stats[c] || { attempts: 0, published: 0, verified: 0, failures: 0, mature: 0, exposure: 0, prior_sessions: 0, sessions: 0, key_events: 0, revenue: 0, referral_sessions: 0 });
   for (const a of actions) {
     const out = outcome(a);
     if (!out) continue; // in flight or awaiting verification: neither success nor failure yet
@@ -76,8 +82,10 @@ export function optimizeSite(siteId) {
     }
   }
   // Plain referrals for channels where links carry no UTM (communities, lists, directories).
-  // Only from the day of that channel's first publication on: referrals before it cannot be
-  // ours (an unrelated thread linking the site is not a result of GrowthPilot's work).
+  // Context only, never credit: a visit from reddit.com after our post may come from any
+  // thread. They are kept apart (referral_sessions), never added to attributed sessions,
+  // conversions or revenue, and serve only as evidence against pausing a channel for "no
+  // traffic". Counted from the day of the channel's first publication on.
   const firstPub = {};
   for (const a of actions) {
     if (!['published', 'verified'].includes(outcome(a)) || !a.finished_at) continue;
@@ -86,7 +94,7 @@ export function optimizeSite(siteId) {
   }
   for (const m of q.all(`SELECT dim, date, SUM(value) AS v FROM metrics WHERE site_id = ? AND source = 'ga4_referral' AND metric = 'sessions' AND date >= ? GROUP BY dim, date`, siteId, since)) {
     const c = channelForReferrer(m.dim);
-    if (c && stats[c] && firstPub[c] && m.date >= firstPub[c]) stats[c].sessions += m.v;
+    if (c && stats[c] && firstPub[c] && m.date >= firstPub[c]) stats[c].referral_sessions += m.v;
   }
 
   const existing = Object.fromEntries(q.all('SELECT * FROM channel_stats WHERE site_id = ?', siteId).map((r) => [r.channel, r]));
@@ -106,7 +114,7 @@ export function optimizeSite(siteId) {
         if (n >= 5 && s.published === 0) {
           paused = 1;
           reason = `No successful publication in ${n} attempts`;
-        } else if (ga4Connected && s.mature >= 6 && s.sessions === 0 && s.key_events === 0) {
+        } else if (ga4Connected && s.mature >= 6 && s.sessions === 0 && s.key_events === 0 && s.referral_sessions === 0) {
           paused = 1;
           reason = `No measured traffic in ${WINDOW_DAYS} days from ${s.mature} publications live for at least ${MATURITY_DAYS} days`;
         } else if (paused && reason && !prev.manual_override) {
@@ -116,15 +124,15 @@ export function optimizeSite(siteId) {
       }
       if (paused && !prev?.paused) log.warn(`Channel ${channel} paused: ${reason}`);
       q.run(
-        `INSERT INTO channel_stats (site_id, channel, attempts, published, verified, failures, sessions, key_events, revenue, historical, paused, pause_reason, exposure, prior_sessions, updated_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        `INSERT INTO channel_stats (site_id, channel, attempts, published, verified, failures, sessions, key_events, revenue, historical, paused, pause_reason, exposure, prior_sessions, referral_sessions, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
          ON CONFLICT(site_id, channel) DO UPDATE SET attempts = excluded.attempts, published = excluded.published, verified = excluded.verified, failures = excluded.failures,
            sessions = excluded.sessions, key_events = excluded.key_events, revenue = excluded.revenue, historical = excluded.historical,
-           exposure = excluded.exposure, prior_sessions = excluded.prior_sessions,
+           exposure = excluded.exposure, prior_sessions = excluded.prior_sessions, referral_sessions = excluded.referral_sessions,
            paused = CASE WHEN channel_stats.manual_override = 1 THEN channel_stats.paused ELSE excluded.paused END,
            pause_reason = CASE WHEN channel_stats.manual_override = 1 THEN channel_stats.pause_reason ELSE excluded.pause_reason END,
            updated_at = excluded.updated_at`,
-        siteId, channel, n, s.published, s.verified, s.failures, s.sessions, s.key_events, s.revenue, historical, paused, reason, s.exposure, s.prior_sessions, now(),
+        siteId, channel, n, s.published, s.verified, s.failures, s.sessions, s.key_events, s.revenue, historical, paused, reason, s.exposure, s.prior_sessions, s.referral_sessions, now(),
       );
       if (s.published >= 2 && ga4Connected) {
         insights.push({ type: 'channel', subject: channel, direction: s.sessions / s.published >= 5 ? 'up' : 'down', text: `${channel}: ${s.sessions} sessions and ${s.key_events} key events from ${s.published} publications`, evidence: { ...s } });

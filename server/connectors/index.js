@@ -1,8 +1,8 @@
 import { devto, hashnode, bluesky, mastodon, indexnow } from './publishing.js';
-import { anthropic, openai, perplexity, brave, github, reddit, stackexchange } from './data.js';
+import { anthropic, openaiCompatible, openai, perplexity, brave, github, reddit, stackexchange } from './data.js';
 import { google } from './google.js';
 
-export const CONNECTORS = { anthropic, google, devto, hashnode, bluesky, mastodon, indexnow, brave, github, reddit, stackexchange, openai, perplexity };
+export const CONNECTORS = { anthropic, openai_compatible: openaiCompatible, google, devto, hashnode, bluesky, mastodon, indexnow, brave, github, reddit, stackexchange, openai, perplexity };
 
 /** Connectors that can execute (publish/submit) without a human. */
 export const PUBLISHING_CONNECTORS = Object.values(CONNECTORS).filter((c) => typeof c.publish === 'function').map((c) => c.id);

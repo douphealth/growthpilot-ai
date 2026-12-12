@@ -224,7 +224,7 @@ export function ActionItem({ a, onChanged, showSite }) {
       <div className="flex flex-wrap items-center gap-2 px-4 py-3">
         <StatusBadge status={a.status} />
         <Badge>{CHANNEL_LABEL[a.channel] || a.channel}</Badge>
-        <span className="text-xs text-zinc-500">{KIND_LABEL[a.kind] || a.type} · {a.connector === 'manual' ? 'manual' : `via ${a.connector}`} · {a.created_by}</span>
+        <span className="text-xs text-zinc-500">{KIND_LABEL[a.kind] || a.type} · {a.connector === 'manual' ? 'manual' : `via ${a.connector}${a.account ? ` as ${a.account}` : ''}`} · {a.created_by}</span>
         {showSite && <a href={`#/sites/${a.site_id}`} className="text-xs text-zinc-500 hover:underline">{a.site_name || a.site_url}</a>}
         <span className="ml-auto text-xs text-zinc-400">{timeAgo(a.updated_at)}</span>
         <button className="text-xs text-accent-strong hover:underline" onClick={() => setExpanded((x) => !x)}>{expanded ? 'Hide' : 'Details'}</button>

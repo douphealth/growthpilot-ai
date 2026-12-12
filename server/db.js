@@ -306,6 +306,26 @@ const MIGRATIONS = [
     PRIMARY KEY (site_id, query, page)
   );
   `,
+  // v4 — approvals bound to one account, a ledger of publish attempts, fenced job claims
+  `
+  ALTER TABLE actions ADD COLUMN approved_binding TEXT;
+  CREATE TABLE action_attempts (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    action_id INTEGER NOT NULL,
+    connector TEXT NOT NULL,
+    integration_id INTEGER,
+    started_at TEXT NOT NULL,
+    finished_at TEXT,
+    outcome TEXT NOT NULL DEFAULT 'pending',
+    detail TEXT
+  );
+  CREATE INDEX action_attempts_connector ON action_attempts(connector, started_at);
+  CREATE INDEX action_attempts_action ON action_attempts(action_id);
+  `,
+  // v5 — untagged referral sessions kept apart from attributed (tagged) traffic
+  `
+  ALTER TABLE channel_stats ADD COLUMN referral_sessions REAL NOT NULL DEFAULT 0;
+  `,
 ];
 
 let db;

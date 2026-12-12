@@ -237,8 +237,8 @@ function Shell({ children, route }) {
           </div>
           <div className="flex shrink-0 items-center gap-1.5 sm:gap-2">
             {ov && !ov.llm_configured && (
-              <a href="#/integrations" className="hidden items-center gap-1.5 rounded-full bg-amber-50 px-2.5 py-1 text-xs font-medium text-amber-800 ring-1 ring-inset ring-amber-200 transition hover:brightness-95 lg:inline-flex" title="Analysis falls back to heuristics and AI writing is off until you add a key">
-                <span className="size-1.5 rounded-full bg-amber-600" />AI writing off · Add key
+              <a href="#/integrations" className="hidden items-center gap-1.5 rounded-full bg-amber-50 px-2.5 py-1 text-xs font-medium text-amber-800 ring-1 ring-inset ring-amber-200 transition hover:brightness-95 lg:inline-flex" title="Posts and listings are drafted from your page's own facts; articles and replies need you or an AI provider">
+                <span className="size-1.5 rounded-full bg-amber-600" />No AI · page-fact drafts
               </a>
             )}
             <button onClick={() => setPalette(true)} className="rounded-lg p-2 text-zinc-500 transition hover:bg-zinc-100 hover:text-zinc-800 md:hidden" aria-label="Search"><Icon name="search" className="size-4" /></button>

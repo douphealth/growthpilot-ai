@@ -8,6 +8,7 @@ import { checkBacklink } from '../lib/page.js';
 import { qualityOf } from './content.js';
 import { domainOf } from '../lib/text.js';
 import { indexnowDecision } from './siblings.js';
+import { bindingFor, bindingMismatch, rulesHold } from './policy.js';
 import { logger, emit } from '../lib/log.js';
 
 /** Which opportunity types can be executed by which connector. Everything else is a manual task. */
@@ -34,21 +35,33 @@ export class HaltedError extends Error {
   }
 }
 
+// Connectors whose API deduplicates a repeated request (Mastodon's Idempotency-Key) or for
+// which a repeat is harmless (an IndexNow ping); only these are retried after an unknown outcome.
+const IDEMPOTENT = new Set(['mastodon', 'indexnow']);
+
 const permanent = (msg) => Object.assign(new Error(msg), { permanent: true });
 
 /** Exactly what a connector receives. Approval freezes this object; publishing sends only it. */
 export function buildPayload(c, site) {
   const meta = parseJson(c.meta, {});
-  const path = new URL(site.url).pathname;
+  const link = c.link_url || site.url;
+  const page = new URL(link);
   return {
     title: c.title || null,
     body: c.body || '',
-    link: c.link_url || site.url,
-    canonical: site.url,
+    link,
+    // Set only for a genuine republication (the original page) — and for an IndexNow ping,
+    // where it is the page being submitted. A new article claims no canonical.
+    canonical: c.channel === 'indexnow' ? `${page.origin}${page.pathname}${page.search}` : meta.canonical || null,
     tags: meta.tags || [],
     description: meta.description || null,
-    displayLink: `${site.domain}${path === '/' ? '' : path}`,
+    displayLink: `${site.domain}${page.pathname === '/' ? '' : page.pathname}`,
   };
+}
+
+/** The approval's binding: this content, from this account, under this policy version. */
+function bindingOf(connector, integ, c, by) {
+  return { ...bindingFor({ connector, integ, contentId: c.id, sourceHash: parseJson(c.meta, {}).source?.hash || null }), approved_by: by };
 }
 
 const KEYS = ['body', 'canonical', 'description', 'displayLink', 'link', 'tags', 'title'];
@@ -56,9 +69,9 @@ export const payloadHash = (p) => crypto.createHash('sha256').update(JSON.string
 
 const failedChecks = (quality) => quality.checks.filter((x) => !x.ok && x.severity === 'block').map((x) => x.message).join('; ');
 
-/** Freezes the approved payload on the action (the text can no longer change underneath it). */
-function sealApproval(actionId, payload) {
-  return { approved_payload: payload, approved_hash: payloadHash(payload), approved_at: now(), target_url: payload.link };
+/** Freezes the approved payload and account on the action (neither can change underneath it). */
+function sealApproval(actionId, payload, binding) {
+  return { approved_payload: payload, approved_hash: payloadHash(payload), approved_binding: binding, approved_at: now(), target_url: payload.link };
 }
 
 function touch(id, fields) {
@@ -93,12 +106,16 @@ export function createAction(contentId, { createdBy = 'user', cooldownDays = nul
   if (['blocked', 'rejected'].includes(c.status)) throw permanent('Content must pass quality checks (edit it first) and not be rejected');
   const o = c.opportunity_id ? q.get('SELECT * FROM opportunities WHERE id = ?', c.opportunity_id) : null;
   if (!o) throw permanent('Content has no opportunity');
+  const hold = rulesHold(o);
+  if (hold && /prohibit/.test(hold)) throw permanent(`Not prepared: ${hold}`);
   const settings = getSettings();
   let connector = EXECUTABLE[`${o.channel}:${o.kind}`];
   const integ = connector ? loadIntegration(connector) : null;
   let mode = connector && integ ? settings.approval[connector] || 'approval' : 'manual';
   if (mode === 'manual' || !integ) connector = 'manual';
   if (connector === 'manual') mode = 'manual';
+  // Text filled from a template is never published unattended: a person approves it.
+  if (mode === 'auto' && c.model === 'template') mode = 'approval';
   const status = mode === 'manual' ? 'manual_todo' : mode === 'approval' ? 'pending_approval' : 'approved';
   const type = connector === 'manual' ? (o.channel === 'web' ? 'outreach' : 'manual') : connector === 'indexnow' ? 'ping' : 'publish';
   const ts = now();
@@ -108,7 +125,9 @@ export function createAction(contentId, { createdBy = 'user', cooldownDays = nul
     const quality = qualityOf(c, payload);
     if (!quality.passed) throw permanent(`Content fails quality checks: ${failedChecks(quality)}`);
   }
-  const seal = status === 'approved' ? sealApproval(null, payload) : { approved_payload: null, approved_hash: null, approved_at: null, target_url: payload.link };
+  const seal = status === 'approved'
+    ? sealApproval(null, payload, bindingOf(connector, integ, c, 'policy'))
+    : { approved_payload: null, approved_hash: null, approved_binding: null, approved_at: null, target_url: payload.link };
   const id = tx(() => {
     if (cooldownDays && o.target) {
       const since = new Date(Date.now() - cooldownDays * 86400_000).toISOString();
@@ -121,10 +140,10 @@ export function createAction(contentId, { createdBy = 'user', cooldownDays = nul
     }
     const r = q.run(
       `INSERT INTO actions (site_id, opportunity_id, content_id, connector, integration_id, channel, type, mode, status, idempotency_key, created_by, created_at, updated_at,
-         approved_payload, approved_hash, approved_at, target_url, predicted)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(idempotency_key) DO NOTHING`,
+         approved_payload, approved_hash, approved_binding, approved_at, target_url, predicted)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(idempotency_key) DO NOTHING`,
       c.site_id, o.id, c.id, connector, integ?.id ?? null, o.channel, type, mode, status, `content:${c.id}`, createdBy, ts, ts,
-      seal.approved_payload, seal.approved_hash, seal.approved_at, seal.target_url,
+      seal.approved_payload, seal.approved_hash, seal.approved_binding, seal.approved_at, seal.target_url,
       // What the value model expected when this was chosen; never updated, so it can be checked later.
       o.expected_value ?? null,
     );
@@ -154,13 +173,16 @@ export function approveAction(id, { body, title } = {}) {
   const c = q.get('SELECT * FROM contents WHERE id = ?', a.content_id);
   if (!c) throw permanent('The content for this action no longer exists');
   const site = q.get('SELECT * FROM sites WHERE id = ?', a.site_id);
+  // The approver approves the account that is connected now; it is named on the binding.
+  const integ = loadIntegration(a.connector, a.integration_id || undefined) || loadIntegration(a.connector);
+  if (!integ) throw permanent(`Connect a ${CONNECTORS[a.connector]?.name || a.connector} account before approving`);
   const final = { ...c, title: title ?? c.title, body: body ?? c.body };
   const payload = buildPayload(final, site);
   const quality = qualityOf(c, payload);
   if (!quality.passed) throw permanent(`Not approved — the final text fails quality checks: ${failedChecks(quality)}`);
   tx(() => {
     q.run(`UPDATE contents SET body = ?, title = ?, quality = ?, status = 'approved', updated_at = ? WHERE id = ?`, final.body, final.title, quality, now(), c.id);
-    touch(id, { status: 'approved', ...sealApproval(id, payload) });
+    touch(id, { status: 'approved', integration_id: integ.id ?? null, ...sealApproval(id, payload, bindingOf(a.connector, integ, c, 'user')) });
     enqueue('execute_action', { actionId: id }, { dedupeKey: `exec:${id}`, siteId: a.site_id, maxAttempts: 4 });
   });
   logger('actions', { siteId: a.site_id, actionId: id }).info(`Action #${id} approved`);
@@ -245,19 +267,35 @@ export function rateLimitDelay(connector) {
   const lim = s.rate_limits[connector];
   const since = (ms) => new Date(t - ms).toISOString();
   if (lim) {
-    const day = q.all(`SELECT started_at FROM actions WHERE connector = ? AND started_at > ? ORDER BY started_at`, connector, since(86400_000));
+    // Every attempt counts, retries included (an action's own started_at is overwritten by a retry).
+    const day = q.all(`SELECT started_at FROM action_attempts WHERE connector = ? AND started_at > ? ORDER BY started_at`, connector, since(86400_000));
     if (day.length >= lim.per_day) return Date.parse(day[day.length - lim.per_day].started_at) + 86400_000 - t + 1000;
     const hour = day.filter((r) => Date.parse(r.started_at) > t - 3600_000);
     if (hour.length >= lim.per_hour) return Date.parse(hour[hour.length - lim.per_hour].started_at) + 3600_000 - t + 1000;
   }
   const midnight = new Date();
   midnight.setUTCHours(0, 0, 0, 0);
-  const today = q.get(`SELECT COUNT(*) AS n FROM actions WHERE connector != 'manual' AND started_at >= ?`, midnight.toISOString()).n;
+  const today = q.get(`SELECT COUNT(*) AS n FROM action_attempts WHERE connector != 'manual' AND started_at >= ?`, midnight.toISOString()).n;
   if (today >= s.budgets.max_actions_per_day) return midnight.getTime() + 86400_000 - t + 1000;
   return 0;
 }
 
-export async function executeAction(actionId, { signal } = {}) {
+// Actions being executed by this process. A Durable Object or Node server is one process, so
+// this stops a second concurrent run of the same action (e.g. resuming an "interrupted" send
+// that is in fact still in flight); after a restart it is empty, which is what recovery needs.
+const inFlight = new Set();
+
+export async function executeAction(actionId, opts = {}) {
+  if (inFlight.has(actionId)) return { skipped: 'already executing' };
+  inFlight.add(actionId);
+  try {
+    return await runAction(actionId, opts);
+  } finally {
+    inFlight.delete(actionId);
+  }
+}
+
+async function runAction(actionId, { signal } = {}) {
   const a = getAction(actionId);
   if (!a) throw permanent('Action not found');
   const log = logger('execute', { siteId: a.site_id, actionId });
@@ -272,8 +310,7 @@ export async function executeAction(actionId, { signal } = {}) {
     return { recovered: true };
   }
   if (a.status === 'running' || a.status === 'needs_review') {
-    const idempotent = a.connector === 'mastodon';
-    if (!idempotent) {
+    if (!IDEMPOTENT.has(a.connector)) {
       touch(actionId, { status: 'needs_review', last_error: 'A previous attempt was interrupted after the request was sent. Check the platform for a duplicate before retrying.' });
       log.warn(`Action #${actionId} needs review: interrupted mid-publish`);
       return { needsReview: true };
@@ -283,24 +320,43 @@ export async function executeAction(actionId, { signal } = {}) {
   const wait = rateLimitDelay(a.connector);
   if (wait > 0) throw new DeferError(Date.now() + wait, `Rate limit for ${a.connector}; retry in ${Math.ceil(wait / 60000)} min`);
 
-  const integ = loadIntegration(a.connector, a.integration_id || undefined) || loadIntegration(a.connector);
-  if (!integ) throw permanent(`No ${def.name} integration configured`);
   const c = q.get('SELECT * FROM contents WHERE id = ?', a.content_id);
   const site = q.get('SELECT * FROM sites WHERE id = ?', a.site_id);
   if (!c) throw permanent('The content for this action no longer exists');
+  const back = (reason) => {
+    touch(actionId, { status: 'pending_approval', last_error: `${reason}. Review it and approve again.` });
+    log.warn(`Action #${actionId} sent back for approval: ${reason}`);
+    return { needsApproval: true, reason };
+  };
+  // Only the account the action was approved for: never a substitute.
+  const integ = a.integration_id != null ? loadIntegration(a.connector, a.integration_id) : loadIntegration(a.connector);
+  const boundToEnv = a.integration_id == null && integ?.id != null;
   let payload = parseJson(a.approved_payload, null);
+  let binding = parseJson(a.approved_binding, null);
   if (!a.approved_hash && a.mode === 'auto' && a.status === 'approved') {
     // Created before approvals were sealed, under the auto policy: seal what is there now.
+    if (!integ) return back('No connected account for this channel');
     payload = buildPayload(c, site);
-    touch(actionId, sealApproval(actionId, payload));
+    binding = bindingOf(a.connector, integ, c, 'policy');
+    touch(actionId, sealApproval(actionId, payload, binding));
   } else if (!payload || payloadHash(payload) !== a.approved_hash) {
-    touch(actionId, { status: 'pending_approval', last_error: 'The approved text is missing or does not match its approval hash. Review it and approve again.' });
-    log.warn(`Action #${actionId} sent back for approval: approval snapshot missing or altered`);
-    return { needsApproval: true };
+    return back('The approved text is missing or does not match its approval hash');
   }
+  const mismatch = boundToEnv ? 'A different account is connected than the one approved' : bindingMismatch(binding, { connector: a.connector, integ });
+  if (mismatch) return back(mismatch);
+  // The publishing policy is read again at send time: a channel switched to manual or to
+  // approval since then stops unattended sends.
+  const policy = getSettings().approval[a.connector] || 'approval';
+  if (policy === 'manual') {
+    touch(actionId, { status: 'manual_todo', mode: 'manual', last_error: 'Publishing for this channel was switched to manual' });
+    return { manual: true };
+  }
+  if (policy === 'approval' && binding.approved_by !== 'user') return back('This channel now requires approval');
+
   if (a.connector === 'indexnow') {
     const opp = q.get('SELECT discovered_at FROM opportunities WHERE id = ?', a.opportunity_id);
     const d = await indexnowDecision(site.domain, payload.canonical, { changedAt: opp?.discovered_at });
+    if (d.defer) throw new DeferError(Date.now() + 6 * 3600_000, `Held: ${d.reason}`);
     if (!d.go) {
       touch(actionId, { status: 'cancelled', last_error: `Held to avoid a duplicate send: ${d.reason}`, finished_at: now() });
       q.run(`UPDATE opportunities SET status = 'dismissed', updated_at = ? WHERE id = ?`, now(), a.opportunity_id);
@@ -314,12 +370,30 @@ export async function executeAction(actionId, { signal } = {}) {
     log.warn(`Action #${actionId} not published: final text fails quality checks`);
     throw permanent(`Final text fails quality checks: ${failedChecks(quality)}`);
   }
-  touch(actionId, { status: 'running', started_at: now(), attempts: a.attempts + 1, last_error: null });
-  log.info(`Executing action #${actionId} via ${def.name}`);
+  // Reserve this attempt atomically: the stop switch, the rate limits and the action's state
+  // are checked and the attempt recorded in one transaction, so two workers (or a late one)
+  // cannot both send, and concurrent sends cannot both fit under the same limit.
+  const ts = now();
+  const attempt = tx(() => {
+    if (isKilled()) return { halted: true };
+    const w = rateLimitDelay(a.connector);
+    if (w > 0) return { wait: w };
+    const claimed = q.run(`UPDATE actions SET status = 'running', started_at = ?, attempts = attempts + 1, last_error = NULL, updated_at = ? WHERE id = ? AND status = ?`, ts, ts, actionId, a.status);
+    if (!claimed.changes) return { lost: true };
+    const r = q.run('INSERT INTO action_attempts (action_id, connector, integration_id, started_at) VALUES (?, ?, ?, ?)', actionId, a.connector, integ.id ?? null, ts);
+    return { id: Number(r.lastInsertRowid) };
+  });
+  if (attempt.halted) throw new HaltedError();
+  if (attempt.wait) throw new DeferError(Date.now() + attempt.wait, `Rate limit for ${a.connector}; retry in ${Math.ceil(attempt.wait / 60000)} min`);
+  if (attempt.lost) return { skipped: 'another worker took this action' };
+  const settle = (outcome, detail = null) => q.run('UPDATE action_attempts SET outcome = ?, detail = ?, finished_at = ? WHERE id = ?', outcome, detail, now(), attempt.id);
+  emit('action', { id: actionId, status: 'running' });
+  log.info(`Executing action #${actionId} via ${def.name} (account: ${integ.label || 'environment'})`);
   try {
     const res = await def.publish(integ.config, payload, { signal, idempotencyKey: a.idempotency_key });
     const status = res.state === 'published' && !res.terminal ? 'published' : 'submitted';
     touch(actionId, { status, external_id: res.externalId, external_url: res.url, finished_at: now(), result: { ...a.result, note: res.note || null, terminal: Boolean(res.terminal) } });
+    settle(status, res.url || null);
     q.run(`UPDATE contents SET status = 'used', updated_at = ? WHERE id = ?`, now(), c.id);
     q.run(`UPDATE opportunities SET status = 'done', updated_at = ? WHERE id = ?`, now(), a.opportunity_id);
     setIntegrationStatus(integ.id, 'ok');
@@ -328,25 +402,32 @@ export async function executeAction(actionId, { signal } = {}) {
     return { status, url: res.url };
   } catch (err) {
     if (signal?.aborted) {
+      settle('unknown', 'aborted in flight');
       touch(actionId, { status: 'needs_review', last_error: `Aborted while the request was in flight (${signal.reason?.message || 'emergency stop'}). Check the platform for the post before retrying.` });
       throw err;
     }
     if (err.status === 401 || err.status === 403) setIntegrationStatus(integ.id, 'error', err.message);
-    if (err.network && a.connector !== 'mastodon') {
+    // A network error or a server error (5xx) may have been processed anyway. Only a
+    // connector with provider-side idempotency may be retried blindly; anything else waits
+    // for a person to check the platform, so a post is never sent twice.
+    const ambiguous = err.network || err.status >= 500;
+    if (ambiguous && !IDEMPOTENT.has(a.connector)) {
+      settle('unknown', err.message);
       touch(actionId, { status: 'needs_review', last_error: `Outcome unknown (${err.message}). Check the platform before retrying.` });
-      log.warn(`Action #${actionId}: outcome unknown after network error — marked for review`);
+      log.warn(`Action #${actionId}: outcome unknown after ${err.network ? 'a network error' : `HTTP ${err.status}`} — marked for review`);
       return { needsReview: true };
     }
     if (err.retryable && !err.permanent) {
+      settle('retry', err.message);
       touch(actionId, { status: 'approved', last_error: err.message });
       throw err;
     }
+    settle('failed', err.message);
     touch(actionId, { status: 'failed', last_error: err.message, finished_at: now() });
     log.error(`Action #${actionId} failed: ${err.message}`);
     throw permanent(err.message);
   }
 }
-
 function recordBacklink(a, sourceUrl, link) {
   const ts = now();
   q.run(

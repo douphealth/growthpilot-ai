@@ -2,7 +2,9 @@ import Anthropic from '@anthropic-ai/sdk';
 import { betaZodOutputFormat } from '@anthropic-ai/sdk/helpers/beta/zod';
 import { q, now, tx } from '../db.js';
 import { getSettings } from '../settings.js';
+import { z } from 'zod';
 import { loadIntegration } from '../integrations.js';
+import { http } from '../lib/http.js';
 
 export class BudgetExceededError extends Error {
   constructor(spent, limit, needed = 0) {
@@ -39,12 +41,29 @@ function client() {
   const key = integ?.config?.apiKey;
   if (!key) throw new LlmUnavailableError();
   if (cachedClient && cachedKey === key) return cachedClient;
-  cachedClient = new Anthropic({ apiKey: key, maxRetries: 3, timeout: 10 * 60 * 1000 });
+  // No SDK-internal retries: each attempt gets its own budget reservation, and the job
+  // queue retries with backoff. Hidden retries could each be billed against one reservation.
+  cachedClient = new Anthropic({ apiKey: key, maxRetries: 0, timeout: 10 * 60 * 1000 });
   cachedKey = key;
   return cachedClient;
 }
 
-export const llmAvailable = () => Boolean(loadIntegration('anthropic')?.config?.apiKey);
+/**
+ * The configured writing/analysis provider: Anthropic when connected, otherwise an
+ * OpenAI-compatible endpoint the owner connected. null = no AI; everything runs without it.
+ */
+export function llmProvider() {
+  const preferred = getSettings().llm.provider || 'anthropic';
+  const anth = loadIntegration('anthropic');
+  const compat = loadIntegration('openai_compatible');
+  const has = { anthropic: Boolean(anth?.config?.apiKey), openai_compatible: Boolean(compat?.config?.model && compat?.config?.baseUrl) };
+  if (has[preferred]) return preferred === 'anthropic' ? { kind: 'anthropic' } : { kind: 'openai_compatible', config: compat.config };
+  if (has.anthropic) return { kind: 'anthropic' };
+  if (has.openai_compatible) return { kind: 'openai_compatible', config: compat.config };
+  return null;
+}
+
+export const llmAvailable = () => Boolean(llmProvider());
 
 export function priceFor(model) {
   const p = getSettings().llm.pricing || {};
@@ -64,7 +83,7 @@ const costOf = (price, inputTokens, outputTokens) => (inputTokens * price.input 
 export function spentTodayUsd() {
   const day = new Date().toISOString().slice(0, 10);
   return q.get(
-    `SELECT COALESCE(SUM(CASE WHEN status IN ('reserved', 'expired') THEN estimate_usd ELSE cost_usd END), 0) AS s
+    `SELECT COALESCE(SUM(CASE WHEN status IN ('reserved', 'expired', 'unreconciled') THEN estimate_usd ELSE cost_usd END), 0) AS s
      FROM llm_usage WHERE ts >= ? AND status != 'released'`, `${day}T00:00:00.000Z`,
   ).s;
 }
@@ -113,9 +132,24 @@ export function settleBudget(reservation, { model, inputTokens = 0, outputTokens
   return cost;
 }
 
-/** A call that failed before the provider produced a response: nothing was billed. */
+/** A call the provider rejected before doing any work: nothing was billed. */
 export function releaseBudget(reservation) {
   q.run(`UPDATE llm_usage SET status = 'released' WHERE id = ? AND status = 'reserved'`, reservation.id);
+}
+
+/**
+ * A call whose billing is unknown (timeout, dropped connection, server error, abort while in
+ * flight): the provider may have done — and charged for — the work. Its worst-case estimate
+ * stays counted against the budget.
+ */
+export function holdBudget(reservation, reason) {
+  q.run(`UPDATE llm_usage SET status = 'unreconciled', pricing = 'unknown' WHERE id = ? AND status = 'reserved'`, reservation.id);
+}
+
+/** True only for answers that mean the request was refused before any model work. */
+export function notBilled(err) {
+  const s = err?.status;
+  return [400, 401, 403, 404, 413, 422, 429].includes(s);
 }
 
 /** Runs `call` inside a reservation; settles from its usage, or releases if it threw. */
@@ -126,7 +160,8 @@ export async function withBudget(opts, call) {
     res = await call();
   } catch (err) {
     if (err?.usage) settleBudget(reservation, err.usage);
-    else releaseBudget(reservation);
+    else if (notBilled(err)) releaseBudget(reservation);
+    else holdBudget(reservation, err?.message || err);
     throw err;
   }
   return { res, cost: settleBudget(reservation, opts.settle(res)) };
@@ -153,6 +188,9 @@ function assertUsable(res) {
  * Uses server-side refusal fallbacks so a policy decline is retried on the fallback model.
  */
 export async function generateStructured({ system, prompt, schema, purpose, siteId, effort, maxTokens = 16000, signal }) {
+  const provider = llmProvider();
+  if (!provider) throw new LlmUnavailableError();
+  if (provider.kind === 'openai_compatible') return generateCompatible({ cfg: provider.config, system, prompt, schema, purpose, siteId, maxTokens, signal });
   const s = getSettings().llm;
   const api = client();
   const { res } = await withBudget(
@@ -181,6 +219,50 @@ export async function generateStructured({ system, prompt, schema, purpose, site
   assertUsable(res);
   if (!res.parsed_output) throw new Error('Model returned no parseable structured output.');
   return { data: res.parsed_output, model: res.model };
+}
+
+/**
+ * Structured output from an OpenAI-compatible chat API (json_schema response format),
+ * validated with the same zod schema. Same reservation rules as Anthropic: the model needs a
+ * configured price, and uncertain outcomes keep their estimate counted.
+ */
+async function generateCompatible({ cfg, system, prompt, schema, purpose, siteId, maxTokens, signal }) {
+  const base = String(cfg.baseUrl).replace(/\/+$/, '');
+  const jsonSchema = z.toJSONSchema(schema);
+  const { res } = await withBudget(
+    {
+      provider: 'openai_compatible', model: cfg.model, purpose, siteId, maxOutputTokens: maxTokens,
+      inputTokens: estimateTokens(system, prompt, JSON.stringify(jsonSchema)),
+      settle: (r) => ({ model: cfg.model, inputTokens: r.usage?.prompt_tokens || 0, outputTokens: r.usage?.completion_tokens || 0 }),
+    },
+    async () => {
+      try {
+        return (await http(`${base}/chat/completions`, {
+          method: 'POST',
+          headers: cfg.apiKey ? { authorization: `Bearer ${cfg.apiKey}` } : {},
+          json: {
+            model: cfg.model,
+            max_tokens: maxTokens,
+            messages: [{ role: 'system', content: system }, { role: 'user', content: prompt }],
+            response_format: { type: 'json_schema', json_schema: { name: 'output', strict: true, schema: jsonSchema } },
+          },
+          signal, timeoutMs: 10 * 60_000, retries: 0,
+        })).json();
+      } catch (err) {
+        throw Object.assign(err, { status: err.status });
+      }
+    },
+  );
+  const choice = res.choices?.[0];
+  if (choice?.finish_reason === 'length') throw new Error('Model output hit max_tokens before finishing.');
+  if (choice?.message?.refusal) throw Object.assign(new Error(`The model declined this request: ${choice.message.refusal}`), { permanent: true });
+  let parsed;
+  try {
+    parsed = schema.parse(JSON.parse(choice?.message?.content || ''));
+  } catch (err) {
+    throw new Error(`Model returned output that does not match the expected structure: ${err.message.slice(0, 200)}`);
+  }
+  return { data: parsed, model: res.model || cfg.model };
 }
 
 /**

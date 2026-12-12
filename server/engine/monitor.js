@@ -22,13 +22,20 @@ export function putMetric(siteId, source, metric, date, value, dim = '') {
 export const BACKFILL_DAYS = 90;
 const hasHistory = (siteId, source) => Boolean(q.get('SELECT 1 FROM metrics WHERE site_id = ? AND source = ? LIMIT 1', siteId, source));
 
-/** Runs a GA4 report page by page until every row is read (the API caps one page at 100k). */
+/**
+ * Runs a GA4 report page by page until every row is read (the API caps one page at 100k).
+ * Throws when the report has more rows than `maxRows`: a partial import would replace
+ * complete data with a truncated window, so nothing is stored instead.
+ */
 export async function ga4AllRows(g, integ, property, body, { pageSize = 10000, maxRows = 200000 } = {}) {
   const rows = [];
-  for (let offset = 0; offset < maxRows; offset += pageSize) {
+  let total = 0;
+  for (let offset = 0; ; offset += pageSize) {
     const res = await g.ga4Report(integ, property, { ...body, limit: pageSize, offset });
+    total = res.rowCount ?? total;
     rows.push(...(res.rows || []));
-    if (!res.rows?.length || rows.length >= (res.rowCount ?? 0)) break;
+    if (!res.rows?.length || rows.length >= total) break;
+    if (rows.length >= maxRows) throw new Error(`GA4 report has ${total} rows, more than the ${maxRows} one sync reads; the previous data was kept`);
   }
   return rows;
 }

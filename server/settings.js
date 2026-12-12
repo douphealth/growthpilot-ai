@@ -3,6 +3,8 @@ import { q, now, parseJson } from './db.js';
 export const DEFAULT_SETTINGS = {
   kill_switch: false,
   llm: {
+    // Which connected provider writes and analyses when both are connected.
+    provider: 'anthropic',
     model: 'claude-opus-5-5',
     effort: 'medium',
     // USD per million tokens, used to meter spend against the daily budget.
@@ -119,6 +121,7 @@ export function updateSettings(patch) {
   for (const [k, v] of Object.entries(next.scoring.weights)) {
     if (!(v >= 0 && v <= 1)) throw new Error(`scoring.weights.${k} must be between 0 and 1`);
   }
+  if (!['anthropic', 'openai_compatible'].includes(next.llm?.provider ?? 'anthropic')) throw new Error('llm.provider must be anthropic or openai_compatible');
   const sib = next.siblings || {};
   const ghName = /^[A-Za-z0-9_.-]{1,100}$/;
   if (!ghName.test(sib.owner || '') || !ghName.test(sib.branch || '') || !Array.isArray(sib.repos) || !sib.repos.every((r) => ghName.test(r)) || !(sib.indexnow_owner === '' || ghName.test(sib.indexnow_owner || ''))) {

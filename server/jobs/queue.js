@@ -1,3 +1,4 @@
+import crypto from 'node:crypto';
 import { q, now, parseJson } from '../db.js';
 import { emit } from '../lib/log.js';
 
@@ -35,6 +36,10 @@ export function enqueue(type, payload = {}, { runAt = Date.now(), dedupeKey = nu
  * jobs already running goes first, so one site's backlog cannot starve the others.
  */
 export function claim(workerId) {
+  // Each claim gets its own token. Finishing a job is conditional on still holding it, so a
+  // worker that overran and lost its claim (recovered, re-claimed) cannot overwrite the newer
+  // attempt's state.
+  const token = `${workerId}#${crypto.randomUUID().slice(0, 12)}`;
   const row = q.get(
     `UPDATE jobs SET status = 'running', locked_by = ?, locked_at = ?, attempts = attempts + 1
      WHERE id = (
@@ -44,35 +49,49 @@ export function claim(workerId) {
          j.run_at ASC, j.id ASC
        LIMIT 1)
      RETURNING *`,
-    workerId, now(), now(),
+    token, now(), now(),
   );
   if (!row) return null;
   return { ...row, payload: parseJson(row.payload, {}) };
 }
 
+// Matches only the claim this job object came from.
+const FENCE = `AND status = 'running' AND locked_by IS ?`;
+const held = (r, job) => {
+  if (r.changes) return true;
+  emit('job', { id: job.id, type: job.type, status: 'fenced' });
+  return false;
+};
+
+/** @returns false when this worker no longer holds the claim (nothing was changed). */
 export function complete(job, result = null) {
-  q.run(`UPDATE jobs SET status = 'done', result = ?, finished_at = ?, locked_by = NULL, last_error = NULL WHERE id = ?`, result, now(), job.id);
+  const r = q.run(`UPDATE jobs SET status = 'done', result = ?, finished_at = ?, locked_by = NULL, last_error = NULL WHERE id = ? ${FENCE}`, result, now(), job.id, job.locked_by ?? null);
+  if (!held(r, job)) return false;
   emit('job', { id: job.id, type: job.type, status: 'done' });
+  return true;
 }
 
 /** Records a failure; retries with exponential backoff + jitter until max_attempts, then marks dead. */
 export function fail(job, err, { permanent = false } = {}) {
   const message = String(err?.message || err).slice(0, 2000);
   const dead = permanent || job.attempts >= job.max_attempts;
+  let r;
   if (dead) {
-    q.run(`UPDATE jobs SET status = 'dead', last_error = ?, finished_at = ?, locked_by = NULL WHERE id = ?`, message, now(), job.id);
+    r = q.run(`UPDATE jobs SET status = 'dead', last_error = ?, finished_at = ?, locked_by = NULL WHERE id = ? ${FENCE}`, message, now(), job.id, job.locked_by ?? null);
   } else {
     const delay = Math.min(3600_000, 30_000 * 2 ** (job.attempts - 1)) + Math.floor(Math.random() * 5000);
     const wait = Math.max(delay, err?.retryAfterMs || 0);
-    q.run(`UPDATE jobs SET status = 'queued', last_error = ?, run_at = ?, locked_by = NULL WHERE id = ?`, message, iso(Date.now() + wait), job.id);
+    r = q.run(`UPDATE jobs SET status = 'queued', last_error = ?, run_at = ?, locked_by = NULL WHERE id = ? ${FENCE}`, message, iso(Date.now() + wait), job.id, job.locked_by ?? null);
   }
+  if (!held(r, job)) return dead;
   emit('job', { id: job.id, type: job.type, status: dead ? 'dead' : 'retrying', error: message });
   return dead;
 }
 
 /** Re-queues without spending an attempt (rate limits, kill switch, budget windows). */
 export function defer(job, runAtMs, reason) {
-  q.run(`UPDATE jobs SET status = 'queued', run_at = ?, attempts = MAX(0, attempts - 1), locked_by = NULL, last_error = ? WHERE id = ?`, iso(runAtMs), reason || null, job.id);
+  const r = q.run(`UPDATE jobs SET status = 'queued', run_at = ?, attempts = MAX(0, attempts - 1), locked_by = NULL, last_error = ? WHERE id = ? ${FENCE}`, iso(runAtMs), reason || null, job.id, job.locked_by ?? null);
+  if (!held(r, job)) return;
   emit('job', { id: job.id, type: job.type, status: 'deferred', reason });
 }
 
@@ -82,7 +101,8 @@ export function cancelJob(id) {
 
 /** Ends a claimed job without running or retrying it (e.g. its site was deleted). */
 export function cancelClaimed(job, reason) {
-  q.run(`UPDATE jobs SET status = 'cancelled', finished_at = ?, locked_by = NULL, last_error = ? WHERE id = ?`, now(), reason, job.id);
+  const r = q.run(`UPDATE jobs SET status = 'cancelled', finished_at = ?, locked_by = NULL, last_error = ? WHERE id = ? ${FENCE}`, now(), reason, job.id, job.locked_by ?? null);
+  if (!held(r, job)) return;
   emit('job', { id: job.id, type: job.type, status: 'cancelled' });
 }
 

@@ -56,6 +56,7 @@ function OverviewTab({ d, reload }) {
                 <div className="mb-1 font-medium text-zinc-700">Last cycle</div>
                 {sum.new_opportunities} new opportunities · {sum.qualified} qualified · {sum.actions_created} actions prepared
                 {sum.generation_stopped && <div className="mt-1 text-amber-700">{sum.generation_stopped}</div>}
+                {sum.awaiting_writer > 0 && <div className="mt-1 text-zinc-500">{sum.awaiting_writer} need original writing — use Write, or connect an AI provider</div>}
                 <div className="mt-2 flex flex-wrap gap-1">{Object.entries(sum.sources || {}).map(([k, v]) => <Badge key={k} tone={v.status === 'ok' ? 'green' : v.status === 'unavailable' ? 'gray' : 'red'} title={v.error || ''}>{k}{v.status === 'ok' ? ` +${v.new}` : ` ${v.status}`}</Badge>)}</div>
               </div>
             )}
@@ -152,9 +153,10 @@ function OpportunitiesTab({ site }) {
                       <td className="whitespace-nowrap px-4 py-3 text-right" onClick={(e) => e.stopPropagation()}>
                         <div className="flex items-center justify-end gap-1.5">
                           {['new', 'drafted'].includes(o.status) && <>
-                            {aiOn && <Button size="sm" variant="primary" loading={busy === `g${o.id}`} onClick={() => generate(o)}><Icon name="sparkles" className="size-3.5" />Draft with AI</Button>}
-                            {o.kind !== 'indexing' && <Button size="sm" variant={aiOn ? 'secondary' : 'primary'} onClick={() => setWriting(o)}><Icon name="edit" className="size-3.5" />Write</Button>}
-                            {!aiOn && o.kind === 'indexing' && <Button size="sm" variant="primary" loading={busy === `g${o.id}`} onClick={() => generate(o)}>Prepare ping</Button>}
+                            {o.kind === 'indexing'
+                              ? <Button size="sm" variant="primary" loading={busy === `g${o.id}`} onClick={() => generate(o)}>Prepare ping</Button>
+                              : (aiOn || o.draft_without_ai) && <Button size="sm" variant="primary" loading={busy === `g${o.id}`} onClick={() => generate(o)} title={aiOn ? undefined : 'Filled from the page\'s own title, description and headings — no AI'}><Icon name="sparkles" className="size-3.5" />{aiOn ? 'Draft with AI' : 'Draft from page'}</Button>}
+                            {o.kind !== 'indexing' && <Button size="sm" variant={aiOn || o.draft_without_ai ? 'secondary' : 'primary'} onClick={() => setWriting(o)}><Icon name="edit" className="size-3.5" />Write</Button>}
                           </>}
                           {['new', 'blocked'].includes(o.status) && <button className="rounded-md p-1.5 text-zinc-400 transition hover:bg-zinc-100 hover:text-zinc-700" title="Dismiss" aria-label={`Dismiss ${o.title}`} onClick={() => setSt(o, 'dismissed')}><Icon name="close" className="size-3.5" /></button>}
                           {['dismissed', 'expired'].includes(o.status) && <Button size="sm" variant="ghost" onClick={() => setSt(o, 'new')}>Restore</Button>}

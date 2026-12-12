@@ -251,14 +251,16 @@ test('Search Console: only finalised days are stored, and the first sync backfil
   }
 });
 
-test('referral traffic counts for a channel only from its first publication on', () => {
+test('untagged referral traffic is context only: never credited, and counted only from the first publication on', () => {
   const opp = addOpp(siteA, { channel: 'reddit', kind: 'discussion', status: 'done' });
   addAction(siteA, { channel: 'reddit', connector: 'manual', status: 'published', opportunity_id: opp, finished_at: daysAgo(10) });
   const put = (date, v) => q.run(`INSERT INTO metrics (site_id, source, metric, dim, date, value, collected_at) VALUES (?, 'ga4_referral', 'sessions', 'reddit.com', ?, ?, ?)`, siteA, date, v, ts());
   put(daysAgo(20).slice(0, 10), 500); // an unrelated thread, before anything was posted
   put(daysAgo(5).slice(0, 10), 12);
   optimizeSite(siteA);
-  assert.equal(q.get(`SELECT sessions FROM channel_stats WHERE site_id = ? AND channel = 'reddit'`, siteA).sessions, 12);
+  const st = q.get(`SELECT sessions, key_events, referral_sessions FROM channel_stats WHERE site_id = ? AND channel = 'reddit'`, siteA);
+  assert.equal(st.referral_sessions, 12);
+  assert.equal(st.sessions, 0, 'a reddit.com visit after our post may come from any thread: it is not attributed');
 });
 
 test('SSRF guard: every IPv6 spelling of a private IPv4 address is refused', () => {

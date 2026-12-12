@@ -87,7 +87,9 @@ export function expectedValue(o, factors, model, automated) {
   const keyEvents = sessions * conv;
   const revenue = sessions * revPer;
   const pSuccess = st && st.attempts ? (1 + st.published) / (2 + st.attempts) : automated ? 0.85 : 0.7;
-  const value = model.unit === 'money' ? revenue + keyEvents * model.vpk : model.unit === 'key_events' ? keyEvents : sessions;
+  // Where GA4 records revenue, purchases are usually key events too: adding a value per key
+  // event on top would count the same sale twice, so the set value applies only without revenue.
+  const value = model.unit === 'money' ? revenue + (model.revPerSession > 0 ? 0 : keyEvents * model.vpk) : model.unit === 'key_events' ? keyEvents : sessions;
   const costMinutes = automated ? REVIEW_MINUTES : COST_MINUTES[kind] ?? 20;
   const ev = pSuccess * value;
   const r = (x, d = 2) => Math.round(x * 10 ** d) / 10 ** d;
