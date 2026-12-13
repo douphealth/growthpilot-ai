@@ -8,6 +8,7 @@ import { checkBacklink } from '../lib/page.js';
 import { qualityOf } from './content.js';
 import { domainOf } from '../lib/text.js';
 import { indexnowDecision } from './siblings.js';
+import { pageChangedAt } from './analyze.js';
 import { bindingFor, bindingMismatch, rulesHold } from './policy.js';
 import { logger, emit } from '../lib/log.js';
 
@@ -129,6 +130,16 @@ export function createAction(contentId, { createdBy = 'user', cooldownDays = nul
     ? sealApproval(null, payload, bindingOf(connector, integ, c, 'policy'))
     : { approved_payload: null, approved_hash: null, approved_binding: null, approved_at: null, target_url: payload.link };
   const id = tx(() => {
+    // Never two in-flight actions for one opportunity, whatever number of drafts it took, and
+    // never a second post to a third-party destination (a thread, list or publication). Your
+    // own accounts may be posted to again once the earlier post is live, within the cooldown.
+    // A sealed approval is never replaced.
+    const done = o.source === 'own-channel' ? ",'published','verified'" : '';
+    const live = q.get(
+      `SELECT id, status FROM actions WHERE opportunity_id = ? AND status NOT IN ('cancelled', 'failed'${done}) AND idempotency_key != ? LIMIT 1`,
+      o.id, `content:${c.id}`,
+    );
+    if (live) throw permanent(`This opportunity already has action #${live.id} (${live.status}); cancel or reject it before preparing another`);
     if (cooldownDays && o.target) {
       const since = new Date(Date.now() - cooldownDays * 86400_000).toISOString();
       const clash = q.get(
@@ -353,9 +364,24 @@ async function runAction(actionId, { signal } = {}) {
   }
   if (policy === 'approval' && binding.approved_by !== 'user') return back('This channel now requires approval');
 
+  // The destination is checked again at send time: its rules may now prohibit or be unknown,
+  // and the owner may have paused the channel since approval.
+  const opp = a.opportunity_id ? q.get('SELECT * FROM opportunities WHERE id = ?', a.opportunity_id) : null;
+  const hold = opp && rulesHold(opp);
+  if (hold && /prohibit/.test(hold)) {
+    touch(actionId, { status: 'cancelled', last_error: `Not sent: ${hold}`, finished_at: now() });
+    log.warn(`Action #${actionId} cancelled at send time: ${hold}`);
+    return { held: hold };
+  }
+  if (hold) return back(hold);
+  const chan = q.get('SELECT paused, manual_override FROM channel_stats WHERE site_id = ? AND channel = ?', a.site_id, a.channel);
+  if (chan?.paused && chan.manual_override) return back('You paused this channel');
+
   if (a.connector === 'indexnow') {
-    const opp = q.get('SELECT discovered_at FROM opportunities WHERE id = ?', a.opportunity_id);
-    const d = await indexnowDecision(site.domain, payload.canonical, { changedAt: opp?.discovered_at });
+    // When the page content actually changed (content fingerprints), not when GrowthPilot
+    // first noticed the opportunity: a sibling's later send of the same version holds this one.
+    const changedAt = pageChangedAt(a.site_id) || opp?.discovered_at;
+    const d = await indexnowDecision(site.domain, payload.canonical, { changedAt });
     if (d.defer) throw new DeferError(Date.now() + 6 * 3600_000, `Held: ${d.reason}`);
     if (!d.go) {
       touch(actionId, { status: 'cancelled', last_error: `Held to avoid a duplicate send: ${d.reason}`, finished_at: now() });

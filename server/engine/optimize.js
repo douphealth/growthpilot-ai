@@ -1,6 +1,6 @@
 import { q, now, parseJson, tx } from '../db.js';
 import { scoreSite } from './score.js';
-import { WINDOW_DAYS, MATURITY_DAYS, maturity, priorSessions } from './value.js';
+import { WINDOW_DAYS, MATURITY_DAYS, maturity, priorSessions, ga4Status } from './value.js';
 import { logger } from '../lib/log.js';
 
 const REFERRAL_CHANNEL = [
@@ -10,7 +10,7 @@ const REFERRAL_CHANNEL = [
   [/(^|\.)alternativeto\.net$/, 'directory'],
 ];
 // GA4 normally processes a day within 1-2 days; older than this, its data is stale.
-export const GA4_STALE_DAYS = 4;
+export { GA4_STALE_DAYS } from './value.js';
 const channelForReferrer = (src) => REFERRAL_CHANNEL.find(([re]) => re.test(String(src).toLowerCase()))?.[1] || null;
 
 export { WINDOW_DAYS, MATURITY_DAYS };
@@ -40,9 +40,7 @@ export function optimizeSite(siteId) {
     .map((a) => ({ ...a, result: parseJson(a.result, {}), predicted: parseJson(a.predicted, null) }));
   // GA4 counts only while its data is current: a sync that stopped days ago must not make
   // every recent publication look like it brought no traffic.
-  const ga4Latest = q.get(`SELECT MAX(date) AS d FROM metrics WHERE site_id = ? AND source = 'ga4'`, siteId)?.d;
-  const ga4Fresh = Boolean(ga4Latest) && ga4Latest >= new Date(Date.now() - GA4_STALE_DAYS * 86400_000).toISOString().slice(0, 10);
-  const ga4Connected = Boolean(site.ga4_property) && ga4Fresh;
+  const ga4Connected = ga4Status(siteId).usable;
   const ga4From = q.get(`SELECT MIN(date) AS d FROM metrics WHERE site_id = ? AND source IN ('ga4', 'ga4_utm', 'ga4_referral')`, siteId)?.d;
 
   const stats = {};
@@ -69,18 +67,33 @@ export function optimizeSite(siteId) {
       s.prior_sessions += f * priorSessions(a.opp_kind || 'discussion');
     }
   }
-  // UTM-attributed outcomes (utm_source = channel, utm_content = opp<ID>)
-  const oppOutcome = {};
-  for (const m of q.all(`SELECT metric, dim, SUM(value) AS v FROM metrics WHERE site_id = ? AND source = 'ga4_utm' AND date >= ? GROUP BY metric, dim`, siteId, since)) {
-    const [src, content] = m.dim.split('|');
-    const s = ch(src);
-    s[m.metric] += m.v;
-    const opp = /^opp(\d+)$/.exec(content || '')?.[1];
-    if (opp) {
-      oppOutcome[opp] = oppOutcome[opp] || { sessions: 0, key_events: 0, revenue: 0 };
-      oppOutcome[opp][m.metric] += m.v;
-    }
+  // The publication behind each opportunity: one per opportunity (the earliest that went
+  // live), whatever number of drafts or retries it took. Outcomes are credited to these only.
+  const published = {};
+  for (const a of actions) {
+    if (!['published', 'verified'].includes(outcome(a)) || !a.opportunity_id || !a.finished_at) continue;
+    const p = published[a.opportunity_id];
+    if (!p || a.finished_at < p.finished_at) published[a.opportunity_id] = a;
   }
+  // UTM-attributed outcomes (utm_source = channel, utm_content = opp<ID>), credited to the
+  // channel of the action that actually published, from its publication date on. Tagged visits
+  // that match no publication (a draft link copied elsewhere, an older post) are not credit.
+  const oppOutcome = {};
+  let unmatched = 0;
+  for (const m of q.all(`SELECT metric, dim, date, SUM(value) AS v FROM metrics WHERE site_id = ? AND source = 'ga4_utm' AND date >= ? GROUP BY metric, dim, date`, siteId, since)) {
+    const opp = /^opp(\d+)$/.exec(m.dim.split('|')[1] || '')?.[1];
+    const pub = opp && published[opp];
+    if (!pub || m.date < pub.finished_at.slice(0, 10)) {
+      if (m.metric === 'sessions') unmatched += m.v;
+      continue;
+    }
+    ch(pub.channel)[m.metric] += m.v;
+    const o = (oppOutcome[opp] = oppOutcome[opp] || { sessions: 0, key_events: 0, revenue: 0, horizon_sessions: 0 });
+    o[m.metric] += m.v;
+    // What the value model forecasts is the first MATURITY_DAYS after publication.
+    if (m.metric === 'sessions' && Date.parse(m.date) < Date.parse(pub.finished_at.slice(0, 10)) + MATURITY_DAYS * 86400_000) o.horizon_sessions += m.v;
+  }
+  if (unmatched) log.info(`${unmatched} tagged sessions match no publication in the window and were not credited`);
   // Plain referrals for channels where links carry no UTM (communities, lists, directories).
   // Context only, never credit: a visit from reddit.com after our post may come from any
   // thread. They are kept apart (referral_sessions), never added to attributed sessions,
@@ -155,9 +168,11 @@ export function optimizeSite(siteId) {
 
   // Messaging angles: only when at least two angles have attributed traffic.
   const angles = {};
-  for (const c of q.all('SELECT opportunity_id, angle FROM contents WHERE site_id = ? AND angle IS NOT NULL AND opportunity_id IS NOT NULL', siteId)) {
-    const out = oppOutcome[c.opportunity_id];
-    if (!out) continue;
+  // One credit per publication, to the angle of the draft that was actually published.
+  for (const a of Object.values(published)) {
+    const c = q.get('SELECT angle FROM contents WHERE id = ? AND angle IS NOT NULL', a.content_id);
+    const out = oppOutcome[a.opportunity_id];
+    if (!c || !out) continue;
     angles[c.angle] = angles[c.angle] || { sessions: 0, key_events: 0, n: 0 };
     angles[c.angle].sessions += out.sessions;
     angles[c.angle].key_events += out.key_events;
@@ -176,11 +191,13 @@ export function optimizeSite(siteId) {
     let predicted = 0;
     let measured = 0;
     let n = 0;
-    for (const a of actions) {
-      if (!a.predicted || !['published', 'verified'].includes(outcome(a)) || !a.opportunity_id) continue;
-      if (!(Date.parse(a.finished_at || a.updated_at) <= matureBefore) || !(a.finished_at?.slice(0, 10) >= ga4From)) continue;
+    // Same horizon on both sides: sessions in the first MATURITY_DAYS after publication,
+    // against the forecast for that period. Each opportunity counts once.
+    for (const a of Object.values(published)) {
+      if (!a.predicted) continue;
+      if (!(Date.parse(a.finished_at) <= matureBefore) || !(a.finished_at.slice(0, 10) >= ga4From)) continue;
       predicted += a.predicted.sessions || 0;
-      measured += oppOutcome[a.opportunity_id]?.sessions || 0;
+      measured += oppOutcome[a.opportunity_id]?.horizon_sessions || 0;
       n++;
     }
     if (n >= 3) {
@@ -200,7 +217,19 @@ export function optimizeSite(siteId) {
   }
 
   // AI visibility trend
-  const vis = q.all(`SELECT substr(created_at, 1, 10) AS d, SUM(samples) AS s, SUM(mentioned) AS m, SUM(cited) AS c FROM visibility_runs WHERE site_id = ? GROUP BY d ORDER BY d DESC LIMIT 2`, siteId);
+  // Compared only across the prompt × provider × model cells measured on both days, so a
+  // change in which prompts or providers answered is not reported as a change in visibility.
+  const days = q.all(`SELECT DISTINCT substr(created_at, 1, 10) AS d FROM visibility_runs WHERE site_id = ? AND samples > 0 ORDER BY d DESC LIMIT 2`, siteId).map((r) => r.d);
+  const vis = [];
+  if (days.length === 2) {
+    const cells = (d) => Object.fromEntries(q.all(
+      `SELECT prompt_id || '|' || provider || '|' || model AS k, SUM(samples) AS s, SUM(mentioned) AS m, SUM(cited) AS c FROM visibility_runs WHERE site_id = ? AND substr(created_at, 1, 10) = ? AND samples > 0 GROUP BY k`, siteId, d,
+    ).map((r) => [r.k, r]));
+    const [now0, prev] = [cells(days[0]), cells(days[1])];
+    const shared = Object.keys(now0).filter((k) => prev[k]);
+    const sum = (m, d) => shared.reduce((acc, k) => ({ d, s: acc.s + m[k].s, m: acc.m + m[k].m, c: acc.c + m[k].c, cells: shared.length }), { d, s: 0, m: 0, c: 0 });
+    if (shared.length) vis.push(sum(now0, days[0]), sum(prev, days[1]));
+  }
   if (vis.length === 2 && vis[0].s && vis[1].s) {
     const a = vis[0].m / vis[0].s;
     const b = vis[1].m / vis[1].s;

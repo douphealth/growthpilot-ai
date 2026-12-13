@@ -174,6 +174,24 @@ export async function analyzeSite(siteId, { signal } = {}) {
   }
 }
 
+/**
+ * When the page's current content was first observed: the oldest analysis in the latest run
+ * of analyses that share its content hash. Null when no fingerprint is recorded (analyses made
+ * before content hashes existed), so callers can fall back explicitly.
+ */
+export function pageChangedAt(siteId) {
+  let hash = null;
+  let at = null;
+  for (const r of q.all('SELECT page, created_at FROM analyses WHERE site_id = ? ORDER BY id DESC LIMIT 200', siteId)) {
+    const h = parseJson(r.page, {}).content_hash;
+    if (!h) break;
+    if (hash && h !== hash) break;
+    hash = h;
+    at = r.created_at;
+  }
+  return at;
+}
+
 export function latestAnalysis(siteId) {
   const row = q.get('SELECT * FROM analyses WHERE site_id = ? ORDER BY id DESC LIMIT 1', siteId);
   if (!row) return null;

@@ -91,6 +91,40 @@ export function eligibleCandidates(siteId, s = getSettings().autopilot) {
 }
 
 /**
+ * Works down each lane's ranked candidates until its quota is filled. A candidate that is
+ * skipped (cooldown, blocked draft, failure) or needs a writer is backfilled by the next one;
+ * a target is tried once per cycle; at most `maxTries` drafts are attempted in all.
+ * tryOne returns 'created' | 'skipped' | 'free' (nothing attempted) | 'stop'.
+ */
+export async function fillLanes(lanes, quota, { maxTries, stop, tryOne }) {
+  const used = new Set();
+  const tally = { created: 0, tries: 0, duplicate_target: 0, stopped: false };
+  for (const lane of ['exec', 'manual']) {
+    for (const o of lanes[lane]) {
+      if (quota[lane] <= 0) break;
+      if (stop() || tally.tries >= maxTries) return tally;
+      if (o.target && used.has(o.target)) {
+        tally.duplicate_target++;
+        continue;
+      }
+      const r = await tryOne(o, lane);
+      if (r === 'stop') {
+        tally.stopped = true;
+        return tally;
+      }
+      if (r === 'free') continue;
+      tally.tries++;
+      if (o.target) used.add(o.target);
+      if (r === 'created') {
+        quota[lane]--;
+        tally.created++;
+      }
+    }
+  }
+  return tally;
+}
+
+/**
  * One autopilot cycle: analyze (if stale) → discover → score → select → generate →
  * plan actions under the approval policy → monitor → learn → schedule the next cycle.
  */
@@ -116,54 +150,67 @@ export async function runCycle(siteId, { signal } = {}) {
 
   const pendingApprovals = q.get(`SELECT COUNT(*) AS n FROM actions WHERE site_id = ? AND status = 'pending_approval'`, siteId).n;
   const pendingManual = q.get(`SELECT COUNT(*) AS n FROM actions WHERE site_id = ? AND status = 'manual_todo'`, siteId).n;
-  const executable = candidates.filter((o) => EXECUTABLE[`${o.channel}:${o.kind}`] && loadIntegration(EXECUTABLE[`${o.channel}:${o.kind}`]));
-  const manual = candidates.filter((o) => !executable.includes(o));
-  const selected = [...executable.slice(0, s.max_actions_per_cycle), ...manual.slice(0, s.max_manual_tasks_per_cycle)];
-  // Room left under the caps; checked before each draft so the caps are never exceeded.
-  const room = { exec: MAX_PENDING_APPROVALS - pendingApprovals, manual: MAX_PENDING_MANUAL - pendingManual };
+  // The lane is the mode the action will really get: a connected integration whose channel is
+  // set to manual publishing produces a manual task, not an automated action.
+  const approval = getSettings().approval;
+  const laneOf = (o) => {
+    const conn = EXECUTABLE[`${o.channel}:${o.kind}`];
+    return conn && (approval[conn] || 'approval') !== 'manual' && loadIntegration(conn) ? 'exec' : 'manual';
+  };
+  const lanes = { exec: [], manual: [] };
+  for (const o of candidates) lanes[laneOf(o)].push(o);
+  // Quota per lane: the per-cycle maximum, never more than the room left under the caps on
+  // work waiting for a person. Skipped candidates (cooldown, blocked draft, needs a writer,
+  // duplicate target) are backfilled from the next best in the same lane.
+  const quota = {
+    exec: Math.max(0, Math.min(s.max_actions_per_cycle, MAX_PENDING_APPROVALS - pendingApprovals)),
+    manual: Math.max(0, Math.min(s.max_manual_tasks_per_cycle, MAX_PENDING_MANUAL - pendingManual)),
+  };
+  // Bounded: at most this many drafts are attempted per cycle, however many are skipped.
+  const maxTries = 3 * (quota.exec + quota.manual) + 3;
   const cooldownDays = getSettings().same_target_cooldown_days;
-  // never two selections for the same target in one cycle
-  const usedTargets = new Set();
-  let created = 0;
   let generationStopped = null;
   let awaitingWriter = 0;
   const stillOn = () => q.get('SELECT autopilot FROM sites WHERE id = ?', siteId)?.autopilot === 1;
-  for (const o of selected) {
-    if (signal?.aborted || isKilled()) break;
-    // Turned off (or deleted) while this cycle was running: prepare nothing further.
-    if (!stillOn()) break;
-    if (o.target && usedTargets.has(o.target)) continue;
-    const lane = executable.includes(o) ? 'exec' : 'manual';
-    if (room[lane] <= 0) continue;
-    usedTargets.add(o.target);
-    try {
-      const contentId = await generateContent(o.id, { signal, createdBy: 'autopilot' });
-      const c = q.get('SELECT status FROM contents WHERE id = ?', contentId);
-      if (c.status === 'blocked') continue;
-      const actionId = createAction(contentId, { createdBy: 'autopilot', cooldownDays });
-      const st = q.get('SELECT status FROM actions WHERE id = ?', actionId)?.status;
-      if (st === 'pending_approval' || st === 'manual_todo') room[lane]--;
-      created++;
-    } catch (err) {
-      if (err instanceof NeedsWriterError) {
-        // Not a failure: this format needs a person or an AI provider to write it.
-        awaitingWriter++;
-        usedTargets.delete(o.target);
-        continue;
+  const skipped = { cooldown: 0, blocked: 0, duplicate_target: 0, failed: 0 };
+  const tally = await fillLanes(lanes, quota, {
+    maxTries,
+    // Stopped, killed, or Autopilot turned off (or the site deleted) while the cycle ran.
+    stop: () => signal?.aborted || isKilled() || !stillOn(),
+    tryOne: async (o) => {
+      try {
+        const contentId = await generateContent(o.id, { signal, createdBy: 'autopilot' });
+        if (q.get('SELECT status FROM contents WHERE id = ?', contentId).status === 'blocked') {
+          skipped.blocked++;
+          return 'skipped';
+        }
+        createAction(contentId, { createdBy: 'autopilot', cooldownDays });
+        return 'created';
+      } catch (err) {
+        if (err instanceof NeedsWriterError) {
+          // Not a failure and no work done: this format needs a person or an AI provider.
+          awaitingWriter++;
+          return 'free';
+        }
+        if (err instanceof CooldownError) {
+          skipped.cooldown++;
+          log.info(`Skipped opportunity #${o.id}: ${err.message}`);
+          return 'skipped';
+        }
+        if (err instanceof BudgetExceededError || err instanceof LlmUnavailableError) {
+          generationStopped = err.message;
+          log.warn(`Content generation stopped: ${err.message}`);
+          return 'stop';
+        }
+        if (signal?.aborted) throw err;
+        skipped.failed++;
+        log.warn(`Could not prepare opportunity #${o.id}: ${err.message}`);
+        return 'skipped';
       }
-      if (err instanceof CooldownError) {
-        log.info(`Skipped opportunity #${o.id}: ${err.message}`);
-        continue;
-      }
-      if (err instanceof BudgetExceededError || err instanceof LlmUnavailableError) {
-        generationStopped = err.message;
-        log.warn(`Content generation stopped: ${err.message}`);
-        break;
-      }
-      if (signal?.aborted) throw err;
-      log.warn(`Could not prepare opportunity #${o.id}: ${err.message}`);
-    }
-  }
+    },
+  });
+  const created = tally.created;
+  skipped.duplicate_target = tally.duplicate_target;
 
   scheduleMonitors(siteId);
   optimizeSite(siteId);
@@ -176,11 +223,15 @@ export async function runCycle(siteId, { signal } = {}) {
   const intervalH = Math.min(s.max_interval_hours, s.base_interval_hours * 2 ** Math.min(state.empty_cycles, 3));
   state.cycles = (state.cycles || 0) + 1;
   state.interval_hours = intervalH;
-  state.last_summary = { at: now(), new_opportunities: disc.inserted, qualified, actions_created: created, generation_stopped: generationStopped, awaiting_writer: awaitingWriter, sources: disc.report };
+  state.last_summary = { at: now(), new_opportunities: disc.inserted, qualified, actions_created: created, generation_stopped: generationStopped, awaiting_writer: awaitingWriter, skipped, sources: disc.report };
   // Re-read: the user may have switched Autopilot off while this cycle ran. A cycle may
   // pause Autopilot, but it must never switch it back on.
   const current = q.get('SELECT autopilot, autopilot_state FROM sites WHERE id = ?', siteId);
   if (!current) return { skipped: 'site deleted during cycle' };
+  // Merge into what is stored now, not the copy read at the start: scheduleMonitors (and the
+  // user) may have written fields during the cycle, and the stale copy would erase them.
+  const stored = parseJson(current.autopilot_state, {});
+  for (const k of ['last_monitor_date']) if (stored[k] !== undefined) state[k] = stored[k];
   let autopilot = 1;
   if (current.autopilot !== 1) {
     autopilot = 0;
