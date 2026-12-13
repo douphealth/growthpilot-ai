@@ -10,7 +10,7 @@ import { latestAnalysis } from './analyze.js';
 import { logger } from '../lib/log.js';
 import { indexnowOwner } from './siblings.js';
 import { searchDemand } from './demand.js';
-import { cachedJson, dayStart, pruneCache } from '../lib/cache.js';
+import { cachedJson, cachedText, dayStart, pruneCache, recentlyRefused, markRefused } from '../lib/cache.js';
 
 const RECOMMEND_RE = /\b(recommend|recommendation|alternative|alternatives|looking for|best (tool|way|app|resource)|any (good|tools?)|suggest|which (tool|app|service)|what do you use|how do (i|you))\b/i;
 const SELF_PROMO_BAN_RE = /(no|don't|do not|zero)[^.]{0,40}(self[- ]?promo|promotion|advertis|spam|marketing|links to your own)/i;
@@ -79,6 +79,10 @@ async function reddit(ctx) {
   const out = [];
   const subs = new Map();
   const queries = [...new Set([...(a.communities || []).slice(0, 4), ...a.topics.slice(0, 2)])];
+  const refusedMsg = 'Reddit refuses unauthenticated requests from servers — add the Reddit integration (a free "script" app) to enable this source';
+  // A refusal of unauthenticated access is remembered for the cache TTL, so every cycle
+  // does not spend a request learning the same thing again.
+  if (!cfg && recentlyRefused('reddit-public')) return { unavailable: refusedMsg };
   for (const term of queries) {
     let res;
     try {
@@ -86,7 +90,8 @@ async function reddit(ctx) {
     } catch (err) {
       if (!cfg && [401, 403, 429].includes(err.status)) {
         log.info(`Reddit refused unauthenticated access (HTTP ${err.status})`);
-        return { unavailable: 'Reddit refuses unauthenticated requests from servers — add the Reddit integration (a free "script" app) to enable this source' };
+        markRefused('reddit-public');
+        return { unavailable: refusedMsg };
       }
       throw err;
     }
@@ -156,13 +161,18 @@ async function github(ctx) {
   const out = [];
   const seen = new Set();
   for (const topic of [...new Set([...a.topics.slice(0, 2), a.keywords[0]].filter(Boolean))].slice(0, 3)) {
-    const res = await getJson(`${config.apiBase.github}/search/repositories?q=${encodeURIComponent(`awesome ${topic} in:name,description`)}&sort=stars&order=desc&per_page=5`, { headers, signal });
+    // Unauthenticated lookups are public, so they go through the shared cache; with a token
+    // they are made fresh (the token's own rate limit applies and results may differ).
+    const searchUrl = `${config.apiBase.github}/search/repositories?q=${encodeURIComponent(`awesome ${topic} in:name,description`)}&sort=stars&order=desc&per_page=5`;
+    const res = cfg ? await getJson(searchUrl, { headers, signal }) : await cachedJson(searchUrl, { headers, signal });
     for (const r of res.items || []) {
       if (seen.has(r.full_name) || r.archived || r.stargazers_count < 40 || daysSince(r.pushed_at) > 365) continue;
       seen.add(r.full_name);
       let readme = '';
       try {
-        readme = (await http(`${config.apiBase.github}/repos/${r.full_name}/readme`, { headers: { ...headers, accept: 'application/vnd.github.raw+json' }, signal, maxBytes: 1_500_000 })).text;
+        const readmeUrl = `${config.apiBase.github}/repos/${r.full_name}/readme`;
+        const ropts = { headers: { ...headers, accept: 'application/vnd.github.raw+json' }, signal, maxBytes: 1_500_000 };
+        readme = cfg ? (await http(readmeUrl, ropts)).text : await cachedText(readmeUrl, ropts);
       } catch {
         continue;
       }

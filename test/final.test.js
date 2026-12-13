@@ -219,6 +219,18 @@ test('public searches are cached: a repeat within the TTL makes no request', asy
   assert.equal(hits.length - before, 1);
 });
 
+test('public README text is cached too, and a refused source is remembered for the TTL', async () => {
+  const { cachedText, markRefused, recentlyRefused } = await import('../server/lib/cache.js');
+  const before = hits.length;
+  await cachedText(`${base}/gh/repos/a/b/readme`);
+  await cachedText(`${base}/gh/repos/a/b/readme`);
+  assert.equal(hits.length - before, 1);
+  assert.equal(recentlyRefused('test-source'), false);
+  markRefused('test-source');
+  assert.equal(recentlyRefused('test-source'), true);
+  assert.equal(recentlyRefused('test-source', 0), false, 'expires after the TTL');
+});
+
 test('a machine-written draft that ignores the promoted page\'s topic is blocked', () => {
   const ctx = { domain: 'x.example', strict: true, previous: [], sourceText: 'Widget Lab', topicText: 'Widget Lab latency profiler. Profiles widget latency in the browser.' };
   const spec = { maxLinks: 1 };
