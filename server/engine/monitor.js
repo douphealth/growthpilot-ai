@@ -37,7 +37,7 @@ export async function ga4AllRows(g, integ, property, body, { pageSize = 10000, m
     if (res.metadata?.subjectToThresholding || res.metadata?.dataLossFromOtherRow) throw new Error('GA4 report is incomplete (thresholding or aggregated rows); previous data retained');
     onMetadata?.(res.metadata || {});
     total = res.rowCount ?? total;
-    if (total > maxRows || rows.length + (res.rows || []).length > maxRows) throw new Error('GA4 report exceeds the safe row limit; previous data retained');
+    if (total > maxRows || rows.length + (res.rows || []).length > maxRows) throw new Error('GA4 report exceeds the safe row limit; the previous data was kept');
     rows.push(...(res.rows || []));
     if (total !== null && !res.rows?.length && rows.length < total) throw new Error('GA4 report ended before its declared row count');
     // Without a rowCount, only a short page proves the report is complete.
