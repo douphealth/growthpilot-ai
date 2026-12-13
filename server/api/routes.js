@@ -8,6 +8,7 @@ import { enqueue, queueStats, retryJob, cancelJob } from '../jobs/queue.js';
 import { connectorCatalog, CONNECTORS } from '../connectors/index.js';
 import { listIntegrations, saveIntegration, deleteIntegration, loadIntegration, setIntegrationStatus, mergeSecret } from '../integrations.js';
 import { addSites, latestAnalysis } from '../engine/analyze.js';
+import { ensurePortfolio, portfolioBatch, portfolioMetrics } from '../engine/portfolio.js';
 import { recheckContent, specFor, createManualContent } from '../engine/content.js';
 import { draftableWithoutAi } from '../engine/drafts.js';
 import { createAction, approveAction, rejectAction, completeManual, getAction } from '../engine/actions.js';
@@ -129,6 +130,7 @@ export function apiRouter() {
 
   // ---------- overview
   r.get('/overview', h(() => {
+    ensurePortfolio(config.portfolioPreset);
     const since30 = new Date(Date.now() - 30 * 86400_000).toISOString();
     const count = (sql, ...p) => q.get(sql, ...p).n;
     const actionsByStatus = Object.fromEntries(q.all('SELECT status, COUNT(*) AS n FROM actions WHERE created_at > ? GROUP BY status', since30).map((x) => [x.status, x.n]));
@@ -158,13 +160,18 @@ export function apiRouter() {
   }));
 
   // ---------- sites
-  r.get('/sites', h(() => q.all(`
+  r.get('/sites', h(() => {
+    ensurePortfolio(config.portfolioPreset);
+    return q.all(`
     SELECT s.*,
       (SELECT COUNT(*) FROM opportunities o WHERE o.site_id = s.id AND o.status = 'new') AS open_opportunities,
       (SELECT COUNT(*) FROM actions a WHERE a.site_id = s.id AND a.status IN ('published', 'verified')) AS live_actions,
       (SELECT COUNT(*) FROM actions a WHERE a.site_id = s.id AND a.status = 'pending_approval') AS pending_approvals,
       (SELECT COUNT(*) FROM backlinks b WHERE b.site_id = s.id AND b.status = 'live') AS backlinks
-    FROM sites s ORDER BY s.id DESC`).map(siteOut)));
+    FROM sites s ORDER BY s.id DESC`).map(siteOut);
+  }));
+  r.get('/portfolio/metrics', h(() => { ensurePortfolio(config.portfolioPreset); return portfolioMetrics(); }));
+  r.post('/sites/batch', h((req) => portfolioBatch(req.body?.ids, req.body?.action)));
 
   r.post('/sites', h((req) => {
     const raw = Array.isArray(req.body?.urls) ? req.body.urls : String(req.body?.urls || req.body?.url || '').split(/[\s,]+/);
@@ -384,7 +391,11 @@ export function apiRouter() {
     const since = new Date(Date.now() - days * 86400_000);
     const sinceDay = since.toISOString().slice(0, 10);
     const sinceTs = since.toISOString();
-    const sites = q.all('SELECT id, domain, url FROM sites ORDER BY domain').map((site) => {
+    ensurePortfolio(config.portfolioPreset);
+    const ids = req.query.ids === undefined ? null : String(req.query.ids).split(',').filter(Boolean).map(Number);
+    if (ids && (ids.length > 200 || ids.some(x => !Number.isSafeInteger(x) || x <= 0))) throw bad('Invalid site selection');
+    const selected = ids === null ? q.all('SELECT id, domain, url FROM sites ORDER BY domain') : q.all('SELECT id, domain, url FROM sites WHERE id IN (SELECT value FROM json_each(?)) ORDER BY domain', JSON.stringify(ids));
+    const sites = selected.map((site) => {
       const acts = q.get(`SELECT COUNT(*) AS total,
           SUM(status IN ('published', 'verified')) AS published,
           SUM(status = 'verified') AS verified,

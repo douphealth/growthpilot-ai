@@ -157,3 +157,7 @@ body {
 @media (prefers-reduced-motion: reduce) {
   .anim-in, .anim-pop, .anim-fade, .skeleton, .live-dot { animation: none; }
 }
+
+/* Original command center informed by Outcrowd's dark analytics palette. */
+.gp-command-hero { color:#f7f5ff; background:radial-gradient(ellipse at 88% 0%,#3717a7 0%,transparent 54%),linear-gradient(150deg,#181525,#030203);border:1px solid #393149;box-shadow:0 12px 40px -24px #3717f4; }
+.gp-command-kpi {background:rgba(255,255,255,.07);border:1px solid rgba(255,255,255,.12);min-width:0;}

@@ -21,6 +21,17 @@ export const MONITOR_STEPS = { mentions: scanMentions, backlinks: recheckBacklin
 
 export const HANDLERS = {
   analyze_site: ({ siteId }, ctx) => analyzeSite(siteId, ctx),
+  portfolio_scan: async ({siteId},ctx) => {
+    const site=q.get('SELECT * FROM sites WHERE id=?',siteId);
+    if (!site) throw Object.assign(new Error('Site not found'),{permanent:true});
+    if (q.get("SELECT id FROM jobs WHERE site_id=? AND type IN ('analyze_site','autopilot_cycle','discover') AND status='running' LIMIT 1",siteId)) throw new Error('Site already has work running');
+    if (site.status !== 'ready') await analyzeSite(siteId,ctx);
+    if (ctx.signal?.aborted) throw ctx.signal.reason || new Error('Scan cancelled');
+    let search=null;
+    if (site.gsc_property) { try {search=await syncGsc(siteId,ctx);} catch(err){if(ctx.signal?.aborted) throw err;search={error:err.message};} }
+    if (ctx.signal?.aborted) throw ctx.signal.reason || new Error('Scan cancelled');
+    const discovery=await discover(siteId,ctx); scoreSite(siteId); return {search,discovery};
+  },
   discover: async ({ siteId, only }, ctx) => {
     const r = await discover(siteId, { ...ctx, only });
     scoreSite(siteId);

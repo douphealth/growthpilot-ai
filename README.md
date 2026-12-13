@@ -182,3 +182,7 @@ test/           End-to-end and unit tests with a mock platform server
 ## License
 
 MIT. See [LICENSE](LICENSE).
+
+### Owner portfolio mode
+
+The default `alexios` preset adds 21 public growth properties on first authenticated access to Command Center, Assets or Results. Existing settings and canonical aliases are preserved; no AI requests, publishing or background jobs are triggered by initialization. Set `GP_PORTFOLIO_PRESET=off` before first use for a generic workspace. Tests default to off. Select one, several, all or none on Command Center or Assets. Selection persists in the browser and scopes Results. Discovery and measurement queue real jobs without publishing. Enabling Autopilot requires confirmation and preserves configured publishing policies. Approval queues and emergency stop remain global. Add new websites with Add website. Organic-search totals identify observed GSC reporting coverage, not incremental lift; AI citations are sampled API observations.

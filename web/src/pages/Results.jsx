@@ -1,5 +1,6 @@
 import { useState } from 'react';
 import { useApi, go } from '../api.js';
+import { usePortfolioScope } from '../components/portfolio.jsx';
 import { Button, Card, Badge, Empty, Stat, Tabs, PageHeader, PageSkeleton, Callout, fmt, usd } from '../components/ui.jsx';
 
 const WINDOWS = [{ id: '30', label: '30 days' }, { id: '90', label: '90 days' }, { id: '365', label: '12 months' }];
@@ -22,9 +23,13 @@ const money = (value, currency) => value == null || !currency ? '—' : new Intl
 
 export default function Results() {
   const [days, setDays] = useState('90');
-  const { data, error, loading } = useApi(`/results?days=${days}`, { live: ['action', 'site'], deps: [days] });
+  const {data:sites,error:sitesError}=useApi('/sites',{live:['site']});
+  const selection=usePortfolioScope(sites);
+  const scoped=selection.all?'':'&ids='+selection.ids.join(',');
+  const {data,error,loading}=useApi(sites?'/results?days='+days+scoped:null,{live:['action','site'],deps:[days,scoped]});
 
-  if (loading && !data) return <PageSkeleton />;
+  if(sitesError) return <Callout tone="red" title="Website scope unavailable">{sitesError.message}</Callout>;
+  if(!sites||(loading&&!data)||(!data&&!error)) return <PageSkeleton/>;
   if (error) return <Callout tone="red" title="Results could not be loaded">{error.message}</Callout>;
   const t = data.totals;
   const o = t.outcomes;
@@ -32,10 +37,10 @@ export default function Results() {
   return (
     <div className="space-y-6">
       <PageHeader
-        eyebrow="Results"
+        eyebrow={selection.ids.length+' of '+sites.length+' websites selected'}
         title="Verified outcomes"
         subtitle="What actually went live and what it measurably brought in. Only unambiguous published-action tags in complete GA4 reporting days count. Attribution is not proof of incremental lift."
-        actions={<Tabs tabs={WINDOWS} active={days} onChange={setDays} />}
+        actions={<div className="flex flex-wrap gap-2"><Button onClick={()=>go('/sites')}>Change websites</Button><Tabs tabs={WINDOWS} active={days} onChange={setDays}/></div>}
       />
 
       <div className="grid grid-cols-2 gap-3 lg:grid-cols-4">
