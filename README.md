@@ -61,15 +61,20 @@ You can also supply `ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, `PERPLEXITY_API_KEY`,
 
 GrowthPilot coordinates with douphealth/index-engine, aeo-optimization, backlink-command-center and
 amazon-optimization through the shared `portfolio-coord/1` files they publish at
-`data/coord/<domain>.json` in their public repositories. Before an IndexNow send it checks that:
+`data/coord/<domain>.json` in their public repositories (JSON schema: index-engine
+`contracts/portfolio-coord.v1.schema.json`). alexios-hermes-control-plane publishes no such file and is not read.
+Before an IndexNow send it checks that:
 
-- the domain is not in amazon-optimization's `sites.yaml` (that engine owns IndexNow for its sites), and
+- the IndexNow owner named in the portfolio's ownership matrix (aeo-optimization `contracts/ownership.yaml`,
+  currently index-engine) is not active on the domain. Active means its file was updated within `fresh_days` and
+  holds its own IndexNow claims within `active_days`; an owner that publishes no file is not active;
+- the domain is not in amazon-optimization's `sites.yaml` (that engine still submits IndexNow for its sites), and
 - no sibling sent the same page (compared after normalising the URL) within 30 days and after GrowthPilot saw the page change.
   Claims marked `exact: false` hold nothing.
 
 A held send is cancelled with the reason, and the IndexNow opportunity is not created for domains a sibling owns.
-Files are cached for an hour; an unreadable file is shown as "Unreadable" on the site page and does not block the
-send. Change the owner, branch, repositories or turn this off under `siblings` in Settings.
+Files are cached for 15 minutes. A file or matrix that cannot be read holds the send (it is retried later) and shows
+as "Unreadable" on the site page. Change the owner, branch, repositories or turn this off under `siblings` in Settings.
 
 ## Configuration
 
