@@ -17,7 +17,8 @@ import { spentTodayUsd, llmAvailable } from '../llm/index.js';
 import { siblingReport } from '../engine/siblings.js';
 import { strikingDistance, siteTopCtr } from '../engine/demand.js';
 import { scoreSite } from '../engine/score.js';
-import { loadValueModel, ga4Status } from '../engine/value.js';
+import { loadValueModel, ga4Status, MATURITY_DAYS } from '../engine/value.js';
+import { attributedOutcomes, predictionCalibration, dateKey, publishedAttributions } from '../engine/attribution.js';
 import { operationalStatus } from '../engine/health.js';
 import { exportSnapshot } from '../engine/backup.js';
 import { adminExists, setupAdmin, setupTokenRequired, login, logout, isAuthenticated, requireAuth, changePassword } from './auth.js';
@@ -398,32 +399,32 @@ export function apiRouter() {
           SUM(status = 'live' AND origin != 'action') AS preexisting
         FROM backlinks WHERE site_id = ? AND first_seen >= ?`, site.id, sinceTs) || {};
       const g = ga4Status(site.id);
-      let outcomes = null;
-      if (g.status === 'current' || g.status === 'stale') {
-        const m = {};
-        for (const r of q.all(`SELECT metric, SUM(value) AS v FROM metrics WHERE site_id = ? AND source = 'ga4_utm' AND date >= ? GROUP BY metric`, site.id, sinceDay)) m[r.metric] = r.v;
-        outcomes = { sessions: m.sessions ?? 0, key_events: m.key_events ?? 0, revenue: m.revenue ?? 0 };
-      }
-      const pred = q.get('SELECT SUM(prior_sessions) AS predicted, SUM(sessions) AS measured, SUM(exposure) AS exposure FROM channel_stats WHERE site_id = ?', site.id) || {};
+      const measurement = attributedOutcomes(site.id, { since: sinceDay, through: dateKey(1), horizonDays: MATURITY_DAYS });
+      const outcomes = g.usable && measurement.dates.length ? measurement.totals : null;
+      const historical_outcomes = !g.usable && measurement.dates.length ? measurement.totals : null;
+      const coverage = { from: measurement.dates[0] || null, through: measurement.dates.at(-1) || null, days: measurement.dates.length, requested_days: days };
+      const calibration = g.usable ? predictionCalibration(measurement) : null;
       const spend = q.get('SELECT COALESCE(SUM(cost_usd), 0) AS usd FROM llm_usage WHERE site_id = ? AND ts >= ?', site.id, sinceTs).usd;
       return {
         id: site.id, domain: site.domain, url: site.url,
         actions: { total: acts.total || 0, published: acts.published || 0, verified: acts.verified || 0, submitted: acts.submitted || 0, problems: acts.problems || 0 },
         backlinks: { live: links.live || 0, followed: links.followed || 0, lost: links.lost || 0, preexisting: links.preexisting || 0 },
-        ga4: g, outcomes,
-        calibration: pred.exposure > 0 ? { predicted_sessions: Math.round(pred.predicted || 0), measured_sessions: Math.round(pred.measured || 0) } : null,
+        ga4: g, outcomes, historical_outcomes, coverage, calibration,
+        unmatched_sessions: measurement.unmatched_sessions,
         ai_spend_usd: Math.round(spend * 100) / 100,
       };
     });
     const sum = (f) => sites.reduce((n, x) => n + (f(x) || 0), 0);
     const measured = sites.filter((x) => x.outcomes);
+    const currencies = new Set(measured.map((x) => x.outcomes.currency));
+    const currency = currencies.size === 1 && !currencies.has(null) ? [...currencies][0] : null;
     return {
       days,
       sites,
       totals: {
         published: sum((x) => x.actions.published), verified: sum((x) => x.actions.verified), live_backlinks: sum((x) => x.backlinks.live), preexisting_backlinks: sum((x) => x.backlinks.preexisting),
         ai_spend_usd: Math.round(sum((x) => x.ai_spend_usd) * 100) / 100,
-        outcomes: measured.length ? { sessions: sum((x) => x.outcomes?.sessions), key_events: sum((x) => x.outcomes?.key_events), revenue: sum((x) => x.outcomes?.revenue), sites_measured: measured.length, sites_stale: measured.filter((x) => x.ga4.status === 'stale').length } : null,
+        outcomes: measured.length ? { sessions: sum((x) => x.outcomes?.sessions), key_events: sum((x) => x.outcomes?.key_events), revenue: currency ? sum((x) => x.outcomes?.revenue) : null, currency, sites_measured: measured.length, sites_stale: sites.filter((x) => x.ga4.status === 'stale').length, sites_partial: measured.filter((x) => x.coverage.days < days).length } : null,
       },
     };
   }));
@@ -431,7 +432,22 @@ export function apiRouter() {
     const site = mustSite(id(req));
     const since = new Date(Date.now() - 90 * 86400_000).toISOString().slice(0, 10);
     const series = q.all(`SELECT source, metric, date, SUM(value) AS value FROM metrics WHERE site_id = ? AND date >= ? AND dim = '' AND source IN ('gsc', 'ga4', 'internal') GROUP BY source, metric, date ORDER BY date`, site.id, since);
-    const attribution = q.all(`SELECT dim, metric, SUM(value) AS value FROM metrics WHERE site_id = ? AND source = 'ga4_utm' AND date >= ? GROUP BY dim, metric`, site.id, since);
+    const measurement = attributedOutcomes(site.id, { since });
+    const attribution = [];
+    if (ga4Status(site.id).usable) {
+      const grouped = new Map();
+      for (const [key, a] of publishedAttributions(site.id)) {
+        const out = measurement.byAction.get(a.id)?.total;
+        if (!out) continue;
+        const dim = key;
+        for (const metric of ['sessions','key_events','revenue']) {
+          if (metric === 'revenue' && !measurement.totals.currency) continue;
+          const k = dim + '|' + metric;
+          grouped.set(k, { dim, metric, value: (grouped.get(k)?.value || 0) + out[metric] });
+        }
+      }
+      attribution.push(...grouped.values());
+    }
     const referrals = q.all(`SELECT dim AS source, SUM(value) AS sessions FROM metrics WHERE site_id = ? AND source = 'ga4_referral' AND date >= ? GROUP BY dim ORDER BY sessions DESC LIMIT 25`, site.id, since);
     return {
       series,

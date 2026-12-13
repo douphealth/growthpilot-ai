@@ -221,7 +221,7 @@ test('GA4: all pages are read, shared properties are filtered to this site, firs
     assert.equal(r.backfill, true);
     assert.equal(r.attributed, 1);
     assert.equal(r.ignored_foreign, 1, "the other site's post is not counted here");
-    assert.equal(bodies[0].dateRanges[0].startDate, '90daysAgo');
+    assert.equal(bodies[0].dateRanges[0].startDate, daysAgo(90).slice(0,10));
     assert.ok(JSON.stringify(bodies[0].dimensionFilter).includes('hostName'), 'totals limited to this hostname');
     assert.equal(q.get(`SELECT SUM(value) AS v FROM metrics WHERE site_id = ? AND source = 'ga4_utm' AND metric = 'sessions'`, siteA).v, 7);
     // Pagination: 25 daily rows read in pages of 10.
@@ -230,7 +230,7 @@ test('GA4: all pages are read, shared properties are filtered to this site, firs
     assert.deepEqual(bodies.map((b) => b.offset), [0, 10, 20]);
     bodies.length = 0;
     await monitor.syncGa4(siteA);
-    assert.equal(bodies[0].dateRanges[0].startDate, '30daysAgo', 'later syncs refresh 30 days');
+    assert.equal(bodies[0].dateRanges[0].startDate, daysAgo(30).slice(0,10), 'later syncs refresh 30 days');
   } finally {
     CONNECTORS.google.ga4Report = orig;
   }

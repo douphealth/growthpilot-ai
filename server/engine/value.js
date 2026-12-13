@@ -1,5 +1,6 @@
 import { q, parseJson } from '../db.js';
 import { clamp01 } from '../lib/text.js';
+import { ga4Coverage, measurementStatus, currencyForDates } from './attribution.js';
 
 /**
  * Expected-value model. Ranks opportunities by what they are expected to produce per hour of
@@ -44,11 +45,7 @@ export const GA4_STALE_DAYS = 4;
  * current. Stale or missing data is "unavailable", never "zero traffic".
  */
 export function ga4Status(siteId, nowMs = Date.now()) {
-  const site = q.get('SELECT ga4_property FROM sites WHERE id = ?', siteId) || {};
-  const r = q.get(`SELECT MAX(date) AS latest, MIN(date) AS first FROM metrics WHERE site_id = ? AND source = 'ga4'`, siteId) || {};
-  const fresh = Boolean(r.latest) && r.latest >= new Date(nowMs - GA4_STALE_DAYS * 86400_000).toISOString().slice(0, 10);
-  const status = !site.ga4_property ? 'not_connected' : !r.latest ? 'no_data' : fresh ? 'current' : 'stale';
-  return { usable: status === 'current', status, latest: r.latest || null, first: r.first || null };
+  return measurementStatus(siteId, nowMs, GA4_STALE_DAYS);
 }
 
 /** Share of the maturity period a publication has had, 0..1. */
@@ -58,20 +55,23 @@ export const maturity = (finishedAt, nowMs = Date.now()) => clamp01((nowMs - Dat
 export function loadValueModel(siteId) {
   const site = q.get('SELECT value_per_key_event, ga4_property FROM sites WHERE id = ?', siteId) || {};
   const since = new Date(Date.now() - WINDOW_DAYS * 86400_000).toISOString().slice(0, 10);
+  const gs = ga4Status(siteId);
+  const coverage = ga4Coverage(siteId);
+  const dates = Object.keys(coverage.dates).filter((d) => d >= since);
+  const currency = currencyForDates(coverage, dates);
   const tot = q.get(
     `SELECT SUM(CASE WHEN metric = 'sessions' THEN value END) AS sessions, SUM(CASE WHEN metric = 'key_events' THEN value END) AS key_events,
             SUM(CASE WHEN metric = 'revenue' THEN value END) AS revenue, COUNT(*) AS n
-     FROM metrics WHERE site_id = ? AND source = 'ga4' AND dim = '' AND date >= ?`, siteId, since,
+     FROM metrics WHERE site_id = ? AND source = 'ga4' AND dim = '' AND date IN (SELECT value FROM json_each(?))`, siteId, JSON.stringify(dates),
   ) || {};
-  const gs = ga4Status(siteId);
   const ga4 = gs.usable && tot.n > 0;
   const sessions = tot.sessions || 0;
   const conv = ga4 && sessions > 0 ? (tot.key_events || 0) / sessions : DEFAULT_CONVERSION;
-  const revPerSession = ga4 && sessions > 0 ? (tot.revenue || 0) / sessions : 0;
+  const revPerSession = ga4 && currency && sessions > 0 ? (tot.revenue || 0) / sessions : 0;
   const vpk = site.value_per_key_event > 0 ? site.value_per_key_event : 0;
   const unit = revPerSession > 0 || vpk > 0 ? 'money' : ga4 && conv > 0 ? 'key_events' : 'sessions';
   const channels = Object.fromEntries(q.all('SELECT * FROM channel_stats WHERE site_id = ?', siteId).map((r) => [r.channel, r]));
-  return { ga4, ga4_status: gs.status, conv, revPerSession, vpk, unit, channels };
+  return { ga4, ga4_status: gs.status, conv, revPerSession, vpk, unit, currency, channels };
 }
 
 /**
@@ -111,7 +111,7 @@ export function expectedValue(o, factors, model, automated) {
   const sessions = base * multiplier * calibration;
   const chSessions = model.ga4 ? st?.sessions || 0 : 0;
   const conv = (((model.ga4 ? st?.key_events || 0 : 0) + CONVERSION_PSEUDO * model.conv) / (chSessions + CONVERSION_PSEUDO));
-  const revPer = (((model.ga4 ? st?.revenue || 0 : 0) + CONVERSION_PSEUDO * model.revPerSession) / (chSessions + CONVERSION_PSEUDO));
+  const revPer = (((model.ga4 && model.currency ? st?.revenue || 0 : 0) + CONVERSION_PSEUDO * model.revPerSession) / (chSessions + CONVERSION_PSEUDO));
   const keyEvents = sessions * conv;
   const revenue = sessions * revPer;
   const pSuccess = st && st.attempts ? (1 + st.published) / (2 + st.attempts) : automated ? 0.85 : 0.7;

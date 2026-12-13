@@ -566,7 +566,7 @@ test('P0: channels are judged on one window, and only on publications old enough
   q.run('UPDATE sites SET ga4_property = ? WHERE id = ?', 'properties/1', siteId);
   const day = (n) => new Date(Date.now() - n * 86400_000).toISOString();
   q.run(`INSERT OR REPLACE INTO metrics (site_id, source, metric, dim, date, value, collected_at) VALUES (?, 'ga4', 'sessions', '', ?, 50, ?)`, siteId, day(40).slice(0, 10), ts());
-  const ids = Array.from({ length: 6 }, () => insertAction({ channel: 'testchan', status: 'published', finished_at: day(2), updated_at: day(2) }));
+  const ids = Array.from({ length: 6 }, (_, i) => insertAction({ channel: 'testchan', status: 'published', finished_at: day(2), updated_at: day(2), target_url: `${mock.base}/site?utm_campaign=growthpilot&utm_source=testchan&utm_content=gp${String(i+1).padStart(32,'0')}` }));
   // In-flight submissions are neither successes nor failures.
   for (let i = 0; i < 5; i++) insertAction({ channel: 'pendingchan', status: 'submitted', finished_at: day(1) });
   optimizeSite(siteId);
@@ -579,6 +579,8 @@ test('P0: channels are judged on one window, and only on publications old enough
   optimizeSite(siteId);
   assert.equal(stat('testchan').paused, 0, 'stale GA4 data never pauses a channel');
   q.run(`INSERT OR REPLACE INTO metrics (site_id, source, metric, dim, date, value, collected_at) VALUES (?, 'ga4', 'sessions', '', ?, 50, ?)`, siteId, day(2).slice(0, 10), ts());
+  const { recordGa4Coverage } = await import('../server/engine/attribution.js');
+  recordGa4Coverage(siteId,'properties/1',day(40).slice(0,10),day(2).slice(0,10),'USD');
   optimizeSite(siteId);
   assert.equal(stat('testchan').paused, 1);
   assert.match(stat('testchan').pause_reason, /live for at least 14 days/);

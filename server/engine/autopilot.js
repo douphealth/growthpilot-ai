@@ -180,11 +180,13 @@ export async function runCycle(siteId, { signal } = {}) {
     tryOne: async (o) => {
       try {
         const contentId = await generateContent(o.id, { signal, createdBy: 'autopilot' });
+        signal?.throwIfAborted();
+        if (!stillOn() || isKilled()) return 'stop';
         if (q.get('SELECT status FROM contents WHERE id = ?', contentId).status === 'blocked') {
           skipped.blocked++;
           return 'skipped';
         }
-        createAction(contentId, { createdBy: 'autopilot', cooldownDays });
+        createAction(contentId, { createdBy: 'autopilot', cooldownDays, autopilotLimits: { approvals: MAX_PENDING_APPROVALS, manual: MAX_PENDING_MANUAL } });
         return 'created';
       } catch (err) {
         if (err instanceof NeedsWriterError) {
@@ -212,6 +214,8 @@ export async function runCycle(siteId, { signal } = {}) {
   const created = tally.created;
   skipped.duplicate_target = tally.duplicate_target;
 
+  signal?.throwIfAborted();
+  if (!stillOn() || isKilled()) return { skipped: 'autopilot stopped', actions_created: created };
   scheduleMonitors(siteId);
   optimizeSite(siteId);
 

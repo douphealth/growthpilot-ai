@@ -1,4 +1,5 @@
 import { z } from 'zod';
+import crypto from 'node:crypto';
 import { q, now, parseJson } from '../db.js';
 import { generateStructured, llmAvailable, LlmUnavailableError } from '../llm/index.js';
 import { utmUrl, domainOf, truncate } from '../lib/text.js';
@@ -95,7 +96,7 @@ export function targetPageFor(site, o) {
 
 function linkFor(site, o, spec, page = targetPageFor(site, o)) {
   if (!spec.utm) return page;
-  return utmUrl(page, { source: o.channel, medium: spec.utm.medium, campaign: 'growthpilot', content: `opp${o.id}` });
+  return utmUrl(page, { source: o.channel, medium: spec.utm.medium, campaign: 'growthpilot', content: `gp${crypto.randomUUID().replaceAll('-', '')}` });
 }
 
 /**
@@ -183,6 +184,7 @@ export async function generateContent(opportunityId, { signal, createdBy = 'user
   }
   // Every draft is checked against the exact page it links to, not the site's home page.
   const facts = await pageFacts(target, analysis.page, { signal });
+  signal?.throwIfAborted();
   const qctx = qualityContext(o.site_id, null, { source: facts, strict: true });
 
   if (!llmAvailable()) {
@@ -217,6 +219,7 @@ export async function generateContent(opportunityId, { signal, createdBy = 'user
       system: 'You are a careful, honest growth writer. You write platform-native content that helps the reader first and follows each community\'s rules. You never fabricate facts or engagement, and you always disclose when the author created what is being shared.',
       prompt: buildPrompt({ site, o, spec, a, page: facts, link, avoidAngles: prevAngles, winningAngles, feedback }),
       schema: GenSchema,
+      maxTokens: spec.format === 'article' ? 10000 : Math.max(1000, Math.ceil((spec.maxChars || 2500) / 2) + 600),
     });
     quality = checkQuality({ title: result.data.title, body: result.data.body }, spec, qctx);
     if (quality.passed) break;
@@ -224,6 +227,7 @@ export async function generateContent(opportunityId, { signal, createdBy = 'user
     log.info(`Draft for opportunity #${o.id} failed quality checks; regenerating`, { failed: quality.checks.filter((c) => !c.ok).map((c) => c.id) });
   }
 
+  signal?.throwIfAborted();
   const g = result.data;
   const status = quality.passed ? 'draft' : 'blocked';
   const meta = draftMeta(spec, o, facts, a, { tags: g.tags.slice(0, 5), value_summary: g.value_summary, extras: g.extras, created_by: createdBy, generator: 'ai' });
@@ -249,6 +253,7 @@ export async function createManualContent(opportunityId, { title, body }, { sign
   const spec = specFor(o.channel, o.kind);
   const target = targetPageFor(site, o);
   const facts = await pageFacts(target, analysis?.page, { signal });
+  signal?.throwIfAborted();
   const quality = checkQuality({ title, body }, spec, qualityContext(o.site_id, null, { source: facts }));
   const ts = now();
   const meta = draftMeta(spec, o, facts, a, { created_by: 'user', generator: 'human' });

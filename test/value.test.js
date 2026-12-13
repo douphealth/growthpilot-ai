@@ -22,6 +22,7 @@ Object.assign(process.env, { NODE_ENV: 'test', GP_MASTER_KEY: crypto.randomBytes
 const { openDb, q } = await import('../server/db.js');
 const value = await import('../server/engine/value.js');
 const { optimizeSite } = await import('../server/engine/optimize.js');
+const { recordGa4Coverage } = await import('../server/engine/attribution.js');
 const { scoreSite, scoreOpportunity, loadScoringContext } = await import('../server/engine/score.js');
 const demand = await import('../server/engine/demand.js');
 const { targetPageFor } = await import('../server/engine/content.js');
@@ -76,6 +77,7 @@ test('value model: measured GA4 outcomes re-rank channels, and predictions are c
     metric('ga4', 'key_events', '', d, 2);
     metric('ga4', 'revenue', '', d, 0);
   }
+  recordGa4Coverage(siteId, 'properties/1', daysAgo(31).slice(0,10), daysAgo(2).slice(0,10), 'USD');
   // Six matured Hacker News replies that brought nothing; four Stack Exchange answers that brought plenty.
   for (let i = 0; i < 6; i++) addAction('hackernews', addOpp({ channel: 'hackernews', status: 'done' }), 30, { sessions: 6 });
   for (let i = 0; i < 4; i++) {

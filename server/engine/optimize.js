@@ -1,6 +1,7 @@
 import { q, now, parseJson, tx } from '../db.js';
 import { scoreSite } from './score.js';
-import { WINDOW_DAYS, MATURITY_DAYS, maturity, priorSessions, ga4Status } from './value.js';
+import { WINDOW_DAYS, MATURITY_DAYS, priorSessions, ga4Status } from './value.js';
+import { attributedOutcomes, predictionCalibration } from './attribution.js';
 import { logger } from '../lib/log.js';
 
 const REFERRAL_CHANNEL = [
@@ -33,7 +34,6 @@ export function optimizeSite(siteId) {
   const site = q.get('SELECT * FROM sites WHERE id = ?', siteId);
   const sinceIso = new Date(Date.now() - WINDOW_DAYS * 86400_000).toISOString();
   const since = sinceIso.slice(0, 10);
-  const matureBefore = Date.now() - MATURITY_DAYS * 86400_000;
   // Same window for outcomes and for the traffic they are judged by.
   const actions = q
     .all('SELECT a.*, o.kind AS opp_kind FROM actions a LEFT JOIN opportunities o ON o.id = a.opportunity_id WHERE a.site_id = ? AND COALESCE(a.finished_at, a.updated_at) >= ?', siteId, sinceIso)
@@ -41,7 +41,7 @@ export function optimizeSite(siteId) {
   // GA4 counts only while its data is current: a sync that stopped days ago must not make
   // every recent publication look like it brought no traffic.
   const ga4Connected = ga4Status(siteId).usable;
-  const ga4From = q.get(`SELECT MIN(date) AS d FROM metrics WHERE site_id = ? AND source IN ('ga4', 'ga4_utm', 'ga4_referral')`, siteId)?.d;
+  const measurement = attributedOutcomes(siteId, { since, horizonDays: MATURITY_DAYS });
 
   const stats = {};
   const ch = (c) => (stats[c] = stats[c] || { attempts: 0, published: 0, verified: 0, failures: 0, mature: 0, exposure: 0, prior_sessions: 0, sessions: 0, key_events: 0, revenue: 0, referral_sessions: 0 });
@@ -56,44 +56,22 @@ export function optimizeSite(siteId) {
     }
     s.published++;
     if (out === 'verified') s.verified++;
-    // Only publications old enough, and fully inside the GA4 data range, can show "no traffic".
-    const at = Date.parse(a.finished_at || a.updated_at);
-    if (ga4From && a.finished_at?.slice(0, 10) >= ga4From) {
-      if (at <= matureBefore) s.mature++;
-      // Exposure: how much of its maturity period each post has had, and what the priors
-      // predicted for that much exposure. The value model compares this with measured sessions.
-      const f = maturity(a.finished_at);
-      s.exposure += f;
-      s.prior_sessions += f * priorSessions(a.opp_kind || 'discussion');
+  }
+  // Match measured traffic to precisely the same completed 14-day exposures used by the priors.
+  // An untagged publication, ambiguous legacy tag, or incomplete window is not a zero.
+  if (ga4Connected) {
+    for (const a of measurement.mature) {
+      const s = ch(a.channel);
+      const measured = measurement.byAction.get(a.id).horizon;
+      s.mature++;
+      s.exposure++;
+      s.prior_sessions += priorSessions(a.opp_kind || 'discussion');
+      s.sessions += measured.sessions;
+      s.key_events += measured.key_events;
+      s.revenue += measured.revenue;
     }
   }
-  // The publication behind each opportunity: one per opportunity (the earliest that went
-  // live), whatever number of drafts or retries it took. Outcomes are credited to these only.
-  const published = {};
-  for (const a of actions) {
-    if (!['published', 'verified'].includes(outcome(a)) || !a.opportunity_id || !a.finished_at) continue;
-    const p = published[a.opportunity_id];
-    if (!p || a.finished_at < p.finished_at) published[a.opportunity_id] = a;
-  }
-  // UTM-attributed outcomes (utm_source = channel, utm_content = opp<ID>), credited to the
-  // channel of the action that actually published, from its publication date on. Tagged visits
-  // that match no publication (a draft link copied elsewhere, an older post) are not credit.
-  const oppOutcome = {};
-  let unmatched = 0;
-  for (const m of q.all(`SELECT metric, dim, date, SUM(value) AS v FROM metrics WHERE site_id = ? AND source = 'ga4_utm' AND date >= ? GROUP BY metric, dim, date`, siteId, since)) {
-    const opp = /^opp(\d+)$/.exec(m.dim.split('|')[1] || '')?.[1];
-    const pub = opp && published[opp];
-    if (!pub || m.date < pub.finished_at.slice(0, 10)) {
-      if (m.metric === 'sessions') unmatched += m.v;
-      continue;
-    }
-    ch(pub.channel)[m.metric] += m.v;
-    const o = (oppOutcome[opp] = oppOutcome[opp] || { sessions: 0, key_events: 0, revenue: 0, horizon_sessions: 0 });
-    o[m.metric] += m.v;
-    // What the value model forecasts is the first MATURITY_DAYS after publication.
-    if (m.metric === 'sessions' && Date.parse(m.date) < Date.parse(pub.finished_at.slice(0, 10)) + MATURITY_DAYS * 86400_000) o.horizon_sessions += m.v;
-  }
-  if (unmatched) log.info(`${unmatched} tagged sessions match no publication in the window and were not credited`);
+  if (measurement.unmatched_sessions) log.info(`${measurement.unmatched_sessions} tagged sessions had no unambiguous eligible publication and were not credited`);
   // Plain referrals for channels where links carry no UTM (communities, lists, directories).
   // Context only, never credit: a visit from reddit.com after our post may come from any
   // thread. They are kept apart (referral_sessions), never added to attributed sessions,
@@ -133,7 +111,7 @@ export function optimizeSite(siteId) {
         if (n >= 5 && s.published === 0) {
           paused = 1;
           reason = `No successful publication in ${n} attempts`;
-        } else if (ga4Connected && s.mature >= 6 && s.sessions === 0 && s.key_events === 0 && s.referral_sessions === 0) {
+        } else if (channel !== 'indexnow' && ga4Connected && s.mature >= 6 && s.sessions === 0 && s.key_events === 0 && s.referral_sessions === 0) {
           paused = 1;
           reason = `No measured traffic in ${WINDOW_DAYS} days from ${s.mature} publications live for at least ${MATURITY_DAYS} days`;
         } else if (paused && reason && !prev.manual_override) {
@@ -159,24 +137,22 @@ export function optimizeSite(siteId) {
         siteId, channel, n, s.published, s.verified, s.failures, s.sessions, s.key_events, s.revenue, historical, paused, reason, s.exposure, s.prior_sessions, s.referral_sessions, probation, now(),
       );
       if (s.published >= 2 && ga4Connected) {
-        insights.push({ type: 'channel', subject: channel, direction: s.sessions / s.published >= 5 ? 'up' : 'down', text: `${channel}: ${s.sessions} sessions and ${s.key_events} key events from ${s.published} publications`, evidence: { ...s } });
+        insights.push({ type: 'channel', subject: channel, direction: s.sessions / s.published >= 5 ? 'up' : 'down', text: `${channel}: ${s.sessions} sessions and ${s.key_events} key events in ${s.mature} complete 14-day publication windows`, evidence: { ...s } });
       } else if (n >= 3) {
         insights.push({ type: 'channel', subject: channel, direction: s.published / n >= 0.6 ? 'up' : 'down', text: `${channel}: ${s.published}/${n} attempts went live, ${s.verified} with a verified link`, evidence: { ...s } });
       }
     }
   });
 
-  // Messaging angles: only when at least two angles have attributed traffic.
+  // Mature zero-result variants count too; drafts and incomplete exposures never train the model.
   const angles = {};
-  // One credit per publication, to the angle of the draft that was actually published.
-  for (const a of Object.values(published)) {
-    const c = q.get('SELECT angle FROM contents WHERE id = ? AND angle IS NOT NULL', a.content_id);
-    const out = oppOutcome[a.opportunity_id];
-    if (!c || !out) continue;
-    angles[c.angle] = angles[c.angle] || { sessions: 0, key_events: 0, n: 0 };
-    angles[c.angle].sessions += out.sessions;
-    angles[c.angle].key_events += out.key_events;
-    angles[c.angle].n++;
+  if (ga4Connected) for (const a of measurement.mature) {
+    if (!a.angle) continue;
+    const out = measurement.byAction.get(a.id).horizon;
+    angles[a.angle] = angles[a.angle] || { sessions: 0, key_events: 0, n: 0 };
+    angles[a.angle].sessions += out.sessions;
+    angles[a.angle].key_events += out.key_events;
+    angles[a.angle].n++;
   }
   const rankedAngles = Object.entries(angles).map(([angle, v]) => ({ angle, ...v, per: (v.sessions + 20 * v.key_events) / v.n })).sort((x, y) => y.per - x.per);
   if (rankedAngles.length >= 2) {
@@ -186,27 +162,13 @@ export function optimizeSite(siteId) {
     insights.push({ type: 'angle', subject: bottom.angle, direction: 'down', text: `Angle "${bottom.angle}" averaged ${bottom.per.toFixed(1)} weighted sessions per post`, evidence: bottom });
   }
 
-  // Prediction accuracy: what the value model predicted for matured posts vs what GA4 measured.
-  if (ga4Connected) {
-    let predicted = 0;
-    let measured = 0;
-    let n = 0;
-    // Same horizon on both sides: sessions in the first MATURITY_DAYS after publication,
-    // against the forecast for that period. Each opportunity counts once.
-    for (const a of Object.values(published)) {
-      if (!a.predicted) continue;
-      if (!(Date.parse(a.finished_at) <= matureBefore) || !(a.finished_at.slice(0, 10) >= ga4From)) continue;
-      predicted += a.predicted.sessions || 0;
-      measured += oppOutcome[a.opportunity_id]?.horizon_sessions || 0;
-      n++;
-    }
-    if (n >= 3) {
-      insights.push({
-        type: 'prediction', subject: 'sessions', direction: measured >= predicted ? 'up' : 'down',
-        text: `Value model: ${Math.round(predicted)} sessions predicted for ${n} matured posts, ${measured} measured`,
-        evidence: { predicted: Math.round(predicted * 10) / 10, measured, posts: n },
-      });
-    }
+  // The prediction and measured outcome use exactly the same eligible cohort and horizon.
+  const calibration = ga4Connected ? predictionCalibration(measurement) : null;
+  if (calibration?.posts >= 3) {
+    const { predicted_sessions: predicted, measured_sessions: measured, posts } = calibration;
+    insights.push({ type: 'prediction', subject: 'sessions', direction: measured >= predicted ? 'up' : 'down',
+      text: `Value model: ${Math.round(predicted)} sessions predicted for ${posts} matured posts, ${measured} measured`,
+      evidence: { predicted, measured, posts } });
   }
 
   // Search Console trend: last 7 days vs the 7 before (GSC data lags ~2–3 days).
