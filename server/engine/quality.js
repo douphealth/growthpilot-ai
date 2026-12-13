@@ -59,10 +59,32 @@ export function checkQuality(content, spec, ctx) {
   const strict = Boolean(ctx.strict);
   add('grounded_numbers', ungrounded.length === 0, strict || ungrounded.length > 2 ? 'block' : 'warn', ungrounded.length ? `Figures not found on the promoted page: ${ungrounded.slice(0, 5).join(', ')}` : 'All figures traceable to the promoted page');
 
+  // On topic: the text must be about what the promoted page is about, measured as shared
+  // content words with the page's title, description and headings. Blocking for
+  // machine-written drafts (a model can drift to a generic pitch); a warning for a person's.
+  if (ctx.topicText) {
+    const topic = contentWords(ctx.topicText);
+    const shared = [...contentWords(full)].filter((w) => topic.has(w));
+    add('on_topic', shared.length >= 2 || topic.size < 3, strict ? 'block' : 'warn', shared.length >= 2
+      ? `Shares ${shared.length} topic words with the promoted page (${shared.slice(0, 4).join(', ')})`
+      : 'Hardly mentions what the promoted page is about (its title, description and headings)');
+  }
+
   const blocked = checks.filter((c) => !c.ok && c.severity === 'block');
   const warnings = checks.filter((c) => !c.ok && c.severity === 'warn');
   const score = Math.max(0, 100 - blocked.length * 30 - warnings.length * 10);
   return { passed: blocked.length === 0, score, checks, similarity: Math.round(maxSim * 100) / 100 };
+}
+
+const STOP = new Set('about above after again against their there these those which while would could should other every where being having which with without your yours from into over under this that than then them they what when will just more most some such only also very much many make made using used here have been were does done'.split(' '));
+/** Lower-case content words of 4+ letters (no stop words), lightly stemmed. */
+export function contentWords(text) {
+  const out = new Set();
+  for (const w of String(text).toLowerCase().match(/\p{L}{4,}/gu) || []) {
+    if (STOP.has(w)) continue;
+    out.add(w.replace(/(ies|es|s|ing|ed)$/, ''));
+  }
+  return out;
 }
 
 // A figure: digits with optional separators/decimals and a unit suffix (%, x, k, m, +).
@@ -99,6 +121,7 @@ export function qualityContext(siteId, excludeId = null, { source = null, strict
     domain: site?.domain,
     strict,
     previous: q.all(`SELECT id, body FROM contents WHERE site_id = ? AND id != ? AND status != 'rejected' ORDER BY id DESC LIMIT 200`, siteId, excludeId ?? -1),
+    topicText: `${page.title || ''} ${page.description || ''} ${page.h1 || ''} ${(page.headings || []).join(' ')}`.trim() || null,
     sourceText: `${page.title || ''} ${page.description || ''} ${page.h1 || ''} ${(page.headings || []).join(' ')} ${page.text || ''}`,
   };
 }

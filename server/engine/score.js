@@ -166,7 +166,7 @@ export function rankOpportunities(rows, ctx) {
   });
   // Reference point: the median value-per-hour of the opportunities that stay open after this
   // pass (new ones about to be set aside as off-topic or non-compliant would skew it).
-  const med = median(scored.filter((x) => x.o.status === 'new' && !x.r.blocked && !x.r.irrelevant).map((x) => x.ev.per_hour));
+  const med = median(scored.filter((x) => x.o.status === 'new' && !x.r.blocked && !x.r.irrelevant && x.ev.objective === 'referral').map((x) => x.ev.per_hour));
   for (const x of scored) x.priority = priorityOf(x.r.score, x.ev, med, x.r.breakdown.risk, ctx.settings.scoring.risk_penalty);
   return scored;
 }
@@ -174,8 +174,10 @@ export function rankOpportunities(rows, ctx) {
 /** Rescores open opportunities. New ones that are non-compliant or off-topic are set aside with a reason. */
 export function scoreSite(siteId) {
   const ctx = loadScoringContext(siteId);
-  const rows = q.all(`SELECT * FROM opportunities WHERE site_id = ? AND status IN ('new', 'blocked', 'dismissed') `, siteId);
+  // Dismissed opportunities are not candidates for anything, so they are not rescored.
+  const rows = q.all(`SELECT * FROM opportunities WHERE site_id = ? AND status IN ('new', 'blocked')`, siteId);
   let scored = 0;
+  let unchanged = 0;
   const ranked = rankOpportunities(rows, ctx);
   tx(() => {
     for (const { o, r, ev, priority } of ranked) {
@@ -190,11 +192,19 @@ export function scoreSite(siteId) {
       }
       // Scoring is not a confirmation that the opportunity still exists (confirmed_at), and it
       // only counts as a modification (updated_at) when it changes the status.
+      // Written only when something changed: a rescore that reproduces the stored result
+      // costs no database write.
+      const bd = JSON.stringify(r.breakdown);
+      const evs = JSON.stringify(ev);
+      if (o.score === r.score && o.priority === priority && o.status === status && o.score_breakdown === bd && o.expected_value === evs) {
+        unchanged++;
+        continue;
+      }
       const ts = now();
       q.run('UPDATE opportunities SET score = ?, score_breakdown = ?, priority = ?, expected_value = ?, status = ?, status_reason = ?, scored_at = ?, updated_at = ? WHERE id = ?',
-        r.score, r.breakdown, priority, ev, status, reason, ts, status !== o.status ? ts : o.updated_at, o.id);
+        r.score, bd, priority, evs, status, reason, ts, status !== o.status ? ts : o.updated_at, o.id);
       scored++;
     }
   });
-  return { scored };
+  return { scored, unchanged };
 }

@@ -10,6 +10,7 @@ import { latestAnalysis } from './analyze.js';
 import { logger } from '../lib/log.js';
 import { indexnowOwner } from './siblings.js';
 import { searchDemand } from './demand.js';
+import { cachedJson, cachedText, dayStart, pruneCache, recentlyRefused, markRefused } from '../lib/cache.js';
 
 const RECOMMEND_RE = /\b(recommend|recommendation|alternative|alternatives|looking for|best (tool|way|app|resource)|any (good|tools?)|suggest|which (tool|app|service)|what do you use|how do (i|you))\b/i;
 const SELF_PROMO_BAN_RE = /(no|don't|do not|zero)[^.]{0,40}(self[- ]?promo|promotion|advertis|spam|marketing|links to your own)/i;
@@ -27,10 +28,10 @@ function intentOf(text) {
 async function hackerNews(ctx) {
   const { a, site, signal } = ctx;
   const out = [];
-  const since = Math.floor(Date.now() / 1000) - 21 * 86400;
+  const since = dayStart() - 21 * 86400;
   const seen = new Set();
   for (const kw of a.keywords.slice(0, 3)) {
-    const res = await getJson(`${config.apiBase.hn}/search?query=${encodeURIComponent(kw)}&tags=story&typoTolerance=false&numericFilters=created_at_i>${since},points>5&hitsPerPage=8`, { signal });
+    const res = await cachedJson(`${config.apiBase.hn}/search?query=${encodeURIComponent(kw)}&tags=story&typoTolerance=false&numericFilters=created_at_i>${since},points>5&hitsPerPage=8`, { signal });
     for (const h of res.hits || []) {
       if (seen.has(h.objectID) || domainOf(h.url || '') === site.domain) continue;
       seen.add(h.objectID);
@@ -45,7 +46,7 @@ async function hackerNews(ctx) {
     }
   }
   if (['saas', 'tool', 'app', 'open_source', 'article', 'blog'].includes(a.site_type)) {
-    const prior = await getJson(`${config.apiBase.hn}/search?query=${encodeURIComponent(site.domain)}&restrictSearchableAttributes=url&tags=story&hitsPerPage=5`, { signal });
+    const prior = await cachedJson(`${config.apiBase.hn}/search?query=${encodeURIComponent(site.domain)}&restrictSearchableAttributes=url&tags=story&hitsPerPage=5`, { signal });
     const recent = (prior.hits || []).filter((h) => domainOf(h.url || '') === site.domain && daysSince(h.created_at) < 365);
     if (!recent.length) {
       const isShow = ['saas', 'tool', 'app', 'open_source'].includes(a.site_type);
@@ -78,6 +79,10 @@ async function reddit(ctx) {
   const out = [];
   const subs = new Map();
   const queries = [...new Set([...(a.communities || []).slice(0, 4), ...a.topics.slice(0, 2)])];
+  const refusedMsg = 'Reddit refuses unauthenticated requests from servers — add the Reddit integration (a free "script" app) to enable this source';
+  // A refusal of unauthenticated access is remembered for the cache TTL, so every cycle
+  // does not spend a request learning the same thing again.
+  if (!cfg && recentlyRefused('reddit-public')) return { unavailable: refusedMsg };
   for (const term of queries) {
     let res;
     try {
@@ -85,7 +90,8 @@ async function reddit(ctx) {
     } catch (err) {
       if (!cfg && [401, 403, 429].includes(err.status)) {
         log.info(`Reddit refused unauthenticated access (HTTP ${err.status})`);
-        return { unavailable: 'Reddit refuses unauthenticated requests from servers — add the Reddit integration (a free "script" app) to enable this source' };
+        markRefused('reddit-public');
+        return { unavailable: refusedMsg };
       }
       throw err;
     }
@@ -155,13 +161,18 @@ async function github(ctx) {
   const out = [];
   const seen = new Set();
   for (const topic of [...new Set([...a.topics.slice(0, 2), a.keywords[0]].filter(Boolean))].slice(0, 3)) {
-    const res = await getJson(`${config.apiBase.github}/search/repositories?q=${encodeURIComponent(`awesome ${topic} in:name,description`)}&sort=stars&order=desc&per_page=5`, { headers, signal });
+    // Unauthenticated lookups are public, so they go through the shared cache; with a token
+    // they are made fresh (the token's own rate limit applies and results may differ).
+    const searchUrl = `${config.apiBase.github}/search/repositories?q=${encodeURIComponent(`awesome ${topic} in:name,description`)}&sort=stars&order=desc&per_page=5`;
+    const res = cfg ? await getJson(searchUrl, { headers, signal }) : await cachedJson(searchUrl, { headers, signal });
     for (const r of res.items || []) {
       if (seen.has(r.full_name) || r.archived || r.stargazers_count < 40 || daysSince(r.pushed_at) > 365) continue;
       seen.add(r.full_name);
       let readme = '';
       try {
-        readme = (await http(`${config.apiBase.github}/repos/${r.full_name}/readme`, { headers: { ...headers, accept: 'application/vnd.github.raw+json' }, signal, maxBytes: 1_500_000 })).text;
+        const readmeUrl = `${config.apiBase.github}/repos/${r.full_name}/readme`;
+        const ropts = { headers: { ...headers, accept: 'application/vnd.github.raw+json' }, signal, maxBytes: 1_500_000 };
+        readme = cfg ? (await http(readmeUrl, ropts)).text : await cachedText(readmeUrl, ropts);
       } catch {
         continue;
       }
@@ -192,10 +203,10 @@ async function stackExchange(ctx) {
   if (!sites.length) return [];
   const key = loadIntegration('stackexchange')?.config?.key;
   const out = [];
-  const from = Math.floor(Date.now() / 1000) - 120 * 86400;
+  const from = dayStart() - 120 * 86400;
   for (const s of sites) {
     for (const kw of a.keywords.slice(0, 2)) {
-      const res = await getJson(`${config.apiBase.stackexchange}/search/advanced?order=desc&sort=relevance&q=${encodeURIComponent(kw)}&accepted=False&closed=False&fromdate=${from}&pagesize=6&site=${encodeURIComponent(s)}${key ? `&key=${encodeURIComponent(key)}` : ''}`, { signal });
+      const res = await cachedJson(`${config.apiBase.stackexchange}/search/advanced?order=desc&sort=relevance&q=${encodeURIComponent(kw)}&accepted=False&closed=False&fromdate=${from}&pagesize=6&site=${encodeURIComponent(s)}${key ? `&key=${encodeURIComponent(key)}` : ''}`, { signal });
       for (const it of res.items || []) {
         out.push({
           channel: 'stackexchange', kind: 'discussion', source: 'stackexchange-api',
@@ -415,6 +426,7 @@ export async function discover(siteId, { signal, only, concurrency = DISCOVERY_C
   for (const l of ctx.existingListings) {
     q.run(`INSERT INTO backlinks (site_id, source_url, status, origin, first_seen, last_checked) VALUES (?, ?, 'live', 'discovered', ?, ?) ON CONFLICT(site_id, source_url) DO NOTHING`, siteId, l.url, now(), now());
   }
+  pruneCache();
   const expired = expireOpportunities(siteId);
   log.info(`Discovery finished: ${inserted} new opportunities${expired ? `, ${expired} expired` : ''}`, { report });
   return { inserted, expired, report };

@@ -273,6 +273,59 @@ test('siblings: a domain amazon-optimization lists is left to it for IndexNow', 
   clearSiblingCache();
 });
 
+test('siblings: IndexNow follows the ownership matrix (index-engine active holds, stale or absent does not, unreadable defers)', async () => {
+  const { indexnowDecision, clearSiblingCache } = await import('../server/engine/siblings.js');
+  const domain = new URL(mock.base).hostname;
+  const url = `${mock.base}/site`;
+  const today = new Date();
+  const day = (n) => new Date(today.getTime() - n * 86400000).toISOString().slice(0, 10);
+  const matrix = 'douphealth/aeo-optimization/main/contracts/ownership.yaml';
+  const ie = `douphealth/index-engine/main/data/coord/${domain}.json`;
+  const coord = (updated, claims) => JSON.stringify({ schema: 'portfolio-coord/1', repo: 'douphealth/index-engine', domain, updated, acts: ['indexnow'], claims });
+  mock.state.raw[matrix] = 'version: 2\ndefer:\n  inspect: {owner: index-engine, fresh_days: 2, active_days: 7}\n  indexnow: {owner: index-engine, fresh_days: 2, active_days: 7}\n';
+  try {
+    // Owner publishes no file: not active, the send may go.
+    clearSiblingCache();
+    assert.equal((await indexnowDecision(domain, url, { today })).go, true);
+    // Fresh file with its own IndexNow work on the domain (another URL): owner active, held.
+    mock.state.raw[ie] = coord(day(0), [{ kind: 'indexnow', url: `${mock.base}/other`, day: day(3) }]);
+    clearSiblingCache();
+    const held = await indexnowDecision(domain, url, { today });
+    assert.equal(held.go, false);
+    assert.match(held.reason, /index-engine \(owner in the portfolio's ownership matrix/);
+    // Stale file (updated 5 days ago > fresh_days 2): not active.
+    mock.state.raw[ie] = coord(day(5), [{ kind: 'indexnow', url: `${mock.base}/other`, day: day(5) }]);
+    clearSiblingCache();
+    assert.equal((await indexnowDecision(domain, url, { today })).go, true);
+    // Fresh file but its IndexNow claims are older than active_days: not active ("covers" alone is no evidence).
+    mock.state.raw[ie] = coord(day(0), [{ kind: 'indexnow', url: `${mock.base}/other`, day: day(10) }]);
+    clearSiblingCache();
+    assert.equal((await indexnowDecision(domain, url, { today })).go, true);
+    // Owner file unreadable: fail closed, the send is deferred.
+    mock.state.raw[ie] = '{not json';
+    clearSiblingCache();
+    const d = await indexnowDecision(domain, url, { today });
+    assert.equal(d.go, false);
+    assert.equal(d.defer, true);
+  } finally {
+    delete mock.state.raw[matrix];
+    delete mock.state.raw[ie];
+    clearSiblingCache();
+  }
+});
+
+test('results: outcomes are null (unavailable) without current GA4 data, counts are real', async () => {
+  const r = (await call('GET', '/results?days=30')).body;
+  const site = r.sites.find((x) => x.id === siteId);
+  assert.ok(site, 'site listed');
+  const ga4 = q.get('SELECT ga4_property FROM sites WHERE id = ?', siteId).ga4_property;
+  const hasGa4 = q.get("SELECT COUNT(*) AS n FROM metrics WHERE site_id = ? AND source = 'ga4'", siteId).n > 0;
+  if (!ga4 || !hasGa4) assert.equal(site.outcomes, null, 'no false zero');
+  const published = q.get("SELECT COUNT(*) AS n FROM actions WHERE site_id = ? AND status IN ('published', 'verified') AND created_at >= ?", siteId, new Date(Date.now() - 30 * 86400_000).toISOString()).n;
+  assert.equal(site.actions.published, published);
+  assert.equal(r.days, 30);
+});
+
 test('manual task: human-written listing, completion URL verified for link + rel', async () => {
   const o = opp('github', 'listing');
   const c = (await call('POST', `/opportunities/${o.id}/content`, { title: 'Add PixelPress', body: `- [PixelPress](${mock.base}/site) - Open-source CLI for lossless PNG and JPEG compression.` })).body;
@@ -406,8 +459,16 @@ test('P0: verification requires a link to the exact target page, not just the do
 });
 
 // Hand-written drafts (the mock model only has two Mastodon texts, and a third would be a near-duplicate).
+// Each gets its own own-channel opportunity: one opportunity never has two actions in flight.
+let draftSeq = 0;
 async function mastodonDraft(body) {
-  const c = (await call('POST', `/opportunities/${opp('mastodon', 'social').id}/content`, { body })).body;
+  const base = opp('mastodon', 'social');
+  const r = q.run(
+    `INSERT INTO opportunities (site_id, channel, kind, title, url, target, source, dedupe_key, details, signals, compliance, score, status, discovered_at, updated_at, confirmed_at)
+     SELECT site_id, channel, kind, title, url, target, source, ?, details, signals, compliance, score, 'new', discovered_at, updated_at, confirmed_at FROM opportunities WHERE id = ?`,
+    `${base.dedupe_key}:t${++draftSeq}`, base.id,
+  );
+  const c = (await call('POST', `/opportunities/${Number(r.lastInsertRowid)}/content`, { body })).body;
   assert.equal(c.status, 'draft', JSON.stringify(c.quality?.checks?.filter((x) => !x.ok)));
   return q.get('SELECT * FROM contents WHERE id = ?', c.id);
 }

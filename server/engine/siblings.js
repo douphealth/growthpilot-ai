@@ -1,10 +1,13 @@
 // Coordination with the sibling engines (douphealth/index-engine, aeo-optimization,
-// backlink-command-center, amazon-optimization). They publish what they did per domain
-// as `data/coord/<domain>.json` (schema "portfolio-coord/1", see aeo-optimization
-// docs/coordination.md) in their public repositories. GrowthPilot reads those files and
-// amazon-optimization's site list, so it never repeats an IndexNow send a sibling owns or
-// already made. Reads are cached; a file that cannot be read counts as "unknown", never as
-// permission to skip work silently.
+// backlink-command-center, amazon-optimization). Engines that publish their actions do so
+// per domain as `data/coord/<domain>.json` (schema "portfolio-coord/1", JSON schema in
+// index-engine contracts/portfolio-coord.v1.schema.json) in their public repositories.
+// The portfolio's ownership matrix (aeo-optimization contracts/ownership.yaml) names
+// index-engine as the owner of IndexNow submission: GrowthPilot holds a send while that
+// owner is active on the domain (its file is fresh and holds IndexNow claims within the
+// contract's windows). amazon-optimization still submits IndexNow for the domains in its
+// sites.yaml, so those are held too. Any file that cannot be read holds the send
+// (fail closed). alexios-hermes-control-plane publishes no coordination file and is not read.
 import { config } from '../config.js';
 import { getJson, http } from '../lib/http.js';
 import { canonicalUrl } from '../lib/text.js';
@@ -14,7 +17,7 @@ import { logger } from '../lib/log.js';
 const log = logger('siblings');
 const SCHEMA = 'portfolio-coord/1';
 const CLAIM_DAYS = 30;
-const TTL_MS = 60 * 60 * 1000;
+const TTL_MS = 15 * 60 * 1000;
 const cache = new Map();
 
 function settings() {
@@ -25,6 +28,7 @@ function settings() {
     branch: s.branch || 'main',
     repos: Array.isArray(s.repos) ? s.repos : ['index-engine', 'aeo-optimization', 'backlink-command-center', 'amazon-optimization'],
     indexnowOwner: s.indexnow_owner ?? 'amazon-optimization',
+    contractRepo: s.contract_repo ?? 'aeo-optimization',
   };
 }
 
@@ -75,6 +79,48 @@ async function siteList(s, repo) {
   });
 }
 
+/**
+ * The ownership matrix's IndexNow entry: { owner, freshDays, activeDays }, null when the
+ * matrix names none, { unknown } when it cannot be read.
+ */
+async function indexnowContract(s) {
+  if (!s.contractRepo) return null;
+  return cached(`contract:${s.contractRepo}`, async () => {
+    try {
+      const { text } = await http(rawUrl(s, s.contractRepo, 'contracts/ownership.yaml'), { retries: 1, timeoutMs: 8000 });
+      const m = text.match(/^\s*indexnow:\s*\{([^}]*)\}/m);
+      if (!m) return null;
+      const field = (k) => (m[1].match(new RegExp(`${k}:\\s*([\\w.-]+)`)) || [])[1];
+      const owner = field('owner');
+      if (!owner) return null;
+      return { owner, freshDays: Number(field('fresh_days')) || 2, activeDays: Number(field('active_days')) || 7 };
+    } catch (err) {
+      if (err.status === 404) return null;
+      log.warn(`Could not read ${s.contractRepo} ownership matrix: ${err.message}`);
+      return { unknown: `${s.owner}/${s.contractRepo}` };
+    }
+  });
+}
+
+const daysAgo = (today, n) => new Date(today.getTime() - n * 86400000).toISOString().slice(0, 10);
+
+/**
+ * Is the contract's IndexNow owner active on this domain? { active, unknown?, repo }.
+ * Active means its coordination file is readable, updated within freshDays and holds its own
+ * IndexNow claims within activeDays. No file means not active; an unreadable one is unknown.
+ */
+async function contractOwnerActive(s, domain, today = new Date()) {
+  const c = await indexnowContract(s);
+  if (!c) return { active: false };
+  if (c.unknown) return { active: false, unknown: c.unknown };
+  const f = await readCoord(s, c.owner, domain);
+  const repo = `${s.owner}/${c.owner}`;
+  if (f.state === 'unknown') return { active: false, unknown: c.owner, repo };
+  if (f.state !== 'ok' || !f.updated || f.updated < daysAgo(today, c.freshDays)) return { active: false, repo };
+  const since = daysAgo(today, c.activeDays);
+  return { active: f.claims.some((x) => x.kind === 'indexnow' && x.day >= since), repo };
+}
+
 /** Which sibling engine owns IndexNow for this domain: { repo } when it does, { unknown: source } when its list cannot be read, else null. */
 export async function indexnowOwner(domain) {
   const s = settings();
@@ -99,10 +145,13 @@ export async function indexnowDecision(domain, url, { changedAt = null, today = 
   const d = bareDomain(domain);
   const owner = await indexnowOwner(d);
   if (owner?.repo) return { go: false, reason: `IndexNow for ${d} is handled by ${owner.repo}`, unknown: [] };
+  const contract = await contractOwnerActive(s, d, today);
+  if (contract.active) return { go: false, reason: `IndexNow for ${d} is handled by ${contract.repo} (owner in the portfolio's ownership matrix, active on this domain)`, unknown: [] };
   const key = canonicalUrl(url);
-  const since = new Date(today.getTime() - CLAIM_DAYS * 86400000).toISOString().slice(0, 10);
+  const since = daysAgo(today, CLAIM_DAYS);
   const changed = changedAt ? dayOf(changedAt) : null;
   const unknown = owner?.unknown ? [owner.unknown] : [];
+  if (contract.unknown && !unknown.includes(contract.unknown)) unknown.push(contract.unknown);
   for (const repo of s.repos) {
     const f = await readCoord(s, repo, d);
     if (f.state === 'unknown') unknown.push(repo);
@@ -132,5 +181,7 @@ export async function siblingReport(domain) {
     return { repo: `${s.owner}/${repo}`, state: f.state, acts: f.acts, updated: f.updated || null, claims30d: byKind, note: f.note || null };
   }));
   const owner = await indexnowOwner(d);
-  return { enabled: true, domain: d, indexnowOwner: owner?.repo || null, indexnowOwnerUnknown: Boolean(owner?.unknown), siblings };
+  const contract = await contractOwnerActive(s, d);
+  const handledBy = owner?.repo || (contract.active ? contract.repo : null);
+  return { enabled: true, domain: d, indexnowOwner: handledBy, indexnowOwnerUnknown: Boolean(owner?.unknown || contract.unknown), siblings };
 }

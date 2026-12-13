@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { api, connectEvents, disconnectEvents, useLive, useRoute, go } from './api.js';
-import { Button, Spinner, Modal, Icon, Logo, Kbd, cx, useToast, useTheme } from './components/ui.jsx';
+import { Button, Spinner, Modal, Icon, Logo, Kbd, Tabs, cx, useToast, useTheme } from './components/ui.jsx';
 import Login from './pages/Login.jsx';
 import Overview from './pages/Overview.jsx';
 import Sites from './pages/Sites.jsx';
@@ -9,21 +9,36 @@ import Inbox from './pages/Inbox.jsx';
 import Integrations from './pages/Integrations.jsx';
 import Settings from './pages/Settings.jsx';
 import Operations from './pages/Operations.jsx';
+import Results from './pages/Results.jsx';
 
+// Five workspaces. Older paths (/integrations, /settings, /ops) stay valid deep links and
+// open inside Growth Engine; `match` lists every first path segment a workspace owns.
 const NAV = [
-  { group: 'Workspace', items: [
-    { path: '', label: 'Overview', icon: 'home' },
-    { path: 'sites', label: 'Sites', icon: 'globe' },
-    { path: 'inbox', label: 'Inbox', icon: 'inbox', badge: true },
+  { group: 'Workspaces', items: [
+    { path: '', label: 'Command Center', icon: 'home', match: [''] },
+    { path: 'sites', label: 'Assets', icon: 'globe', match: ['sites'] },
+    { path: 'integrations', label: 'Growth Engine', icon: 'bolt', match: ['integrations', 'settings', 'ops'] },
+    { path: 'inbox', label: 'Decisions', icon: 'inbox', badge: true, match: ['inbox'] },
+    { path: 'results', label: 'Results', icon: 'chart', match: ['results'] },
   ] },
-  { group: 'System', items: [
-    { path: 'integrations', label: 'Integrations', icon: 'plug' },
-    { path: 'ops', label: 'Operations', icon: 'pulse' },
-    { path: 'settings', label: 'Settings', icon: 'gear' },
-  ] },
+];
+const ENGINE_TABS = [
+  { id: 'integrations', label: 'Integrations' },
+  { id: 'settings', label: 'Autopilot & limits' },
+  { id: 'ops', label: 'Operations' },
 ];
 const ALL_NAV = NAV.flatMap((g) => g.items);
 const isMac = typeof navigator !== 'undefined' && /Mac|iPhone|iPad/.test(navigator.platform || navigator.userAgent);
+
+/** Growth Engine workspace: integrations, Autopilot settings and operations as tabs. */
+function Engine({ tab, children }) {
+  return (
+    <div className="space-y-5">
+      <Tabs tabs={ENGINE_TABS} active={tab} onChange={(t) => go(`/${t}`)} />
+      {children}
+    </div>
+  );
+}
 
 /** ⌘K / Ctrl+K: jump to any page or site, or run a common command, from the keyboard. */
 function CommandPalette({ open, onClose, commands }) {
@@ -141,7 +156,7 @@ function Shell({ children, route }) {
   };
   const inboxCount = (ov?.approvals_pending || 0) + (ov?.manual_pending || 0) + (ov?.needs_review || 0);
   const current = route.parts[0] || '';
-  const page = ALL_NAV.find((n) => n.path === current);
+  const page = ALL_NAV.find((n) => n.match.includes(current));
   const spent = ov?.llm?.spent_today || 0;
   const budget = Number(ov?.llm?.budget || 0);
   const commands = [
@@ -176,7 +191,7 @@ function Shell({ children, route }) {
             <div className="px-3 pb-1.5 text-[10.5px] font-medium uppercase tracking-[0.08em] text-white/35">{g.group}</div>
             <div className="space-y-0.5">
               {g.items.map((n) => {
-                const active = current === n.path;
+                const active = n.match.includes(current);
                 return (
                   <a key={n.path} href={`#/${n.path}`} onClick={() => setMobileNav(false)} aria-current={active ? 'page' : undefined} className={cx('group relative flex items-center gap-3 rounded-lg px-3 py-2 text-[13.5px] font-medium transition', active ? 'bg-white/[0.08] text-white' : 'text-white/55 hover:bg-white/[0.04] hover:text-white')}>
                     {active && <span className="brand-gradient absolute inset-y-1.5 left-0 w-[3px] rounded-full" aria-hidden />}
@@ -232,7 +247,7 @@ function Shell({ children, route }) {
             <nav className="flex min-w-0 items-center gap-1.5 text-sm" aria-label="Breadcrumb">
               <span className="hidden text-zinc-400 sm:inline">GrowthPilot</span>
               <Icon name="arrowRight" className="hidden size-3 text-zinc-300 sm:inline" />
-              <span className="truncate font-medium text-zinc-800">{page?.label || 'Overview'}</span>
+              <span className="truncate font-medium text-zinc-800">{page?.label || 'Command Center'}</span>
             </nav>
           </div>
           <div className="flex shrink-0 items-center gap-1.5 sm:gap-2">
@@ -280,9 +295,10 @@ export default function App() {
   else if (p0 === 'sites' && p1) page = <SiteDetail id={Number(p1)} tab={p2 || 'overview'} />;
   else if (p0 === 'sites') page = <Sites openAdd={route.query.get('add') === '1'} />;
   else if (p0 === 'inbox') page = <Inbox />;
-  else if (p0 === 'integrations') page = <Integrations query={route.query} />;
-  else if (p0 === 'settings') page = <Settings />;
-  else if (p0 === 'ops') page = <Operations />;
+  else if (p0 === 'results') page = <Results />;
+  else if (p0 === 'integrations') page = <Engine tab="integrations"><Integrations query={route.query} /></Engine>;
+  else if (p0 === 'settings') page = <Engine tab="settings"><Settings /></Engine>;
+  else if (p0 === 'ops') page = <Engine tab="ops"><Operations /></Engine>;
   else {
     go('/');
     page = null;

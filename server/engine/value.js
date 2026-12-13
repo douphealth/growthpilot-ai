@@ -20,8 +20,10 @@ export const MATURITY_DAYS = 14;
 /** Prior: sessions one live publication of each kind brings over the window. Assumptions, labelled as such. */
 export const PRIOR_SESSIONS = {
   discussion: 6, community: 12, launch: 40, link_submission: 15, listing: 8, publish: 15, social: 3,
-  indexing: 2, resource_page: 10, newsletter: 25, directory: 5, editorial: 30, podcast: 15,
+  resource_page: 10, newsletter: 25, directory: 5, editorial: 30, podcast: 15,
 };
+/** Opportunity kinds whose objective is not referral traffic. */
+export const NON_TRAFFIC_KINDS = new Set(['indexing']);
 /** Prior: minutes of human work per opportunity kind (writing, reading rules, submitting). */
 export const COST_MINUTES = {
   discussion: 15, community: 25, launch: 60, link_submission: 10, listing: 20, publish: 30, social: 5,
@@ -32,7 +34,22 @@ const SESSION_PSEUDO = 20; // prior strength, in sessions, of the per-channel ca
 const CONVERSION_PSEUDO = 200; // prior strength, in sessions, of per-channel conversion/revenue rates
 const DEFAULT_CONVERSION = 0.02; // key events per session when the site has no GA4 data
 
-export const priorSessions = (kind) => PRIOR_SESSIONS[kind] ?? 6;
+export const priorSessions = (kind) => (NON_TRAFFIC_KINDS.has(kind) ? 0 : PRIOR_SESSIONS[kind] ?? 6);
+
+// GA4 data older than this (latest complete day) is stale: no learning or ranking uses it.
+export const GA4_STALE_DAYS = 4;
+
+/**
+ * The one GA4 gate shared by ranking and learning: a property is selected and its data is
+ * current. Stale or missing data is "unavailable", never "zero traffic".
+ */
+export function ga4Status(siteId, nowMs = Date.now()) {
+  const site = q.get('SELECT ga4_property FROM sites WHERE id = ?', siteId) || {};
+  const r = q.get(`SELECT MAX(date) AS latest, MIN(date) AS first FROM metrics WHERE site_id = ? AND source = 'ga4'`, siteId) || {};
+  const fresh = Boolean(r.latest) && r.latest >= new Date(nowMs - GA4_STALE_DAYS * 86400_000).toISOString().slice(0, 10);
+  const status = !site.ga4_property ? 'not_connected' : !r.latest ? 'no_data' : fresh ? 'current' : 'stale';
+  return { usable: status === 'current', status, latest: r.latest || null, first: r.first || null };
+}
 
 /** Share of the maturity period a publication has had, 0..1. */
 export const maturity = (finishedAt, nowMs = Date.now()) => clamp01((nowMs - Date.parse(finishedAt)) / (MATURITY_DAYS * 86400_000));
@@ -46,14 +63,15 @@ export function loadValueModel(siteId) {
             SUM(CASE WHEN metric = 'revenue' THEN value END) AS revenue, COUNT(*) AS n
      FROM metrics WHERE site_id = ? AND source = 'ga4' AND dim = '' AND date >= ?`, siteId, since,
   ) || {};
-  const ga4 = Boolean(site.ga4_property) && tot.n > 0;
+  const gs = ga4Status(siteId);
+  const ga4 = gs.usable && tot.n > 0;
   const sessions = tot.sessions || 0;
   const conv = ga4 && sessions > 0 ? (tot.key_events || 0) / sessions : DEFAULT_CONVERSION;
   const revPerSession = ga4 && sessions > 0 ? (tot.revenue || 0) / sessions : 0;
   const vpk = site.value_per_key_event > 0 ? site.value_per_key_event : 0;
   const unit = revPerSession > 0 || vpk > 0 ? 'money' : ga4 && conv > 0 ? 'key_events' : 'sessions';
   const channels = Object.fromEntries(q.all('SELECT * FROM channel_stats WHERE site_id = ?', siteId).map((r) => [r.channel, r]));
-  return { ga4, conv, revPerSession, vpk, unit, channels };
+  return { ga4, ga4_status: gs.status, conv, revPerSession, vpk, unit, channels };
 }
 
 /**
@@ -65,6 +83,16 @@ export function loadValueModel(siteId) {
  */
 export function expectedValue(o, factors, model, automated) {
   const kind = o.kind;
+  // An IndexNow ping asks search engines to recrawl a page; it brings no visits of its own.
+  // Its objective is indexing, which is not comparable with referral value, so it carries no
+  // traffic estimate and is ranked by its score alone (see priorityOf).
+  if (NON_TRAFFIC_KINDS.has(kind)) {
+    return {
+      unit: model.unit, objective: 'indexing', value: 0, per_hour: 0, sessions: 0, key_events: 0, revenue: 0,
+      p_success: automated ? 0.95 : 0.8, cost_minutes: automated ? 0 : COST_MINUTES[kind] ?? 1, confidence: 0, basis: 'not_traffic',
+      evidence: 'Asks search engines to recrawl the page; no referral traffic is attributed to it',
+    };
+  }
   const base = priorSessions(kind);
   // How this opportunity compares to a typical one of its kind: relevance and reach.
   const relevanceRatio = (factors.relevance ?? 0.6) / 0.6;
@@ -95,6 +123,7 @@ export function expectedValue(o, factors, model, automated) {
   const r = (x, d = 2) => Math.round(x * 10 ** d) / 10 ** d;
   return {
     unit: model.unit,
+    objective: 'referral',
     value: r(ev, 3),
     per_hour: r(ev / (costMinutes / 60), 3),
     sessions: r(pSuccess * sessions, 1),
@@ -121,6 +150,7 @@ export function valueScore(perHour, median) {
  * effort) contributes a third; as measured evidence accumulates the measured value takes over.
  */
 export function priorityOf(score, ev, median, risk, riskPenalty) {
+  if (ev.objective && ev.objective !== 'referral') return score;
   const w = 0.35 + 0.5 * ev.confidence;
   const vs = valueScore(ev.per_hour, median) * (1 - riskPenalty * clamp01(risk));
   return Math.round(10 * ((1 - w) * score + w * vs)) / 10;

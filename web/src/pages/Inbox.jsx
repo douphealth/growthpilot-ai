@@ -18,7 +18,7 @@ export default function Inbox() {
   const v = VIEWS.find((x) => x.id === view);
   return (
     <div className="mx-auto max-w-4xl space-y-5">
-      <PageHeader title="Inbox" subtitle="Everything that needs a human decision, across all sites." />
+      <PageHeader title="Decisions" subtitle="Everything that needs a human decision, across all sites: approvals, manual tasks and outcomes to check." />
       <Tabs tabs={VIEWS.map((x) => ({ ...x, count: counts[x.id] }))} active={view} onChange={setView} />
       <Callout tone={view === 'needs_review' ? 'red' : view === 'manual_todo' ? 'amber' : 'blue'}>{v.help}</Callout>
       {loading && !data ? (

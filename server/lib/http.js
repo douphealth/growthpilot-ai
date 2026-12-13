@@ -176,6 +176,9 @@ export const resetCircuits = () => circuits.clear();
  * fetch with timeouts, capped bodies, polite per-host pacing, retries for idempotent
  * requests on network errors / 429 / 5xx, and optional SSRF protection across redirects.
  */
+/** Outbound requests made by this process, per host (observability and benchmarks). */
+export const httpStats = { total: 0, byHost: {} };
+
 export async function http(url, opts = {}) {
   const {
     method = 'GET',
@@ -197,6 +200,8 @@ export async function http(url, opts = {}) {
   }
 
   const host = new URL(url).host;
+  httpStats.total++;
+  httpStats.byHost[host] = (httpStats.byHost[host] || 0) + 1;
   const breaker = circuitState(host);
   if (breaker.openUntil > Date.now()) {
     throw new HttpError(`${host} is failing repeatedly; requests paused for ${Math.ceil((breaker.openUntil - Date.now()) / 1000)}s`, { url, circuit: true, retryAfterMs: breaker.openUntil - Date.now() });
