@@ -314,6 +314,18 @@ test('siblings: IndexNow follows the ownership matrix (index-engine active holds
   }
 });
 
+test('results: outcomes are null (unavailable) without current GA4 data, counts are real', async () => {
+  const r = (await call('GET', '/results?days=30')).body;
+  const site = r.sites.find((x) => x.id === siteId);
+  assert.ok(site, 'site listed');
+  const ga4 = q.get('SELECT ga4_property FROM sites WHERE id = ?', siteId).ga4_property;
+  const hasGa4 = q.get("SELECT COUNT(*) AS n FROM metrics WHERE site_id = ? AND source = 'ga4'", siteId).n > 0;
+  if (!ga4 || !hasGa4) assert.equal(site.outcomes, null, 'no false zero');
+  const published = q.get("SELECT COUNT(*) AS n FROM actions WHERE site_id = ? AND status IN ('published', 'verified') AND created_at >= ?", siteId, new Date(Date.now() - 30 * 86400_000).toISOString()).n;
+  assert.equal(site.actions.published, published);
+  assert.equal(r.days, 30);
+});
+
 test('manual task: human-written listing, completion URL verified for link + rel', async () => {
   const o = opp('github', 'listing');
   const c = (await call('POST', `/opportunities/${o.id}/content`, { title: 'Add PixelPress', body: `- [PixelPress](${mock.base}/site) - Open-source CLI for lossless PNG and JPEG compression.` })).body;

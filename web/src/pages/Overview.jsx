@@ -87,7 +87,7 @@ export default function Overview() {
             </p>
           </div>
           <div className="flex flex-wrap gap-2">
-            <Button onClick={() => go('/inbox')}><Icon name="inbox" className="size-4" />Open inbox</Button>
+            <Button onClick={() => go('/inbox')}><Icon name="inbox" className="size-4" />Open decisions</Button>
             <Button variant="primary" onClick={() => go('/sites?add=1')}><Icon name="plus" className="size-4" />Add sites</Button>
           </div>
         </div>

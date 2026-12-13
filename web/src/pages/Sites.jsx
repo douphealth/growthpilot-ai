@@ -63,7 +63,7 @@ export default function Sites({ openAdd }) {
   );
   return (
     <div className="mx-auto max-w-7xl space-y-6">
-      <PageHeader title="Sites" subtitle="Each URL gets its own analysis, opportunity pipeline and measurements." actions={<Button variant="primary" onClick={() => setAdding(true)}><Icon name="plus" className="size-4" />Add sites</Button>} />
+      <PageHeader title="Assets" subtitle="Each site or page you promote gets its own analysis, opportunity pipeline and measurements." actions={<Button variant="primary" onClick={() => setAdding(true)}><Icon name="plus" className="size-4" />Add sites</Button>} />
       {loading && !data ? <PageSkeleton rows={1} /> : !data?.length ? (
         <Empty icon="globe" title="No sites yet" action={<Button variant="primary" onClick={() => setAdding(true)}><Icon name="plus" className="size-4" />Add your first URL</Button>}>Submit a URL and GrowthPilot analyzes it, finds relevant communities, lists and publications, and prepares platform-native content.</Empty>
       ) : (

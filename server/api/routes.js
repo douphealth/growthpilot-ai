@@ -17,7 +17,7 @@ import { spentTodayUsd, llmAvailable } from '../llm/index.js';
 import { siblingReport } from '../engine/siblings.js';
 import { strikingDistance, siteTopCtr } from '../engine/demand.js';
 import { scoreSite } from '../engine/score.js';
-import { loadValueModel } from '../engine/value.js';
+import { loadValueModel, ga4Status } from '../engine/value.js';
 import { operationalStatus } from '../engine/health.js';
 import { exportSnapshot } from '../engine/backup.js';
 import { adminExists, setupAdmin, setupTokenRequired, login, logout, isAuthenticated, requireAuth, changePassword } from './auth.js';
@@ -375,6 +375,58 @@ export function apiRouter() {
   }));
 
   // ---------- performance
+  // Portfolio results: verified placements and GA4-attributed outcomes per site over a window.
+  // Outcomes are null (not zero) when GA4 is not connected, has no data or is stale, so the
+  // dashboard can say "unavailable" instead of showing a false zero.
+  r.get('/results', h((req) => {
+    const days = Math.min(Math.max(Number(req.query.days) || 90, 7), 365);
+    const since = new Date(Date.now() - days * 86400_000);
+    const sinceDay = since.toISOString().slice(0, 10);
+    const sinceTs = since.toISOString();
+    const sites = q.all('SELECT id, domain, url FROM sites ORDER BY domain').map((site) => {
+      const acts = q.get(`SELECT COUNT(*) AS total,
+          SUM(status IN ('published', 'verified')) AS published,
+          SUM(status = 'verified') AS verified,
+          SUM(status = 'submitted') AS submitted,
+          SUM(status IN ('failed', 'needs_review')) AS problems
+        FROM actions WHERE site_id = ? AND created_at >= ?`, site.id, sinceTs) || {};
+      // Placements GrowthPilot made (origin 'action') are counted apart from links the site
+      // already had, which discovery only observed.
+      const links = q.get(`SELECT SUM(status = 'live' AND origin = 'action') AS live,
+          SUM(status = 'live' AND origin = 'action' AND (rel IS NULL OR rel NOT LIKE '%nofollow%')) AS followed,
+          SUM(status != 'live' AND origin = 'action') AS lost,
+          SUM(status = 'live' AND origin != 'action') AS preexisting
+        FROM backlinks WHERE site_id = ? AND first_seen >= ?`, site.id, sinceTs) || {};
+      const g = ga4Status(site.id);
+      let outcomes = null;
+      if (g.status === 'current' || g.status === 'stale') {
+        const m = {};
+        for (const r of q.all(`SELECT metric, SUM(value) AS v FROM metrics WHERE site_id = ? AND source = 'ga4_utm' AND date >= ? GROUP BY metric`, site.id, sinceDay)) m[r.metric] = r.v;
+        outcomes = { sessions: m.sessions ?? 0, key_events: m.key_events ?? 0, revenue: m.revenue ?? 0 };
+      }
+      const pred = q.get('SELECT SUM(prior_sessions) AS predicted, SUM(sessions) AS measured, SUM(exposure) AS exposure FROM channel_stats WHERE site_id = ?', site.id) || {};
+      const spend = q.get('SELECT COALESCE(SUM(cost_usd), 0) AS usd FROM llm_usage WHERE site_id = ? AND ts >= ?', site.id, sinceTs).usd;
+      return {
+        id: site.id, domain: site.domain, url: site.url,
+        actions: { total: acts.total || 0, published: acts.published || 0, verified: acts.verified || 0, submitted: acts.submitted || 0, problems: acts.problems || 0 },
+        backlinks: { live: links.live || 0, followed: links.followed || 0, lost: links.lost || 0, preexisting: links.preexisting || 0 },
+        ga4: g, outcomes,
+        calibration: pred.exposure > 0 ? { predicted_sessions: Math.round(pred.predicted || 0), measured_sessions: Math.round(pred.measured || 0) } : null,
+        ai_spend_usd: Math.round(spend * 100) / 100,
+      };
+    });
+    const sum = (f) => sites.reduce((n, x) => n + (f(x) || 0), 0);
+    const measured = sites.filter((x) => x.outcomes);
+    return {
+      days,
+      sites,
+      totals: {
+        published: sum((x) => x.actions.published), verified: sum((x) => x.actions.verified), live_backlinks: sum((x) => x.backlinks.live), preexisting_backlinks: sum((x) => x.backlinks.preexisting),
+        ai_spend_usd: Math.round(sum((x) => x.ai_spend_usd) * 100) / 100,
+        outcomes: measured.length ? { sessions: sum((x) => x.outcomes?.sessions), key_events: sum((x) => x.outcomes?.key_events), revenue: sum((x) => x.outcomes?.revenue), sites_measured: measured.length, sites_stale: measured.filter((x) => x.ga4.status === 'stale').length } : null,
+      },
+    };
+  }));
   r.get('/sites/:id/performance', h((req) => {
     const site = mustSite(id(req));
     const since = new Date(Date.now() - 90 * 86400_000).toISOString().slice(0, 10);
