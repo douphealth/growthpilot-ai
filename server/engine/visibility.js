@@ -57,6 +57,19 @@ export function analyseAnswer(answer, { domain, brandTerms, competitors }) {
 }
 
 /**
+ * Explicit IDs run exactly those prompts. Otherwise the 10 prompts sampled longest ago (never
+ * sampled first) run, so every active prompt is measured in turn instead of only the first 10.
+ */
+export function promptsToSample(siteId, promptIds = null) {
+  return promptIds?.length
+    ? q.all(`SELECT * FROM visibility_prompts WHERE site_id = ? AND active = 1 AND id IN (SELECT value FROM json_each(?)) ORDER BY id LIMIT 10`, siteId, JSON.stringify(promptIds))
+    : q.all(
+      `SELECT p.* FROM visibility_prompts p LEFT JOIN (SELECT prompt_id, MAX(created_at) AS t FROM visibility_runs WHERE site_id = ? GROUP BY prompt_id) r ON r.prompt_id = p.id
+       WHERE p.site_id = ? AND p.active = 1 ORDER BY r.t IS NOT NULL, r.t, p.id LIMIT 10`, siteId, siteId,
+    );
+}
+
+/**
  * Reproducible AI-visibility measurement: fixed prompt text (hashed), recorded model id and
  * parameters, N samples per prompt, raw answers and citations stored for audit.
  */
@@ -68,13 +81,16 @@ export async function runVisibility(siteId, { signal, promptIds } = {}) {
     log.warn('No AI providers configured for visibility checks (add Anthropic, OpenAI or Perplexity)');
     return { skipped: 'no providers' };
   }
-  const prompts = q.all('SELECT * FROM visibility_prompts WHERE site_id = ? AND active = 1 ORDER BY id LIMIT 10', siteId).filter((p) => !promptIds || promptIds.includes(p.id));
+  const prompts = promptsToSample(siteId, promptIds);
+  let budgetStop = null;
   const brandTerms = parseJson(site.brand_terms, []);
   const competitors = q.all('SELECT domain, name FROM competitors WHERE site_id = ?', siteId);
   const samples = Math.max(1, Math.min(5, getSettings().visibility.samples));
   let runs = 0;
   for (const p of prompts) {
+    if (budgetStop) break;
     for (const prov of provs) {
+      if (budgetStop) break;
       const responses = [];
       let mentioned = 0;
       let cited = 0;
@@ -98,7 +114,9 @@ export async function runVisibility(siteId, { signal, promptIds } = {}) {
           if (signal?.aborted) throw err;
           error = err.message;
           log.warn(`Visibility ${prov.id} failed: ${err.message}`);
-          if (err.permanent || err.name === 'BudgetExceededError') break;
+          // Out of budget: stop the whole run; the prompts not reached are first in line next time.
+          if (err.name === 'BudgetExceededError') budgetStop = err.message;
+          if (err.permanent || budgetStop) break;
         }
       }
       if (!responses.length && !error) continue;
@@ -112,8 +130,8 @@ export async function runVisibility(siteId, { signal, promptIds } = {}) {
       runs++;
     }
   }
-  log.info(`Visibility check complete: ${runs} prompt×provider runs`);
-  return { runs };
+  log.info(`Visibility check complete: ${runs} prompt×provider runs${budgetStop ? ` (stopped: ${budgetStop})` : ''}`);
+  return { runs, prompts: prompts.length, ...(budgetStop ? { stopped: budgetStop } : {}) };
 }
 
 /** Wilson 95% interval for k successes in n samples; null when there are no samples. */

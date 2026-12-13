@@ -15,7 +15,7 @@ import { setAutopilot } from '../engine/autopilot.js';
 import { visibilitySummary } from '../engine/visibility.js';
 import { spentTodayUsd, llmAvailable } from '../llm/index.js';
 import { siblingReport } from '../engine/siblings.js';
-import { strikingDistance } from '../engine/demand.js';
+import { strikingDistance, siteTopCtr } from '../engine/demand.js';
 import { scoreSite } from '../engine/score.js';
 import { loadValueModel } from '../engine/value.js';
 import { operationalStatus } from '../engine/health.js';
@@ -197,8 +197,8 @@ export function apiRouter() {
     const synced = q.get('SELECT COUNT(*) AS n, MAX(synced_at) AS at, MAX(end_date) AS end_date FROM search_queries WHERE site_id = ?', site.id);
     const m = loadValueModel(site.id);
     return {
-      connected: Boolean(site.gsc_property), rows: synced.n, synced_at: synced.at, end_date: synced.end_date, queries: strikingDistance(site.id, { limit: 20 }),
-      value_model: { unit: m.unit, ga4: m.ga4, conversion_rate: Math.round(m.conv * 10000) / 10000, revenue_per_session: Math.round(m.revPerSession * 100) / 100, value_per_key_event: m.vpk || null },
+      connected: Boolean(site.gsc_property), rows: synced.n, synced_at: synced.at, end_date: synced.end_date, queries: strikingDistance(site.id, { limit: 20 }), ctr_model: siteTopCtr(site.id), truncated: synced.n >= 25000,
+      value_model: { unit: m.unit, ga4: m.ga4, ga4_status: m.ga4_status, conversion_rate: Math.round(m.conv * 10000) / 10000, revenue_per_session: Math.round(m.revPerSession * 100) / 100, value_per_key_event: m.vpk || null },
     };
   }));
 

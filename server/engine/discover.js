@@ -10,6 +10,7 @@ import { latestAnalysis } from './analyze.js';
 import { logger } from '../lib/log.js';
 import { indexnowOwner } from './siblings.js';
 import { searchDemand } from './demand.js';
+import { cachedJson, dayStart, pruneCache } from '../lib/cache.js';
 
 const RECOMMEND_RE = /\b(recommend|recommendation|alternative|alternatives|looking for|best (tool|way|app|resource)|any (good|tools?)|suggest|which (tool|app|service)|what do you use|how do (i|you))\b/i;
 const SELF_PROMO_BAN_RE = /(no|don't|do not|zero)[^.]{0,40}(self[- ]?promo|promotion|advertis|spam|marketing|links to your own)/i;
@@ -27,10 +28,10 @@ function intentOf(text) {
 async function hackerNews(ctx) {
   const { a, site, signal } = ctx;
   const out = [];
-  const since = Math.floor(Date.now() / 1000) - 21 * 86400;
+  const since = dayStart() - 21 * 86400;
   const seen = new Set();
   for (const kw of a.keywords.slice(0, 3)) {
-    const res = await getJson(`${config.apiBase.hn}/search?query=${encodeURIComponent(kw)}&tags=story&typoTolerance=false&numericFilters=created_at_i>${since},points>5&hitsPerPage=8`, { signal });
+    const res = await cachedJson(`${config.apiBase.hn}/search?query=${encodeURIComponent(kw)}&tags=story&typoTolerance=false&numericFilters=created_at_i>${since},points>5&hitsPerPage=8`, { signal });
     for (const h of res.hits || []) {
       if (seen.has(h.objectID) || domainOf(h.url || '') === site.domain) continue;
       seen.add(h.objectID);
@@ -45,7 +46,7 @@ async function hackerNews(ctx) {
     }
   }
   if (['saas', 'tool', 'app', 'open_source', 'article', 'blog'].includes(a.site_type)) {
-    const prior = await getJson(`${config.apiBase.hn}/search?query=${encodeURIComponent(site.domain)}&restrictSearchableAttributes=url&tags=story&hitsPerPage=5`, { signal });
+    const prior = await cachedJson(`${config.apiBase.hn}/search?query=${encodeURIComponent(site.domain)}&restrictSearchableAttributes=url&tags=story&hitsPerPage=5`, { signal });
     const recent = (prior.hits || []).filter((h) => domainOf(h.url || '') === site.domain && daysSince(h.created_at) < 365);
     if (!recent.length) {
       const isShow = ['saas', 'tool', 'app', 'open_source'].includes(a.site_type);
@@ -192,10 +193,10 @@ async function stackExchange(ctx) {
   if (!sites.length) return [];
   const key = loadIntegration('stackexchange')?.config?.key;
   const out = [];
-  const from = Math.floor(Date.now() / 1000) - 120 * 86400;
+  const from = dayStart() - 120 * 86400;
   for (const s of sites) {
     for (const kw of a.keywords.slice(0, 2)) {
-      const res = await getJson(`${config.apiBase.stackexchange}/search/advanced?order=desc&sort=relevance&q=${encodeURIComponent(kw)}&accepted=False&closed=False&fromdate=${from}&pagesize=6&site=${encodeURIComponent(s)}${key ? `&key=${encodeURIComponent(key)}` : ''}`, { signal });
+      const res = await cachedJson(`${config.apiBase.stackexchange}/search/advanced?order=desc&sort=relevance&q=${encodeURIComponent(kw)}&accepted=False&closed=False&fromdate=${from}&pagesize=6&site=${encodeURIComponent(s)}${key ? `&key=${encodeURIComponent(key)}` : ''}`, { signal });
       for (const it of res.items || []) {
         out.push({
           channel: 'stackexchange', kind: 'discussion', source: 'stackexchange-api',
@@ -415,6 +416,7 @@ export async function discover(siteId, { signal, only, concurrency = DISCOVERY_C
   for (const l of ctx.existingListings) {
     q.run(`INSERT INTO backlinks (site_id, source_url, status, origin, first_seen, last_checked) VALUES (?, ?, 'live', 'discovered', ?, ?) ON CONFLICT(site_id, source_url) DO NOTHING`, siteId, l.url, now(), now());
   }
+  pruneCache();
   const expired = expireOpportunities(siteId);
   log.info(`Discovery finished: ${inserted} new opportunities${expired ? `, ${expired} expired` : ''}`, { report });
   return { inserted, expired, report };

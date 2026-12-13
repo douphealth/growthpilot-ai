@@ -5,6 +5,7 @@ import { domainOf, truncate, daysSince } from '../lib/text.js';
 import { loadIntegration } from '../integrations.js';
 import { CONNECTORS } from '../connectors/index.js';
 import { logger } from '../lib/log.js';
+import { cachedJson, dayStart } from '../lib/cache.js';
 
 /**
  * Search demand from Search Console. Queries where the site already ranks on page one or two
@@ -16,8 +17,21 @@ import { logger } from '../lib/log.js';
 export const STRIKING_MIN = 4;
 export const STRIKING_MAX = 20;
 export const MIN_IMPRESSIONS = 10;
-// Assumed CTR of a top-3 result; used only to rank queries by headroom, never reported as a forecast.
-const TOP3_CTR = 0.1;
+// Fallback CTR of a top-3 result, used only when the site has too little top-3 data of its own
+// to measure it. Used to rank queries by headroom, never reported as a forecast.
+export const DEFAULT_TOP3_CTR = 0.1;
+const CTR_MIN_IMPRESSIONS = 1000;
+
+/**
+ * Top-3 click-through rate measured on this site's own Search Console rows (impression-weighted,
+ * non-branded and branded alike), with its basis. Falls back to the default when the site has
+ * fewer than 1,000 top-3 impressions, and says so.
+ */
+export function siteTopCtr(siteId) {
+  const r = q.get('SELECT SUM(clicks) AS c, SUM(impressions) AS i FROM search_queries WHERE site_id = ? AND position <= 3', siteId) || {};
+  if ((r.i || 0) >= CTR_MIN_IMPRESSIONS) return { ctr: r.c / r.i, basis: 'measured', impressions: r.i };
+  return { ctr: DEFAULT_TOP3_CTR, basis: 'default', impressions: r.i || 0 };
+}
 export const MAX_DEMAND_QUERIES = 5;
 
 const day = (offset) => new Date(Date.now() - offset * 86400_000).toISOString().slice(0, 10);
@@ -55,6 +69,7 @@ export function strikingDistance(siteId, { limit = MAX_DEMAND_QUERIES } = {}) {
   if (!site) return [];
   const brand = [site.domain.split('.')[0], site.name, ...parseJson(site.brand_terms, [])]
     .map((b) => String(b || '').toLowerCase().trim()).filter((b) => b.length >= 3);
+  const top = siteTopCtr(siteId);
   const byQuery = new Map();
   for (const r of q.all(
     'SELECT * FROM search_queries WHERE site_id = ? AND position >= ? AND position <= ? AND impressions >= ? ORDER BY impressions DESC LIMIT 2000',
@@ -70,7 +85,7 @@ export function strikingDistance(siteId, { limit = MAX_DEMAND_QUERIES } = {}) {
   return [...byQuery.values()]
     .map((r) => ({
       query: r.query, page: r.page, position: Math.round(r.position * 10) / 10, impressions: r.impressions, clicks: r.clicks,
-      ctr: Math.round(r.ctr * 1000) / 1000, headroom: Math.round(r.impressions * Math.max(0, TOP3_CTR - r.ctr)), period: `${r.start_date}–${r.end_date}`,
+      ctr: Math.round(r.ctr * 1000) / 1000, headroom: Math.round(r.impressions * Math.max(0, top.ctr - r.ctr)), ctr_basis: top.basis, period: `${r.start_date}–${r.end_date}`,
     }))
     .sort((a, b) => b.headroom - a.headroom || b.impressions - a.impressions)
     .slice(0, limit);
@@ -88,13 +103,13 @@ export async function searchDemand(ctx) {
   }
   const out = [];
   const meta = (sq) => ({ query: sq.query, page: sq.page, position: sq.position, impressions: sq.impressions, clicks: sq.clicks, period: sq.period });
-  const hnSince = Math.floor(Date.now() / 1000) - 21 * 86400;
-  const seFrom = Math.floor(Date.now() / 1000) - 365 * 86400;
+  const hnSince = dayStart() - 21 * 86400;
+  const seFrom = dayStart() - 365 * 86400;
   const seKey = loadIntegration('stackexchange')?.config?.key;
   const reddit = loadIntegration('reddit')?.config;
   for (const sq of queries) {
     const base = { source: 'search-demand' };
-    const res = await getJson(`${config.apiBase.hn}/search?query=${encodeURIComponent(sq.query)}&tags=story&typoTolerance=false&numericFilters=created_at_i>${hnSince},points>3&hitsPerPage=5`, { signal });
+    const res = await cachedJson(`${config.apiBase.hn}/search?query=${encodeURIComponent(sq.query)}&tags=story&typoTolerance=false&numericFilters=created_at_i>${hnSince},points>3&hitsPerPage=5`, { signal });
     for (const h of res.hits || []) {
       if (domainOf(h.url || '') === site.domain) continue;
       out.push({
@@ -107,7 +122,7 @@ export async function searchDemand(ctx) {
       });
     }
     for (const s of (a.stackexchange_sites || []).slice(0, 2)) {
-      const se = await getJson(`${config.apiBase.stackexchange}/search/advanced?order=desc&sort=relevance&q=${encodeURIComponent(sq.query)}&closed=False&fromdate=${seFrom}&pagesize=4&site=${encodeURIComponent(s)}${seKey ? `&key=${encodeURIComponent(seKey)}` : ''}`, { signal });
+      const se = await cachedJson(`${config.apiBase.stackexchange}/search/advanced?order=desc&sort=relevance&q=${encodeURIComponent(sq.query)}&closed=False&fromdate=${seFrom}&pagesize=4&site=${encodeURIComponent(s)}${seKey ? `&key=${encodeURIComponent(seKey)}` : ''}`, { signal });
       for (const it of se.items || []) {
         if (it.is_answered && it.accepted_answer_id) continue;
         out.push({

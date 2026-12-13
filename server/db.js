@@ -334,6 +334,10 @@ const MIGRATIONS = [
   UPDATE opportunities SET confirmed_at = updated_at;
   ALTER TABLE channel_stats ADD COLUMN probation INTEGER NOT NULL DEFAULT 0;
   `,
+  // v7 — persistent cache of public discovery searches
+  `
+  CREATE TABLE http_cache (key TEXT PRIMARY KEY, body TEXT NOT NULL, fetched_at TEXT NOT NULL);
+  `,
 ];
 
 let db;
