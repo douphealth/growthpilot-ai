@@ -7,6 +7,8 @@ export const DEFAULT_SETTINGS = {
     provider: 'anthropic',
     model: 'claude-opus-5-5',
     effort: 'medium',
+    analysis_model: '',
+    content_model: '',
     // USD per million tokens, used to meter spend against the daily budget.
     pricing: {
       'claude-opus-5-5': { input: 4, output: 20 },
@@ -134,6 +136,10 @@ export function updateSettings(patch) {
     throw new Error('siblings needs a GitHub owner, branch and repository names (letters, digits, "-", "_", ".")');
   }
   if (!['low', 'medium', 'high', 'xhigh', 'max'].includes(next.llm.effort)) throw new Error('llm.effort is invalid');
+  for(const key of ['analysis_model','content_model']) {
+    const v=next.llm[key];
+    if(typeof v!=='string'||(v && (!Object.hasOwn(next.llm.pricing,v)||v.length>150))) throw new Error('llm.'+key+' must be empty or a priced model');
+  }
   const ts = now();
   for (const key of Object.keys(patch)) {
     if (!(key in DEFAULT_SETTINGS)) throw new Error(`Unknown setting: ${key}`);

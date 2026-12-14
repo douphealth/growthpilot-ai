@@ -187,15 +187,20 @@ function assertUsable(res) {
  * Structured generation validated against a zod schema. Returns { data, model }.
  * Uses server-side refusal fallbacks so a policy decline is retried on the fallback model.
  */
+export function modelForPurpose(settings,purpose) {
+  const key=purpose==='analysis'?'analysis_model':purpose==='content'?'content_model':null;
+  return (key&&settings[key])||settings.model;
+}
 export async function generateStructured({ system, prompt, schema, purpose, siteId, effort, maxTokens = 16000, signal }) {
   const provider = llmProvider();
   if (!provider) throw new LlmUnavailableError();
   if (provider.kind === 'openai_compatible') return generateCompatible({ cfg: provider.config, system, prompt, schema, purpose, siteId, maxTokens, signal });
   const s = getSettings().llm;
+  const model=modelForPurpose(s,purpose);
   const api = client();
   const { res } = await withBudget(
     {
-      model: s.model, purpose, siteId, maxOutputTokens: maxTokens,
+      model, purpose, siteId, maxOutputTokens: maxTokens,
       // prompt + system + the JSON schema sent with the request
       inputTokens: estimateTokens(system, prompt) + 2000,
       settle: (r) => {
@@ -205,7 +210,7 @@ export async function generateStructured({ system, prompt, schema, purpose, site
     },
     () => api.beta.messages.parse(
       {
-        model: s.model,
+        model,
         max_tokens: maxTokens,
         system,
         messages: [{ role: 'user', content: prompt }],

@@ -37,11 +37,14 @@ export function importSnapshot(snap) {
   tx(() => {
     for (const t of [...TABLES, 'gp_meta']) {
       const rows = snap.tables?.[t] || [];
+      if(!Array.isArray(rows))throw new Error('Invalid backup table '+t);
+      const allowed=new Set(q.all('PRAGMA table_info('+t+')').map(c=>c.name));
       if (t === 'settings') q.run('DELETE FROM settings');
       for (const row of rows) {
         if (t === 'gp_meta' && META_KEYS_EXCLUDED.has(row.key)) continue;
         const r = t === 'jobs' && row.status === 'running' ? { ...row, status: 'queued', locked_by: null } : row;
         const cols = Object.keys(r);
+        if(!cols.length||cols.some(c=>!allowed.has(c)))throw new Error('Unexpected backup column in '+t);
         q.run(`INSERT OR REPLACE INTO ${t} (${cols.join(', ')}) VALUES (${cols.map(() => '?').join(', ')})`, ...cols.map((c) => r[c]));
       }
       restored[t] = rows.length;

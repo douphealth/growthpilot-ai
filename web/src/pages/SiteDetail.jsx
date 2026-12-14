@@ -413,7 +413,11 @@ function VisibilityTab({ site }) {
         <Stat label="Tracked prompts" value={data.prompts.filter((p) => p.active).length} hint={`${data.prompts.length} total`} />
         <Stat label="Runs recorded" value={data.latest.length} hint="model, params & raw answers stored" />
       </div>
-      <Card title="AI visibility over time" subtitle="Share of sampled AI answers (with web search) that mention your brand or cite your domain" actions={<Button size="sm" variant="primary" loading={busy === 'r'} onClick={() => run('r', () => api(`/sites/${site.id}/visibility`, { method: 'POST' }), 'Visibility check queued')}>Run check now</Button>}>
+      <Card title="Comparable AI visibility" subtitle="Matched prompts, provider, model, tool and sample configuration across consecutive 14-day windows">
+        {data.benchmark?.by_provider?.length?data.benchmark.by_provider.map((b,i)=><div key={i} className="flex flex-wrap items-center justify-between gap-2 border-b border-line py-3 text-sm"><div><div className="font-medium">{b.provider} · {b.model}</div><div className="text-xs text-zinc-500">{b.matched_prompts} matched prompts · {b.baseline_samples} / {b.current_samples} answers</div></div><div className="tabular-nums">{pct(b.baseline_rate)} → {pct(b.current_rate)} ({b.delta>=0?'+':''}{(b.delta*100).toFixed(1)} pp)</div></div>):<p className="text-sm text-zinc-500">No complete matched cohort yet. A pooled change is not comparable.</p>}
+        <p className="mt-3 text-xs text-zinc-500">{data.benchmark?.method}</p>
+      </Card>
+      <Card title="AI visibility over time" subtitle="Descriptive pooled API samples; composition varies by day" actions={<Button size="sm" variant="primary" loading={busy === 'r'} onClick={() => run('r', () => api(`/sites/${site.id}/visibility`, { method: 'POST' }), 'Visibility check queued')}>Run check now</Button>}>
         <LineChart title="Mention and citation rate per run day" yFormat={(v) => `${Math.round(v * 100)}%`} series={[
           { name: 'Mention rate', color: SERIES[0], points: data.trend.filter((t) => t.mention_rate != null).map((t) => ({ x: t.date, y: t.mention_rate })) },
           { name: 'Citation rate', color: SERIES[1], points: data.trend.filter((t) => t.citation_rate != null).map((t) => ({ x: t.date, y: t.citation_rate })) },

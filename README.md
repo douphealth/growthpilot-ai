@@ -148,6 +148,10 @@ Autopilot checks the actual promoted URL before drafting and again before unatte
 
 The URL intelligence tab registers submitted URLs, observed Search Console query/page assets and actual Autopilot targets. It preserves live HTTP checks separately from Google indexed-version evidence. Scan checks up to five stale assets; explicit Google checks use the existing read-only OAuth integration and a local limit of 20 attempts per property per UTC day. Routine inspection/recovery ownership remains with Index Engine; coordinate this manual budget with sibling usage. The Hermes request is a local READ_ONLY handoff, not an authenticated dispatch. A property change clears local incompatible analytics and learned measurements; export a backup first if historical data is needed. Snapshots now include the asset registry, repair missions, inspection quota and publication attempts.
 
+## Measurement and recovery hardening
+
+Purpose-specific Anthropic analysis/content models are optional, priced and inherit the selected model by default. A fresh, unchanged automatic draft can resume after capacity contention without a second generation call. Matched AI benchmark comparisons require identical prompt hash, provider, model, search tool and requested sample count across consecutive 14-day windows; incomplete and mixed runs are excluded. Backup restore validates columns and the CLI enables emergency stop until verified.
+
 ## Operations
 
 - **Operations → Jobs**: the queue, with retries (exponential backoff) and dead-lettered jobs you can retry or cancel.

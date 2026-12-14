@@ -185,7 +185,7 @@ export async function runCycle(siteId, { signal } = {}) {
   // work waiting for a person. Skipped candidates (cooldown, blocked draft, needs a writer,
   // duplicate target) are backfilled from the next best in the same lane.
   const quota = {
-    exec: Math.max(0, Math.min(s.max_actions_per_cycle, Math.min(MAX_PENDING_APPROVALS - pendingApprovals, initialCapacity.pending_approval) + initialCapacity.approved)),
+    exec: Math.max(0, Math.min(s.max_actions_per_cycle, Math.max(0,Math.min(MAX_PENDING_APPROVALS - pendingApprovals, initialCapacity.pending_approval)) + initialCapacity.approved)),
     manual: Math.max(0, Math.min(s.max_manual_tasks_per_cycle, MAX_PENDING_MANUAL - pendingManual, initialCapacity.manual_todo)),
   };
   // Bounded: at most this many drafts are attempted per cycle, however many are skipped.

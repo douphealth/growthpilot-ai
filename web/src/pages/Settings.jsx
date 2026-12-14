@@ -112,7 +112,8 @@ export default function Settings() {
         <Card title="AI model">
           <div className="grid gap-4 sm:grid-cols-2">
             <Field label="Model"><Select value={s.llm.model} onChange={(e) => set('llm.model', e.target.value)}>{MODELS.map(([v, l]) => <option key={v} value={v}>{l}</option>)}</Select></Field>
-            <Field label="Effort" help="Higher effort reasons longer and costs more."><Select value={s.llm.effort} onChange={(e) => set('llm.effort', e.target.value)}>{['low', 'medium', 'high', 'xhigh', 'max'].map((v) => <option key={v} value={v}>{v}</option>)}</Select></Field>
+            {['analysis_model','content_model'].map(k=><Field key={k} label={k==='analysis_model'?'Analysis model':'Content model'} help="Anthropic only; inherit or select a model with configured pricing."><Select value={s.llm[k]||''} onChange={e=>set('llm.'+k,e.target.value)}><option value="">Inherit primary model</option>{Object.keys(s.llm.pricing||{}).map(m=><option key={m} value={m}>{m}</option>)}</Select></Field>)}
+             <Field label="Effort" help="Higher effort reasons longer and costs more."><Select value={s.llm.effort} onChange={(e) => set('llm.effort', e.target.value)}>{['low', 'medium', 'high', 'xhigh', 'max'].map((v) => <option key={v} value={v}>{v}</option>)}</Select></Field>
           </div>
         </Card>
       </div>
