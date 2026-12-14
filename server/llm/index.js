@@ -5,6 +5,7 @@ import { getSettings } from '../settings.js';
 import { z } from 'zod';
 import { loadIntegration } from '../integrations.js';
 import { http } from '../lib/http.js';
+import { assertSpendRoom } from '../engine/campaigns.js';
 
 export class BudgetExceededError extends Error {
   constructor(spent, limit, needed = 0) {
@@ -99,7 +100,7 @@ export function checkBudget() {
  * concurrent jobs cannot all pass the check and overspend together. Refuses models
  * without a configured price instead of treating them as free.
  */
-export function reserveBudget({ provider = 'anthropic', model, inputTokens, maxOutputTokens, extraUsd = 0, purpose, siteId }) {
+export function reserveBudget({ provider = 'anthropic', model, inputTokens, maxOutputTokens, extraUsd = 0, purpose, siteId, campaignId }) {
   const price = priceFor(model);
   if (!price) throw new PricingUnknownError(model);
   const estimate = costOf(price, inputTokens, maxOutputTokens) + extraUsd;
@@ -108,10 +109,11 @@ export function reserveBudget({ provider = 'anthropic', model, inputTokens, maxO
     const limit = getSettings().budgets.llm_daily_usd;
     const committed = spentTodayUsd();
     if (committed + estimate > limit) throw new BudgetExceededError(committed, limit, estimate);
+    assertSpendRoom(campaignId, estimate);
     const r = q.run(
-      `INSERT INTO llm_usage (ts, provider, model, purpose, site_id, input_tokens, output_tokens, cost_usd, status, estimate_usd, pricing)
-       VALUES (?, ?, ?, ?, ?, 0, 0, 0, 'reserved', ?, 'known')`,
-      now(), provider, model, purpose, siteId ?? null, estimate,
+      `INSERT INTO llm_usage (ts, provider, model, purpose, site_id, input_tokens, output_tokens, cost_usd, status, estimate_usd, pricing, campaign_id)
+       VALUES (?, ?, ?, ?, ?, 0, 0, 0, 'reserved', ?, 'known', ?)`,
+      now(), provider, model, purpose, siteId ?? null, estimate, campaignId ?? null,
     );
     return { id: Number(r.lastInsertRowid), model, estimate };
   });
@@ -187,15 +189,15 @@ function assertUsable(res) {
  * Structured generation validated against a zod schema. Returns { data, model }.
  * Uses server-side refusal fallbacks so a policy decline is retried on the fallback model.
  */
-export async function generateStructured({ system, prompt, schema, purpose, siteId, effort, maxTokens = 16000, signal }) {
+export async function generateStructured({ system, prompt, schema, purpose, siteId, campaignId, effort, maxTokens = 16000, signal }) {
   const provider = llmProvider();
   if (!provider) throw new LlmUnavailableError();
-  if (provider.kind === 'openai_compatible') return generateCompatible({ cfg: provider.config, system, prompt, schema, purpose, siteId, maxTokens, signal });
+  if (provider.kind === 'openai_compatible') return generateCompatible({ cfg: provider.config, system, prompt, schema, purpose, siteId, campaignId, maxTokens, signal });
   const s = getSettings().llm;
   const api = client();
   const { res } = await withBudget(
     {
-      model: s.model, purpose, siteId, maxOutputTokens: maxTokens,
+      model: s.model, purpose, siteId, campaignId, maxOutputTokens: maxTokens,
       // prompt + system + the JSON schema sent with the request
       inputTokens: estimateTokens(system, prompt) + 2000,
       settle: (r) => {
@@ -226,12 +228,12 @@ export async function generateStructured({ system, prompt, schema, purpose, site
  * validated with the same zod schema. Same reservation rules as Anthropic: the model needs a
  * configured price, and uncertain outcomes keep their estimate counted.
  */
-async function generateCompatible({ cfg, system, prompt, schema, purpose, siteId, maxTokens, signal }) {
+async function generateCompatible({ cfg, system, prompt, schema, purpose, siteId, campaignId, maxTokens, signal }) {
   const base = String(cfg.baseUrl).replace(/\/+$/, '');
   const jsonSchema = z.toJSONSchema(schema);
   const { res } = await withBudget(
     {
-      provider: 'openai_compatible', model: cfg.model, purpose, siteId, maxOutputTokens: maxTokens,
+      provider: 'openai_compatible', model: cfg.model, purpose, siteId, campaignId, maxOutputTokens: maxTokens,
       inputTokens: estimateTokens(system, prompt, JSON.stringify(jsonSchema)),
       settle: (r) => ({ model: cfg.model, inputTokens: r.usage?.prompt_tokens || 0, outputTokens: r.usage?.completion_tokens || 0 }),
     },

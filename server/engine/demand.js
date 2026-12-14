@@ -82,13 +82,46 @@ export function strikingDistance(siteId, { limit = MAX_DEMAND_QUERIES } = {}) {
     const prev = byQuery.get(query);
     if (!prev || r.impressions > prev.impressions) byQuery.set(query, r);
   }
-  return [...byQuery.values()]
+  const rows = [...byQuery.values()]
     .map((r) => ({
       query: r.query, page: r.page, position: Math.round(r.position * 10) / 10, impressions: r.impressions, clicks: r.clicks,
       ctr: Math.round(r.ctr * 1000) / 1000, headroom: Math.round(r.impressions * Math.max(0, top.ctr - r.ctr)), ctr_basis: top.basis, period: `${r.start_date}–${r.end_date}`,
     }))
-    .sort((a, b) => b.headroom - a.headroom || b.impressions - a.impressions)
-    .slice(0, limit);
+    .sort((a, b) => b.headroom - a.headroom || b.impressions - a.impressions);
+  return clusterQueries(rows).slice(0, limit);
+}
+
+const STOP = new Set('a an the to for of in on and or with without how what why which is are can do does should vs versus best my your i you it'.split(' '));
+const tokens = (s) => new Set(s.toLowerCase().split(/[^a-z0-9]+/).filter((w) => w.length > 1 && !STOP.has(w)).map((w) => w.replace(/(ies)$/, 'y').replace(/(?<=[^s])s$/, '')));
+const jaccard = (a, b) => {
+  let n = 0;
+  for (const x of a) if (b.has(x)) n++;
+  return n / (a.size + b.size - n || 1);
+};
+
+/**
+ * Groups near-identical queries ("htmx tutorial", "htmx tutorials for beginners") into one
+ * topic, so discovery searches once per topic instead of once per wording. Queries join a
+ * topic that ranks with the same page and shares half its words, or any topic sharing three
+ * quarters. The topic keeps its strongest query as the search phrase and sums the demand.
+ * Input must be sorted by headroom (strongest first).
+ */
+export function clusterQueries(rows) {
+  const clusters = [];
+  for (const r of rows) {
+    const t = tokens(r.query);
+    const c = clusters.find((k) => { const j = jaccard(k.tokens, t); return (k.page === r.page && j >= 0.5) || j >= 0.75; });
+    if (c) {
+      c.members.push(r.query);
+      c.impressions += r.impressions;
+      c.clicks += r.clicks;
+      c.headroom += r.headroom;
+      for (const x of t) c.tokens.add(x);
+    } else clusters.push({ ...r, members: [r.query], tokens: t });
+  }
+  return clusters
+    .map(({ tokens: _t, ...c }) => c)
+    .sort((a, b) => b.headroom - a.headroom || b.impressions - a.impressions);
 }
 
 const intentOf = (text) => (/\?\s*$/.test(String(text).trim()) || /^(how|what|why|which|is|can|should|does)\b/i.test(String(text).trim()) ? 'question' : 'discussion');
@@ -102,7 +135,7 @@ export async function searchDemand(ctx) {
     return { unavailable: any ? 'No striking-distance queries (position 4–20, 10+ impressions, non-branded) in the last 28 days' : 'Connect Google and choose a Search Console property for this site, then sync' };
   }
   const out = [];
-  const meta = (sq) => ({ query: sq.query, page: sq.page, position: sq.position, impressions: sq.impressions, clicks: sq.clicks, period: sq.period });
+  const meta = (sq) => ({ query: sq.query, related: sq.members.length > 1 ? sq.members.slice(1, 8) : undefined, page: sq.page, position: sq.position, impressions: sq.impressions, clicks: sq.clicks, period: sq.period });
   const hnSince = dayStart() - 21 * 86400;
   const seFrom = dayStart() - 365 * 86400;
   const seKey = loadIntegration('stackexchange')?.config?.key;

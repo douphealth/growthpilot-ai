@@ -256,6 +256,42 @@ async function webSearch(ctx) {
   return out;
 }
 
+/**
+ * AI citation gaps: pages that AI answers cite for the site's tracked questions in samples
+ * where the site itself was not cited. Each becomes a manual opportunity to earn a mention
+ * on that page (a correction, a genuinely better resource), never automated outreach.
+ * Reads only stored visibility samples: no new AI or web requests.
+ */
+export function citationGaps(ctx) {
+  const { site, competitors } = ctx;
+  const since = new Date(Date.now() - 30 * 86400_000).toISOString();
+  const runs = q.all(`SELECT prompt, responses FROM visibility_runs WHERE site_id = ? AND created_at >= ? AND error IS NULL`, site.id, since);
+  if (!runs.length) return { unavailable: 'No AI visibility samples in the last 30 days (connect an AI provider and run Visibility)' };
+  const skip = new Set([site.domain, ...competitors.map((c) => c.domain)]);
+  const byUrl = new Map();
+  for (const r of runs) {
+    for (const ans of parseJson(r.responses, [])) {
+      if (ans.cited) continue; // the site was cited in this answer: no gap here
+      for (const url of ans.citations || []) {
+        const d = domainOf(url);
+        if (!d || [...skip].some((s) => d === s || d.endsWith(`.${s}`)) || /(^|\.)(wikipedia|wikidata)\.org$/.test(d)) continue;
+        const e = byUrl.get(url) || { url, domain: d, prompts: new Set(), hits: 0 };
+        e.prompts.add(r.prompt);
+        e.hits++;
+        byUrl.set(url, e);
+      }
+    }
+  }
+  return [...byUrl.values()].sort((a, b) => b.prompts.size - a.prompts.size || b.hits - a.hits).slice(0, 15).map((e) => ({
+    channel: 'web', kind: 'resource_page', source: 'ai-citations',
+    title: `Cited by AI answers for "${truncate([...e.prompts][0], 90)}"${e.prompts.size > 1 ? ` (+${e.prompts.size - 1} more questions)` : ''}`,
+    url: e.url, target: e.domain, dedupe_key: `cite:${e.url}`,
+    details: { prompts: [...e.prompts].slice(0, 10), citations: e.hits, target_page: site.url },
+    signals: { audience: e.hits, audienceRef: 6, relevancePrior: Math.min(1, 0.5 + 0.1 * e.prompts.size), intent: 'resource_page', aiCitation: 1 },
+    compliance: { risk: 0.3, notes: ['AI answers use this page as a source. Contact its owner only if your page genuinely improves or corrects it: one personal message, no bulk outreach, honour any reply.'] },
+  }));
+}
+
 function catalog(ctx) {
   const { a } = ctx;
   return PLATFORMS.filter((p) => p.types.includes(a.site_type) && (!p.aiOnly || a.is_ai_product) && (!p.technicalOnly || a.technical)).map((p) => ({
@@ -317,6 +353,7 @@ export const SOURCES = [
   { id: 'web', fn: webSearch },
   { id: 'catalog', fn: catalog },
   { id: 'own-channels', fn: ownChannels },
+  { id: 'ai-citations', fn: citationGaps },
   // Last, so its Search Console context is what is kept when a thread was also found by keyword.
   { id: 'search', fn: searchDemand },
 ];

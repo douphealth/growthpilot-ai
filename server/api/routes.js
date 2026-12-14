@@ -22,6 +22,7 @@ import { operationalStatus } from '../engine/health.js';
 import { exportSnapshot } from '../engine/backup.js';
 import { backupStatus } from '../engine/offsite.js';
 import { liftReport } from '../engine/experiment.js';
+import { campaignOut, saveCampaign } from '../engine/campaigns.js';
 import { adminExists, setupAdmin, setupTokenRequired, login, logout, isAuthenticated, requireAuth, changePassword } from './auth.js';
 
 const h = (fn) => async (req, res) => {
@@ -486,6 +487,17 @@ export function apiRouter() {
     site.id, req.params.channel, paused, paused ? 'Paused by user' : null, now());
   }));
 
+  // Campaigns: their own AI budget, action limit, pages and dates.
+  r.get('/sites/:id/campaigns', h((req) => q.all('SELECT * FROM campaigns WHERE site_id = ? ORDER BY id DESC', mustSite(id(req)).id).map(campaignOut)));
+  r.post('/sites/:id/campaigns', h((req) => campaignOut(q.get('SELECT * FROM campaigns WHERE id = ?', saveCampaign(mustSite(id(req)).id, req.body || {})))));
+  r.patch('/sites/:id/campaigns/:cid', h((req) => {
+    const sid = mustSite(id(req)).id;
+    const cid = Number(req.params.cid);
+    const cur = q.get('SELECT * FROM campaigns WHERE id = ? AND site_id = ?', cid, sid);
+    if (!cur) throw bad('Campaign not found', 404);
+    const merged = { ...cur, pages: parseJson(cur.pages, []), ...(req.body || {}) };
+    return campaignOut(q.get('SELECT * FROM campaigns WHERE id = ?', saveCampaign(sid, merged, cid)));
+  }));
   r.get('/sites/:id/backlinks', h((req) => q.all('SELECT * FROM backlinks WHERE site_id = ? ORDER BY last_checked DESC', mustSite(id(req)).id)));
   r.get('/sites/:id/mentions', h((req) => q.all('SELECT * FROM mentions WHERE site_id = ? ORDER BY COALESCE(published_at, found_at) DESC LIMIT 300', mustSite(id(req)).id).map((m) => ({ ...m, engagement: parseJson(m.engagement, {}) }))));
 

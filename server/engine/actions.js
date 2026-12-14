@@ -12,6 +12,7 @@ import { pageChangedAt } from './analyze.js';
 import { bindingFor, bindingMismatch, rulesHold } from './policy.js';
 import { logger, emit } from '../lib/log.js';
 import { markTreated } from './experiment.js';
+import { campaignFor, assertActionRoom } from './campaigns.js';
 
 /** Which opportunity types can be executed by which connector. Everything else is a manual task. */
 export const EXECUTABLE = {
@@ -130,6 +131,7 @@ export function createAction(contentId, { createdBy = 'user', cooldownDays = nul
   const seal = status === 'approved'
     ? sealApproval(null, payload, bindingOf(connector, integ, c, 'policy'))
     : { approved_payload: null, approved_hash: null, approved_binding: null, approved_at: null, target_url: payload.link };
+  const campaign = campaignFor(o);
   const id = tx(() => {
     // Never two in-flight actions for one opportunity, whatever number of drafts it took, and
     // never a second post to a third-party destination (a thread, list or publication). Your
@@ -141,6 +143,8 @@ export function createAction(contentId, { createdBy = 'user', cooldownDays = nul
       o.id, `content:${c.id}`,
     );
     if (live) throw permanent(`This opportunity already has action #${live.id} (${live.status}); cancel or reject it before preparing another`);
+    // An existing action for this content is reused below, so only a new one counts against the campaign.
+    if (!q.get('SELECT 1 FROM actions WHERE idempotency_key = ?', `content:${c.id}`)) assertActionRoom(campaign);
     if (cooldownDays && o.target) {
       const since = new Date(Date.now() - cooldownDays * 86400_000).toISOString();
       const clash = q.get(
@@ -152,12 +156,12 @@ export function createAction(contentId, { createdBy = 'user', cooldownDays = nul
     }
     const r = q.run(
       `INSERT INTO actions (site_id, opportunity_id, content_id, connector, integration_id, channel, type, mode, status, idempotency_key, created_by, created_at, updated_at,
-         approved_payload, approved_hash, approved_binding, approved_at, target_url, predicted)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(idempotency_key) DO NOTHING`,
+         approved_payload, approved_hash, approved_binding, approved_at, target_url, predicted, campaign_id)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(idempotency_key) DO NOTHING`,
       c.site_id, o.id, c.id, connector, integ?.id ?? null, o.channel, type, mode, status, `content:${c.id}`, createdBy, ts, ts,
       seal.approved_payload, seal.approved_hash, seal.approved_binding, seal.approved_at, seal.target_url,
       // What the value model expected when this was chosen; never updated, so it can be checked later.
-      o.expected_value ?? null,
+      o.expected_value ?? null, campaign?.id ?? null,
     );
     const row = q.get('SELECT id FROM actions WHERE idempotency_key = ?', `content:${c.id}`);
     if (r.changes) {

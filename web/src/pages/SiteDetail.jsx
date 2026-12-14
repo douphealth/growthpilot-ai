@@ -1,6 +1,6 @@
 import { Fragment, useMemo, useState } from 'react';
 import { api, useApi, go } from '../api.js';
-import { Button, Card, Badge, Empty, Tabs, Toggle, StatusBadge, ScoreBar, Spinner, Select, Input, Modal, Stat, Icon, Skeleton, PageSkeleton, timeAgo, fmt, pct, usd, cx, useAction, CHANNEL_LABEL, KIND_LABEL } from '../components/ui.jsx';
+import { Button, Card, Badge, Empty, Tabs, Toggle, StatusBadge, ScoreBar, Spinner, Select, Input, Textarea, Field, Modal, Stat, Icon, Skeleton, PageSkeleton, timeAgo, fmt, pct, usd, cx, useAction, CHANNEL_LABEL, KIND_LABEL } from '../components/ui.jsx';
 import { SiteAvatar } from './Overview.jsx';
 import { ContentModal, ManualWriteModal, ScoreBreakdown, ActionItem, ValueCell } from '../components/work.jsx';
 import { LineChart, SERIES } from '../components/charts.jsx';
@@ -327,7 +327,7 @@ function SearchDemandCard({ site, onSaved }) {
   const save = () => run('v', () => api(`/sites/${site.id}`, { method: 'PATCH', body: { value_per_key_event: value === '' ? null : Number(value) } }).then(() => { setVpk(null); reload(); onSaved?.(); }), 'Saved — opportunities re-ranked');
   return (
     <div className="grid gap-6 lg:grid-cols-2">
-      <Card title="Search demand" subtitle="Queries you rank 4–20 for (28 days, non-branded). Discovery looks for threads asking exactly these." pad={false}>
+      <Card title="Search demand" subtitle="Topics you rank 4–20 for (28 days, non-branded; similar wordings grouped). Discovery looks for threads asking exactly these." pad={false}>
         {!data.connected ? <p className="p-5 text-sm text-zinc-500">Choose a Search Console property above, then Sync now.</p>
           : !data.queries.length ? <p className="p-5 text-sm text-zinc-500">{data.rows ? `No striking-distance queries in ${fmt(data.rows)} synced rows.` : 'Not synced yet — click Sync now.'}</p> : (
             <div className="overflow-x-auto scroll-thin">
@@ -336,7 +336,7 @@ function SearchDemandCard({ site, onSaved }) {
                 <tbody className="divide-y divide-line">
                   {data.queries.map((r) => (
                     <tr key={r.query}>
-                      <td className="max-w-xs px-3 py-2"><div className="truncate">{r.query}</div><div className="truncate text-[11px] text-zinc-500">{r.page}</div></td>
+                      <td className="max-w-xs px-3 py-2"><div className="truncate">{r.query}{r.members?.length > 1 && <span className="ml-1.5 text-[11px] text-zinc-500" title={r.members.slice(1).join('\n')}>+{r.members.length - 1} related</span>}</div><div className="truncate text-[11px] text-zinc-500">{r.page}</div></td>
                       <td className="tnum px-3 py-2">{r.position}</td>
                       <td className="tnum px-3 py-2">{fmt(r.impressions)}</td>
                       <td className="tnum px-3 py-2">{fmt(r.clicks)}</td>
@@ -496,6 +496,61 @@ function LinksTab({ site }) {
 }
 
 // ------------------------------------------------------------------ page
+// ------------------------------------------------------------------ campaigns
+const EMPTY_CAMPAIGN = { name: '', pages: '', ai_budget_usd: '', max_actions: '', starts_at: '', ends_at: '' };
+function CampaignsTab({ site }) {
+  const { data, loading, reload } = useApi(`/sites/${site.id}/campaigns`, { live: ['action'] });
+  const [edit, setEdit] = useState(null);
+  const [busy, run] = useAction();
+  const save = () => run('save', async () => {
+    const body = { ...edit, pages: String(edit.pages || '').split(/\s+/).filter(Boolean), starts_at: edit.starts_at || null, ends_at: edit.ends_at || null };
+    await api(edit.id ? `/sites/${site.id}/campaigns/${edit.id}` : `/sites/${site.id}/campaigns`, { method: edit.id ? 'PATCH' : 'POST', body });
+    setEdit(null);
+    reload();
+  }, 'Campaign saved');
+  const setStatus = (c, status) => run(`st${c.id}`, () => api(`/sites/${site.id}/campaigns/${c.id}`, { method: 'PATCH', body: { status } }).then(reload), status === 'active' ? 'Resumed' : 'Paused');
+  const f = (k) => ({ value: edit?.[k] ?? '', onChange: (e) => setEdit((x) => ({ ...x, [k]: e.target.value })) });
+  return (
+    <div className="space-y-4">
+      <Card title="Campaigns" subtitle="A push for this site or some of its pages, with its own AI budget and action limit. Work beyond a limit is refused, not queued. Pages not in any campaign use the site-wide limits."
+        actions={<Button size="sm" variant="primary" onClick={() => setEdit({ ...EMPTY_CAMPAIGN })}>New campaign</Button>}>
+        {loading && !data ? <Spinner /> : !data?.length ? <p className="text-sm text-zinc-500">No campaigns. Everything on this site uses the workspace limits in Settings.</p> : (
+          <ul className="divide-y divide-line">
+            {data.map((c) => (
+              <li key={c.id} className="flex flex-wrap items-center gap-x-4 gap-y-1 py-3 text-sm">
+                <span className="font-medium text-zinc-900">{c.name}</span>
+                <Badge tone={c.status === 'active' ? 'green' : 'gray'}>{c.status}</Badge>
+                <span className="text-xs text-zinc-500">{c.pages.length ? `${c.pages.length} page${c.pages.length === 1 ? '' : 's'}` : 'whole site'}{c.ends_at ? ` · until ${c.ends_at.slice(0, 10)}` : ''}</span>
+                <span className="tnum text-xs text-zinc-600">AI {usd(c.spent_usd)}{c.ai_budget_usd != null ? ` of ${usd(c.ai_budget_usd)}` : ' (no cap)'} · actions {c.actions}{c.max_actions != null ? ` of ${c.max_actions}` : ''}</span>
+                <span className="ml-auto flex gap-1.5">
+                  <Button size="sm" variant="ghost" onClick={() => setEdit({ ...c, pages: c.pages.join('\n'), ai_budget_usd: c.ai_budget_usd ?? '', max_actions: c.max_actions ?? '', starts_at: c.starts_at?.slice(0, 10) || '', ends_at: c.ends_at?.slice(0, 10) || '' })}>Edit</Button>
+                  {c.status === 'active' ? <Button size="sm" variant="ghost" loading={busy === `st${c.id}`} onClick={() => setStatus(c, 'paused')}>Pause</Button>
+                    : <Button size="sm" variant="ghost" loading={busy === `st${c.id}`} onClick={() => setStatus(c, 'active')}>Resume</Button>}
+                </span>
+              </li>
+            ))}
+          </ul>
+        )}
+      </Card>
+      <Modal open={!!edit} onClose={() => setEdit(null)} title={edit?.id ? 'Edit campaign' : 'New campaign'}
+        footer={<><Button onClick={() => setEdit(null)}>Cancel</Button><Button variant="primary" loading={busy === 'save'} disabled={!edit?.name} onClick={save}>Save</Button></>}>
+        {edit && (
+          <div className="space-y-3">
+            <Field label="Name"><Input {...f('name')} placeholder="Spring launch" /></Field>
+            <Field label="Pages" help="One URL per line. Leave empty for the whole site."><Textarea rows={3} {...f('pages')} placeholder={`${site.url}pricing`} /></Field>
+            <div className="grid gap-3 sm:grid-cols-2">
+              <Field label="AI budget (USD)" help="Total, for the life of the campaign"><Input type="number" min="0" step="0.5" {...f('ai_budget_usd')} placeholder="no cap" /></Field>
+              <Field label="Action limit" help="Posts, submissions and tasks"><Input type="number" min="0" step="1" {...f('max_actions')} placeholder="no limit" /></Field>
+              <Field label="Starts"><Input type="date" {...f('starts_at')} /></Field>
+              <Field label="Ends"><Input type="date" {...f('ends_at')} /></Field>
+            </div>
+          </div>
+        )}
+      </Modal>
+    </div>
+  );
+}
+
 export default function SiteDetail({ id, tab }) {
   const { data: d, loading, error, reload } = useApi(`/sites/${id}`);
   const [busy, run] = useAction();
@@ -513,6 +568,7 @@ export default function SiteDetail({ id, tab }) {
     { id: 'performance', label: 'Performance' },
     { id: 'visibility', label: 'AI visibility' },
     { id: 'links', label: 'Links & mentions' },
+    { id: 'campaigns', label: 'Campaigns' },
   ];
   // Only work happening now; retries and re-checks scheduled for later aren't "working".
   const working = d.jobs.filter((j) => j.status === 'running' || Date.parse(j.run_at) <= Date.now());
@@ -557,6 +613,7 @@ export default function SiteDetail({ id, tab }) {
       {tab === 'performance' && <PerformanceTab site={s} reload={reload} />}
       {tab === 'visibility' && <VisibilityTab site={s} />}
       {tab === 'links' && <LinksTab site={s} />}
+      {tab === 'campaigns' && <CampaignsTab site={s} />}
       <Modal open={confirmDelete} onClose={() => setConfirmDelete(false)} title="Delete this site?" footer={<><Button onClick={() => setConfirmDelete(false)}>Cancel</Button><Button variant="danger" loading={busy === 'del'} onClick={() => run('del', () => api(`/sites/${s.id}`, { method: 'DELETE' }).then(() => go('/sites')), 'Site deleted')}>Delete permanently</Button></>}>
         <p className="text-sm text-zinc-600">This permanently deletes {s.url} with its analysis, opportunities, content, action history and measurements. Posts already published on other platforms are not affected. This cannot be undone.</p>
       </Modal>
