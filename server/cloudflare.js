@@ -14,6 +14,7 @@ import { recoverStale } from './jobs/queue.js';
 import { runSlice, nextWakeAt, abortAll } from './jobs/worker.js';
 import { createApp } from './index.js';
 import { registerRuntime } from './lib/runtime.js';
+import { registerBackupStore, r2Store } from './engine/offsite.js';
 
 const PORT = 8787;
 const log = logger('cloudflare');
@@ -36,6 +37,8 @@ export class GrowthPilot extends DurableObject {
       // Durable Object SQLite keeps 30 days of point-in-time recovery; this names "now".
       bookmark: () => (ctx.storage.getCurrentBookmark ? ctx.storage.getCurrentBookmark() : null),
     });
+    // Optional R2 bucket binding named BACKUPS: a destination for scheduled encrypted backups.
+    if (env.BACKUPS) registerBackupStore(r2Store(env.BACKUPS));
     if (!process.env.GP_MASTER_KEY) setMasterKeyStore({ get: () => meta.get('master_key'), set: (v) => meta.set('master_key', v) });
     loadMasterKey();
     // A new instance means any job marked running belonged to an evicted one.
