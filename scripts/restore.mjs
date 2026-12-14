@@ -27,7 +27,12 @@ if (raw.subarray(0, 7).toString() === 'GPBAK1\n') {
     process.exit(1);
   }
   const { decryptBackup } = await import('../server/engine/offsite.js');
-  snapshot = decryptBackup(raw, process.env.GP_BACKUP_KEY).snapshot;
+  try {
+    snapshot = decryptBackup(raw, process.env.GP_BACKUP_KEY).snapshot;
+  } catch (err) {
+    console.error(`restore failed: ${err.message}`);
+    process.exit(1);
+  }
 } else {
   snapshot = JSON.parse(raw.toString('utf8'));
 }

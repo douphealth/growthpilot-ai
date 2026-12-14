@@ -579,7 +579,14 @@ export function apiRouter() {
   r.put('/settings', h((req) => {
     const patch = req.body || {};
     delete patch.kill_switch;
-    const out = updateSettings(patch);
+    let out;
+    try {
+      out = updateSettings(patch);
+    } catch (err) {
+      // Validation failures are the caller's input, not a server fault.
+      if (!err.status) err.status = 400;
+      throw err;
+    }
     logger('settings').info(`Settings updated: ${Object.keys(patch).join(', ')}`);
     return out;
   }));
