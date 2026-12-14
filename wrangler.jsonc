@@ -9,7 +9,7 @@
   "assets": {
     "directory": "web/dist",
     "not_found_handling": "single-page-application",
-    "run_worker_first": ["/api/*", "/healthz", "/readyz"]
+    "run_worker_first": ["/api/*", "/healthz", "/readyz", "/coord/*"]
   },
   // One Durable Object holds all state in its SQLite storage and runs the background jobs.
   "durable_objects": { "bindings": [{ "name": "APP", "class_name": "GrowthPilot" }] },

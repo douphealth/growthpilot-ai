@@ -387,7 +387,7 @@ function VisibilityTab({ site }) {
         <Stat label="Tracked prompts" value={data.prompts.filter((p) => p.active).length} hint={`${data.prompts.length} total`} />
         <Stat label="Runs recorded" value={data.latest.length} hint="model, params & raw answers stored" />
       </div>
-      <Card title="AI visibility over time" subtitle="Share of sampled AI answers (with web search) that mention your brand or cite your domain" actions={<Button size="sm" variant="primary" loading={busy === 'r'} onClick={() => run('r', () => api(`/sites/${site.id}/visibility`, { method: 'POST' }), 'Visibility check queued')}>Run check now</Button>}>
+      <Card title="AI visibility over time" subtitle="Share of sampled AI answers (with web search) that mention your brand or cite your domain" actions={<div className="flex items-center gap-3"><a className="text-xs text-accent-strong hover:underline" href={`/api/sites/${site.id}/aeo-gaps`} download title="Questions where AI answers don't cite you, and what they cite instead: input for aeo-optimization, which improves the pages">Export gaps for AEO</a><Button size="sm" variant="primary" loading={busy === 'r'} onClick={() => run('r', () => api(`/sites/${site.id}/visibility`, { method: 'POST' }), 'Visibility check queued')}>Run check now</Button></div>}>
         <LineChart title="Mention and citation rate per run day" yFormat={(v) => `${Math.round(v * 100)}%`} series={[
           { name: 'Mention rate', color: SERIES[0], points: data.trend.filter((t) => t.mention_rate != null).map((t) => ({ x: t.date, y: t.mention_rate })) },
           { name: 'Citation rate', color: SERIES[1], points: data.trend.filter((t) => t.citation_rate != null).map((t) => ({ x: t.date, y: t.citation_rate })) },

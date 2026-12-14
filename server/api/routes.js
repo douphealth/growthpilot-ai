@@ -12,7 +12,7 @@ import { recheckContent, specFor, createManualContent } from '../engine/content.
 import { draftableWithoutAi } from '../engine/drafts.js';
 import { createAction, approveAction, rejectAction, completeManual, getAction } from '../engine/actions.js';
 import { setAutopilot } from '../engine/autopilot.js';
-import { visibilitySummary } from '../engine/visibility.js';
+import { visibilitySummary, aeoGaps } from '../engine/visibility.js';
 import { spentTodayUsd, llmAvailable } from '../llm/index.js';
 import { siblingReport } from '../engine/siblings.js';
 import { strikingDistance, siteTopCtr } from '../engine/demand.js';
@@ -506,6 +506,15 @@ export function apiRouter() {
     const site = mustSite(id(req));
     return { prompts: q.all('SELECT * FROM visibility_prompts WHERE site_id = ? ORDER BY id', site.id), ...visibilitySummary(site.id) };
   }));
+  r.get('/sites/:id/aeo-gaps', (req, res, next) => {
+    try {
+      const site = mustSite(id(req));
+      res.setHeader('content-disposition', `attachment; filename="aeo-gaps-${site.domain}.json"`);
+      res.json(aeoGaps(site.id));
+    } catch (err) {
+      next(err);
+    }
+  });
   r.post('/sites/:id/visibility/prompts', h((req) => {
     const site = mustSite(id(req));
     const p = String(req.body?.prompt || '').trim();

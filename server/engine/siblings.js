@@ -185,3 +185,36 @@ export async function siblingReport(domain) {
   const handledBy = owner?.repo || (contract.active ? contract.repo : null);
   return { enabled: true, domain: d, indexnowOwner: handledBy, indexnowOwnerUnknown: Boolean(owner?.unknown || contract.unknown), siblings };
 }
+
+/**
+ * GrowthPilot's own coordination file for a domain, in the shared portfolio-coord/1 format,
+ * so sibling engines can hold an IndexNow send GrowthPilot already made. Only IndexNow has a
+ * kind in the contract; promotion work is not described (the contract has no kind for it).
+ * Served publicly at /coord/<domain>.json only when settings.siblings.publish is on; it holds
+ * nothing the sibling engines don't already publish about themselves (URL and day sent).
+ */
+export function ownCoordDoc(q, domain) {
+  const d = bareDomain(domain);
+  const site = q.get(`SELECT id, domain FROM sites WHERE lower(replace(domain, 'www.', '')) = ?`, d);
+  if (!site) return null;
+  const since = new Date(Date.now() - CLAIM_DAYS * 86400_000).toISOString();
+  const rows = q.all(
+    `SELECT target_url, COALESCE(finished_at, updated_at) AS at FROM actions
+     WHERE site_id = ? AND connector = 'indexnow' AND status IN ('submitted', 'published', 'verified') AND COALESCE(finished_at, updated_at) >= ?`,
+    site.id, since,
+  );
+  const newest = new Map();
+  const usage = {};
+  for (const r of rows) {
+    if (!r.target_url) continue;
+    const day = r.at.slice(0, 10);
+    usage[day] = (usage[day] || 0) + 1;
+    if ((newest.get(r.target_url) || '') < day) newest.set(r.target_url, day);
+  }
+  const s = settings();
+  return {
+    schema: SCHEMA, repo: `${s.owner}/growthpilot-ai`, domain: d, updated: new Date().toISOString().slice(0, 10), keep_days: CLAIM_DAYS,
+    acts: ['indexnow'], covers: ['indexnow'], usage: { indexnow: usage },
+    claims: [...newest].map(([url, day]) => ({ kind: 'indexnow', url, day, exact: true, detail: 'growthpilot' })),
+  };
+}
