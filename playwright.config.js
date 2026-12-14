@@ -24,24 +24,6 @@ if (!process.env.GP_E2E_DATA_DIR) {
   cleanup.push(() => fs.rmSync(process.env.GP_E2E_DATA_DIR, { recursive: true, force: true, maxRetries: 5 }));
 }
 
-// The server's SPA fallback (res.sendFile with an absolute path) answers 404 when the checkout
-// sits under a dot-folder, e.g. a `.claude/worktrees/...` worktree, because `send` ignores dotfile
-// path segments. In that case run the same code through a link at a dot-free temporary path;
-// --preserve-symlinks keeps Node from resolving it back. CI checkouts have no dot-folder.
-let serverRoot = root;
-if (path.resolve(root).split(path.sep).some((s) => s.startsWith('.'))) {
-  if (!process.env.GP_E2E_LINK) {
-    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'gp-e2e-root-'));
-    process.env.GP_E2E_LINK = path.join(dir, 'app');
-    fs.symlinkSync(root, process.env.GP_E2E_LINK, 'junction');
-    // Remove the link itself, never what it points to.
-    cleanup.unshift(() => {
-      fs.unlinkSync(process.env.GP_E2E_LINK);
-      fs.rmdirSync(dir);
-    });
-  }
-  serverRoot = process.env.GP_E2E_LINK;
-}
 // Runs when the runner exits, after it has stopped the server (which holds the database open on Windows).
 process.on('exit', () => {
   for (const fn of cleanup) {
@@ -52,7 +34,6 @@ process.on('exit', () => {
     }
   }
 });
-const nodeFlags = serverRoot === root ? '' : '--preserve-symlinks --preserve-symlinks-main ';
 
 const port = Number(process.env.GP_E2E_PORT);
 const baseURL = `http://127.0.0.1:${port}`;
@@ -91,8 +72,8 @@ export default defineConfig({
     },
   ],
   webServer: {
-    command: `node ${nodeFlags}--disable-warning=ExperimentalWarning server/index.js`,
-    cwd: serverRoot,
+    command: 'node --disable-warning=ExperimentalWarning server/index.js',
+    cwd: root,
     url: `${baseURL}/healthz`,
     reuseExistingServer: false,
     timeout: 60_000,
