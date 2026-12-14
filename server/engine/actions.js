@@ -454,6 +454,76 @@ async function runAction(actionId, { signal } = {}) {
     throw permanent(err.message);
   }
 }
+/**
+ * Settles an unclear publish (needs_review after a timeout, 5xx or interruption) by reading
+ * the platform through the approved account:
+ *  - the post is there: the action is recorded as sent and verified as usual;
+ *  - it is confirmed absent on two checks at least RECHECK_MS apart: the send is retried once,
+ *    under the same approval, account and idempotency key;
+ *  - it can't be checked (no reader, account gone, errors): it stays with a person.
+ * Reads never post anything, so this is safe while the emergency stop is on; the retry itself
+ * still goes through every send-time check in runAction.
+ */
+export const RECONCILE_SETTLE_MS = 5 * 60_000;
+export const RECONCILE_RECHECK_MS = 10 * 60_000;
+export function canReconcile(a) {
+  return a?.status === 'needs_review' && Boolean(CONNECTORS[a.connector]?.findPublished) && !['found', 'manual'].includes(a.result?.reconcile?.state);
+}
+export async function reconcileUnknown(actionId, { signal } = {}) {
+  const a = getAction(actionId);
+  if (!canReconcile(a)) return { skipped: a?.status || 'missing' };
+  const log = logger('reconcile', { siteId: a.site_id, actionId });
+  const rec = { ...(a.result?.reconcile || {}) };
+  const toManual = (why) => {
+    touch(actionId, { result: { ...a.result, reconcile: { ...rec, state: 'manual', reason: why, checked_at: now() } } });
+    log.warn(`Action #${actionId}: cannot check the platform automatically (${why}); left for review`);
+    return { manual: why };
+  };
+  const attempt = q.get(`SELECT started_at FROM action_attempts WHERE action_id = ? ORDER BY id DESC LIMIT 1`, actionId);
+  if (!attempt) return toManual('no recorded send attempt');
+  const since = Date.parse(attempt.started_at) - 60_000;
+  // Give the platform time to show a post that did go through before reading.
+  if (Date.now() - Date.parse(attempt.started_at) < RECONCILE_SETTLE_MS) throw new DeferError(Date.parse(attempt.started_at) + RECONCILE_SETTLE_MS, 'Waiting before checking the platform');
+  const integ = a.integration_id != null ? loadIntegration(a.connector, a.integration_id) : loadIntegration(a.connector);
+  if (!integ) return toManual('the approved account is no longer connected');
+  const payload = parseJson(a.approved_payload, null);
+  if (!payload || payloadHash(payload) !== a.approved_hash) return toManual('the approved text is missing');
+  let found;
+  try {
+    found = await CONNECTORS[a.connector].findPublished(integ.config, payload, { since, signal });
+  } catch (err) {
+    rec.errors = (rec.errors || 0) + 1;
+    if (rec.errors >= 3) return toManual(`platform check failed: ${err.message}`);
+    touch(actionId, { result: { ...a.result, reconcile: { ...rec, last_error: err.message, checked_at: now() } } });
+    throw new DeferError(Date.now() + RECONCILE_RECHECK_MS, `Platform check failed: ${err.message}`);
+  }
+  if (found) {
+    const status = found.state === 'published' ? 'published' : 'submitted';
+    touch(actionId, { status, external_id: found.externalId, external_url: found.url, last_error: null, finished_at: now(), result: { ...a.result, note: 'Found on the platform after an unclear result', reconcile: { ...rec, state: 'found', checked_at: now() } } });
+    q.run(`UPDATE action_attempts SET outcome = ?, detail = ?, finished_at = COALESCE(finished_at, ?) WHERE action_id = ? AND outcome = 'unknown'`, status, found.url || 'reconciled', now(), actionId);
+    q.run(`UPDATE contents SET status = 'used', updated_at = ? WHERE id = ?`, now(), a.content_id);
+    if (a.opportunity_id) q.run(`UPDATE opportunities SET status = 'done', updated_at = ? WHERE id = ?`, now(), a.opportunity_id);
+    enqueue('verify_action', { actionId }, { dedupeKey: `verify:${actionId}`, siteId: a.site_id });
+    log.info(`Action #${actionId}: the post exists on the platform (${found.url || found.externalId}); recorded, not resent`);
+    return { found: true, url: found.url };
+  }
+  const first = rec.absent_at ? Date.parse(rec.absent_at) : null;
+  if (!first) {
+    touch(actionId, { result: { ...a.result, reconcile: { ...rec, absent_at: now(), checked_at: now() } } });
+    throw new DeferError(Date.now() + RECONCILE_RECHECK_MS, 'Not found on the platform yet; checking once more before retrying');
+  }
+  if (Date.now() - first < RECONCILE_RECHECK_MS) throw new DeferError(first + RECONCILE_RECHECK_MS, 'Waiting for the second check');
+  if (rec.retried) return toManual('still absent after one automatic retry');
+  // Confirmed absent twice: retry once under the same approval and idempotency key.
+  const moved = q.run(`UPDATE actions SET status = 'approved', last_error = 'Confirmed not posted on the platform (two checks); retrying once', result = ?, updated_at = ? WHERE id = ? AND status = 'needs_review'`,
+    JSON.stringify({ ...a.result, reconcile: { ...rec, retried: true, checked_at: now() } }), now(), actionId);
+  if (!moved.changes) return { skipped: 'state changed' };
+  q.run(`UPDATE action_attempts SET outcome = 'absent', finished_at = COALESCE(finished_at, ?) WHERE action_id = ? AND outcome = 'unknown'`, now(), actionId);
+  enqueue('execute_action', { actionId }, { dedupeKey: `exec:${actionId}`, siteId: a.site_id, maxAttempts: 4 });
+  log.info(`Action #${actionId}: confirmed absent on the platform twice; retrying once`);
+  return { retried: true };
+}
+
 function recordBacklink(a, sourceUrl, link) {
   const ts = now();
   q.run(

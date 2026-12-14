@@ -7,7 +7,8 @@ import { analyzeSite } from '../engine/analyze.js';
 import { discover } from '../engine/discover.js';
 import { scoreSite } from '../engine/score.js';
 import { generateContent } from '../engine/content.js';
-import { executeAction, verifyAction, reconcileActions, DeferError, HaltedError } from '../engine/actions.js';
+import { executeAction, verifyAction, reconcileActions, reconcileUnknown, canReconcile, getAction, DeferError, HaltedError } from '../engine/actions.js';
+import { runBackup, backupStatus } from '../engine/offsite.js';
 import { meta } from '../db.js';
 import { syncGsc, syncGa4, scanMentions, recheckBacklinks } from '../engine/monitor.js';
 import { runVisibility } from '../engine/visibility.js';
@@ -60,6 +61,8 @@ export const HANDLERS = {
   visibility_run: ({ siteId, promptIds }, ctx) => runVisibility(siteId, { ...ctx, promptIds }),
   optimize: ({ siteId }) => optimizeSite(siteId),
   autopilot_cycle: ({ siteId }, ctx) => runCycle(siteId, ctx),
+  backup: () => runBackup(),
+  reconcile_publish: ({ actionId }, ctx) => reconcileUnknown(actionId, ctx),
 };
 
 // Created on first use: Workers forbid generating random values while a module loads.
@@ -159,6 +162,15 @@ function schedule() {
   }
   // Daily monitoring for every analysed site that has activity, even without autopilot.
   for (const s of q.all(`SELECT DISTINCT s.id FROM sites s JOIN actions a ON a.site_id = s.id WHERE s.status = 'ready' AND s.autopilot = 0`)) scheduleMonitors(s.id);
+  // Unclear publish results: check the platform through the approved account.
+  for (const r of q.all(`SELECT id, site_id FROM actions WHERE status = 'needs_review' LIMIT 200`)) {
+    if (canReconcile(getAction(r.id))) enqueue('reconcile_publish', { actionId: r.id }, { dedupeKey: `recon:${r.id}`, siteId: r.site_id, maxAttempts: 20 });
+  }
+  try {
+    if (backupStatus().due) enqueue('backup', {}, { dedupeKey: 'backup', maxAttempts: 2 });
+  } catch (err) {
+    log.warn(`Backup scheduling skipped: ${err.message}`);
+  }
   if (Date.now() - lastMaintenance > 3600_000) {
     lastMaintenance = Date.now();
     const n = recoverStale();

@@ -48,6 +48,19 @@ export const devto = {
     }
     return { exists: false, live: false };
   },
+  /**
+   * After an unclear publish result: looks for the article among this account's own articles
+   * (same title, created after the attempt began). null means it is confirmed absent.
+   */
+  async findPublished(cfg, c, { since, signal }) {
+    for (let page = 1; page <= 3; page++) {
+      const list = (await http(`${config.apiBase.devto}/articles/me/all?per_page=100&page=${page}`, { headers: devtoHeaders(cfg), signal })).json();
+      const hit = list.find((a) => a.title === c.title && Date.parse(a.created_at || a.published_at || 0) >= since);
+      if (hit) return { externalId: String(hit.id), url: hit.url, state: hit.published ? 'published' : 'submitted' };
+      if (list.length < 100) break;
+    }
+    return null;
+  },
 };
 
 export const hashnode = {
@@ -83,6 +96,11 @@ export const hashnode = {
   async verify(cfg, action) {
     const d = await this.gql(cfg, 'query Q($id: ID!) { post(id: $id) { id url } }', { id: action.external_id });
     return d.post ? { exists: true, live: true, url: d.post.url, checkHtml: true } : { exists: false, live: false };
+  },
+  async findPublished(cfg, c, { since, signal }) {
+    const d = await this.gql(cfg, 'query Q($id: ObjectId!) { publication(id: $id) { posts(first: 20) { edges { node { id title url publishedAt } } } } }', { id: cfg.publicationId }, signal);
+    const hit = (d.publication?.posts?.edges || []).map((e) => e.node).find((n) => n.title === c.title && Date.parse(n.publishedAt || 0) >= since);
+    return hit ? { externalId: hit.id, url: hit.url, state: 'published' } : null;
   },
 };
 
@@ -144,6 +162,14 @@ export const bluesky = {
     const exact = Boolean(link) && matchesTarget(link, targets);
     return { exists: true, live: true, url: action.external_url, linkFound: exact, domainOnly: Boolean(link) && !exact, link: link ? { href: link, rel: 'social' } : null };
   },
+  async findPublished(cfg, c, { since, signal }) {
+    const s = await this.session(cfg, signal);
+    const feed = (await http(`${cfg.service}/xrpc/app.bsky.feed.getAuthorFeed?actor=${encodeURIComponent(s.did)}&limit=50&filter=posts_no_replies`, { headers: { authorization: `Bearer ${s.accessJwt}` }, signal })).json().feed || [];
+    const body = c.body.trim().slice(0, 200);
+    const hit = feed.map((f) => f.post).find((p) => p?.author?.did === s.did && Date.parse(p.record?.createdAt || 0) >= since
+      && (String(p.record?.text || '').startsWith(body) || p.record?.embed?.external?.uri === c.link));
+    return hit ? { externalId: hit.uri, url: `https://bsky.app/profile/${s.handle}/post/${hit.uri.split('/').pop()}`, state: 'submitted' } : null;
+  },
   async searchPosts(cfg, query, signal) {
     const s = await this.session(cfg, signal);
     return (await http(`${cfg.service}/xrpc/app.bsky.feed.searchPosts?q=${encodeURIComponent(query)}&limit=25&sort=latest`, { headers: { authorization: `Bearer ${s.accessJwt}` }, signal })).json().posts || [];
@@ -189,6 +215,13 @@ export const mastodon = {
       if (err.status === 404) return { exists: false, live: false };
       throw err;
     }
+  },
+  async findPublished(cfg, c, { since, signal }) {
+    const auth = { authorization: `Bearer ${cfg.accessToken}` };
+    const me = (await http(`${this.base(cfg)}/api/v1/accounts/verify_credentials`, { headers: auth, signal })).json();
+    const list = (await http(`${this.base(cfg)}/api/v1/accounts/${me.id}/statuses?limit=40&exclude_replies=true&exclude_reblogs=true`, { headers: auth, signal })).json();
+    const hit = list.find((st) => Date.parse(st.created_at) >= since && String(st.content).includes(c.link.replace(/&/g, '&amp;')));
+    return hit ? { externalId: hit.id, url: hit.url, state: 'submitted' } : null;
   },
   async searchStatuses(cfg, query, signal) {
     const res = (await http(`${this.base(cfg)}/api/v2/search?q=${encodeURIComponent(query)}&type=statuses&limit=20`, { headers: { authorization: `Bearer ${cfg.accessToken}` }, signal })).json();
