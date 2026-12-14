@@ -20,6 +20,7 @@ import { scoreSite } from '../engine/score.js';
 import { loadValueModel, ga4Status } from '../engine/value.js';
 import { operationalStatus } from '../engine/health.js';
 import { exportSnapshot } from '../engine/backup.js';
+import { backupStatus } from '../engine/offsite.js';
 import { adminExists, setupAdmin, setupTokenRequired, login, logout, isAuthenticated, requireAuth, changePassword } from './auth.js';
 
 const h = (fn) => async (req, res) => {
@@ -352,10 +353,42 @@ export function apiRouter() {
       params.push(...sts);
     }
     return q.all(`SELECT a.*, c.title AS content_title, c.body AS content_body, c.link_url, c.quality AS content_quality, c.meta AS content_meta, c.format,
-        o.title AS opportunity_title, o.url AS opportunity_url, o.target, o.kind, o.compliance, o.score, s.url AS site_url, s.name AS site_name
+        o.title AS opportunity_title, o.url AS opportunity_url, o.target, o.kind, o.compliance, o.score, o.priority AS opportunity_priority, o.expected_value AS opportunity_ev,
+        s.url AS site_url, s.name AS site_name
       FROM actions a LEFT JOIN contents c ON c.id = a.content_id LEFT JOIN opportunities o ON o.id = a.opportunity_id JOIN sites s ON s.id = a.site_id
-      ${where.length ? `WHERE ${where.join(' AND ')}` : ''} ORDER BY a.updated_at DESC LIMIT 300`, ...params)
-      .map((a) => ({ ...actionOut(a), content_quality: parseJson(a.content_quality, {}), content_meta: parseJson(a.content_meta, {}), compliance: parseJson(a.compliance, {}), spec: specFor(a.channel, a.kind)?.label }));
+      ${where.length ? `WHERE ${where.join(' AND ')}` : ''}
+      ORDER BY ${req.query.order === 'value' ? 'COALESCE(o.priority, -1) DESC, a.id ASC' : 'a.updated_at DESC'} LIMIT 300`, ...params)
+      .map((a) => {
+        const ev = parseJson(a.opportunity_ev, null);
+        const { opportunity_ev: _ev, ...rest } = a;
+        return {
+          ...actionOut(rest), content_quality: parseJson(a.content_quality, {}), content_meta: parseJson(a.content_meta, {}), compliance: parseJson(a.compliance, {}), spec: specFor(a.channel, a.kind)?.label,
+          // What the Inbox needs to order work and estimate the time it takes; null when the opportunity was never valued.
+          value: ev ? { per_hour: ev.per_hour ?? null, value: ev.value ?? null, unit: ev.unit ?? null, cost_minutes: ev.cost_minutes ?? null, confidence: ev.confidence ?? null } : null,
+        };
+      });
+  }));
+  // Batch decisions: each action is approved or skipped on its own, so every approval keeps its own
+  // sealed payload and account binding. A failure on one item never stops the others.
+  r.post('/actions/batch', h((req) => {
+    const ids = [...new Set((Array.isArray(req.body?.ids) ? req.body.ids : []).map(Number).filter((n) => Number.isInteger(n) && n > 0))];
+    const op = req.body?.op;
+    if (!['approve', 'reject'].includes(op)) throw bad('op must be approve or reject');
+    if (!ids.length || ids.length > 100) throw bad('Give between 1 and 100 action ids');
+    const results = ids.map((aid) => {
+      try {
+        const a = getAction(aid);
+        if (!a) return { id: aid, ok: false, error: 'Action not found' };
+        if (op === 'approve') {
+          if (a.status !== 'pending_approval') return { id: aid, ok: false, error: `Action is ${a.status}` };
+          approveAction(aid, {});
+        } else rejectAction(aid, req.body?.reason || 'Skipped in batch');
+        return { id: aid, ok: true };
+      } catch (e) {
+        return { id: aid, ok: false, error: e.message };
+      }
+    });
+    return { done: results.filter((x) => x.ok).length, failed: results.filter((x) => !x.ok).length, results };
   }));
   r.post('/actions/:id/approve', h((req) => approveAction(id(req), { body: req.body?.body, title: req.body?.title })));
   r.post('/actions/:id/reject', h((req) => rejectAction(id(req), req.body?.reason || 'Rejected by reviewer')));
@@ -540,6 +573,13 @@ export function apiRouter() {
   r.get('/ops/health', h(() => operationalStatus()));
   // Logical backup of every table (credentials stay encrypted; sessions and the stored
   // master key are excluded). Restore it into an empty instance with scripts/restore.mjs.
+  r.get('/ops/backups', h(() => backupStatus()));
+  r.post('/ops/backups/run', h(() => {
+    const st = backupStatus();
+    if (!st.key_set) throw bad('Set GP_BACKUP_KEY (32+ characters) first');
+    if (!st.stores.length) throw bad(st.store_error || 'No backup destination is configured');
+    return enqueue('backup', {}, { dedupeKey: 'backup', maxAttempts: 1, priority: 10 });
+  }));
   r.get('/ops/backup', (req, res, next) => {
     try {
       const snap = exportSnapshot();

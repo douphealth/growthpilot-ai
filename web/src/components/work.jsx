@@ -210,7 +210,7 @@ export function ScoreBreakdown({ o }) {
 }
 
 /** One action with the controls its current state allows. */
-export function ActionItem({ a, onChanged, showSite }) {
+export function ActionItem({ a, onChanged, showSite, selected, onSelect, focused, index }) {
   const [busy, run] = useAction();
   const [doneUrl, setDoneUrl] = useState('');
   const [expanded, setExpanded] = useState(a.status === 'pending_approval' || a.status === 'manual_todo');
@@ -218,14 +218,22 @@ export function ActionItem({ a, onChanged, showSite }) {
   const [title, setTitle] = useState(a.content_title || '');
   const act = (key, path, payload, msg) => run(key, () => api(`/actions/${a.id}/${path}`, { method: 'POST', body: payload }).then(() => onChanged?.()), msg);
   const edited = body !== (a.content_body || '') || title !== (a.content_title || '');
-  const copy = () => navigator.clipboard?.writeText(`${title ? `${title}\n\n` : ''}${body}`);
+  const text = `${title ? `${title}\n\n` : ''}${body}`;
+  const copy = () => navigator.clipboard?.writeText(text);
+  // Copy the text and open the destination in one step: the common manual-task path.
+  const copyOpen = async () => {
+    try { await navigator.clipboard?.writeText(text); } catch { /* clipboard blocked: the text is still visible below */ }
+    if (a.opportunity_url) window.open(a.opportunity_url, '_blank', 'noopener');
+  };
   return (
-    <div className="rounded-xl border border-zinc-200 bg-surface shadow-[0_1px_2px_rgba(0,0,0,0.04)]">
+    <div data-inbox-item={index} className={cx('rounded-xl border bg-surface shadow-[0_1px_2px_rgba(0,0,0,0.04)] transition-shadow', focused ? 'border-accent ring-2 ring-accent/30' : 'border-zinc-200')}>
       <div className="flex flex-wrap items-center gap-2 px-4 py-3">
+        {onSelect && <input type="checkbox" aria-label="Select" className="size-4 accent-[var(--color-accent)]" checked={!!selected} onChange={(e) => onSelect(e.target.checked)} />}
         <StatusBadge status={a.status} />
         <Badge>{CHANNEL_LABEL[a.channel] || a.channel}</Badge>
         <span className="text-xs text-zinc-500">{KIND_LABEL[a.kind] || a.type} · {a.connector === 'manual' ? 'manual' : `via ${a.connector}${a.account ? ` as ${a.account}` : ''}`} · {a.created_by}</span>
         {showSite && <a href={`#/sites/${a.site_id}`} className="text-xs text-zinc-500 hover:underline">{a.site_name || a.site_url}</a>}
+        {a.value && <span className="tnum text-xs text-zinc-500" title={a.value.confidence ? `${Math.round(a.value.confidence * 100)}% measured` : 'estimate'}>{evText(a.value)} · {a.value.cost_minutes ?? '?'} min</span>}
         <span className="ml-auto text-xs text-zinc-400">{timeAgo(a.updated_at)}</span>
         <button className="text-xs text-accent-strong hover:underline" onClick={() => setExpanded((x) => !x)}>{expanded ? 'Hide' : 'Details'}</button>
       </div>
@@ -235,6 +243,13 @@ export function ActionItem({ a, onChanged, showSite }) {
         {a.result?.note && <div className="mt-1 text-xs text-zinc-500">{a.result.note}</div>}
         {a.result?.link?.rel != null && a.status === 'verified' && <div className="mt-1 text-xs text-zinc-500">Link rel: <code>{a.result.link.rel || '(followed)'}</code></div>}
         {a.last_error && <div className="mt-1 rounded bg-red-50 px-2 py-1 text-xs text-danger-strong">{a.last_error}</div>}
+        {a.status === 'needs_review' && a.result?.reconcile && (
+          <div className="mt-1 text-xs text-zinc-600">
+            {a.result.reconcile.state === 'manual' ? `Automatic platform check stopped: ${a.result.reconcile.reason}.`
+              : a.result.reconcile.absent_at ? 'Not found on the platform at the first check; GrowthPilot checks once more, then retries once if it is still absent.'
+                : 'GrowthPilot is checking the platform for this post.'}
+          </div>
+        )}
       </div>
       {expanded && (
         <div className="space-y-3 border-t border-line px-4 py-3">
@@ -258,16 +273,17 @@ export function ActionItem({ a, onChanged, showSite }) {
       <div className="flex flex-wrap items-center gap-2 border-t border-line bg-zinc-50/60 px-4 py-2.5">
         {a.status === 'pending_approval' && (
           <>
-            <Button size="sm" variant="success" loading={busy === 'ap'} onClick={() => act('ap', 'approve', edited ? { body, title: title || undefined } : {}, 'Approved — queued for execution')}>{edited ? 'Save & approve' : 'Approve & publish'}</Button>
-            <Button size="sm" variant="ghost" loading={busy === 'rej'} onClick={() => act('rej', 'reject', {}, 'Rejected')}>Reject</Button>
+            <Button size="sm" variant="success" data-hotkey="a" loading={busy === 'ap'} onClick={() => act('ap', 'approve', edited ? { body, title: title || undefined } : {}, 'Approved — queued for execution')}>{edited ? 'Save & approve' : 'Approve & publish'}</Button>
+            <Button size="sm" variant="ghost" data-hotkey="s" loading={busy === 'rej'} onClick={() => act('rej', 'reject', {}, 'Rejected')}>Reject</Button>
           </>
         )}
         {a.status === 'manual_todo' && (
           <>
-            <Button size="sm" onClick={copy}>Copy text</Button>
-            <Input className="h-7 max-w-sm py-0 text-xs" placeholder="https://… live URL" value={doneUrl} onChange={(e) => setDoneUrl(e.target.value)} />
+            {a.opportunity_url ? <Button size="sm" variant="primary" data-hotkey="c" onClick={copyOpen}>Copy &amp; open</Button> : <Button size="sm" data-hotkey="c" onClick={copy}>Copy text</Button>}
+            <Input data-hotkey="u" className="h-7 max-w-sm py-0 text-xs" placeholder="https://… live URL" value={doneUrl} onChange={(e) => setDoneUrl(e.target.value)}
+              onKeyDown={(e) => { if (e.key === 'Enter' && doneUrl) act('done', 'complete', { url: doneUrl }, 'Marked done — verifying'); }} />
             <Button size="sm" variant="success" disabled={!doneUrl} loading={busy === 'done'} onClick={() => act('done', 'complete', { url: doneUrl }, 'Marked done — verifying')}>Mark done</Button>
-            <Button size="sm" variant="ghost" loading={busy === 'rej'} onClick={() => act('rej', 'reject', { reason: 'Skipped by user' }, 'Skipped')}>Skip</Button>
+            <Button size="sm" variant="ghost" data-hotkey="s" loading={busy === 'rej'} onClick={() => act('rej', 'reject', { reason: 'Skipped by user' }, 'Skipped')}>Skip</Button>
           </>
         )}
         {a.status === 'needs_review' && a.connector !== 'manual' && (
