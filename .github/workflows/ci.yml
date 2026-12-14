@@ -36,3 +36,54 @@ jobs:
           node scripts/smoke.mjs http://127.0.0.1:8790 --setup --token ci-setup-token-0123456789
       - if: failure()
         run: tail -n 200 wrangler-dev.log || true
+
+  e2e:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+      - run: npx -y npm@10 ci
+      - run: npm run build
+      - run: npx playwright install --with-deps chromium
+      # Starts the server itself on a free port with a fresh temporary data directory (playwright.config.js).
+      - run: npm run e2e
+      - if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: playwright-report
+          path: |
+            playwright-report/
+            test-results/
+          retention-days: 14
+
+  docker:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build the image
+        run: docker build -t growthpilot:ci .
+      - name: Run the container and wait for /healthz
+        run: |
+          docker volume create gp-ci-data
+          # The image listens on 8787 (Dockerfile ENV PORT=8787) and keeps its data in the /data volume.
+          docker run -d --name gp-ci -p 8787:8787 -v gp-ci-data:/data growthpilot:ci
+          for i in $(seq 1 30); do
+            if curl -sf http://127.0.0.1:8787/healthz; then echo; echo "healthy"; exit 0; fi
+            sleep 2
+          done
+          echo "container did not become healthy"
+          exit 1
+      - name: Container logs
+        if: always()
+        run: docker logs gp-ci || true
+      - name: Stop the container
+        if: always()
+        run: |
+          docker stop gp-ci || true
+          docker rm gp-ci || true
+          docker volume rm gp-ci-data || true
