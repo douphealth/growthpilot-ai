@@ -19,6 +19,9 @@ const AUTOPILOT_FIELDS = [
   ['min_score', 'Minimum opportunity score (0–100)', 'Opportunities below this are never acted on automatically.'],
   ['max_actions_per_cycle', 'Publishing actions per cycle'],
   ['max_manual_tasks_per_cycle', 'Manual tasks prepared per cycle'],
+  ['max_pending_approvals_workspace', 'Workspace pending approval limit', 'Autopilot stops adding approvals when this shared limit is reached.'],
+  ['max_pending_manual_workspace', 'Workspace manual task limit', 'Shared across every website. Zero disables new automated manual tasks.'],
+  ['max_pending_execution_workspace', 'Workspace execution backlog limit', 'Approved and running actions; does not change publishing policy.'],
   ['pause_after_empty_cycles', 'Pause after N cycles with nothing to do'],
   ['pause_after_consecutive_failures', 'Pause after N consecutive failures'],
   ['reanalyze_after_days', 'Re-analyze the page every N days'],
@@ -109,7 +112,8 @@ export default function Settings() {
         <Card title="AI model">
           <div className="grid gap-4 sm:grid-cols-2">
             <Field label="Model"><Select value={s.llm.model} onChange={(e) => set('llm.model', e.target.value)}>{MODELS.map(([v, l]) => <option key={v} value={v}>{l}</option>)}</Select></Field>
-            <Field label="Effort" help="Higher effort reasons longer and costs more."><Select value={s.llm.effort} onChange={(e) => set('llm.effort', e.target.value)}>{['low', 'medium', 'high', 'xhigh', 'max'].map((v) => <option key={v} value={v}>{v}</option>)}</Select></Field>
+            {['analysis_model','content_model'].map(k=><Field key={k} label={k==='analysis_model'?'Analysis model':'Content model'} help="Anthropic only; inherit or select a model with configured pricing."><Select value={s.llm[k]||''} onChange={e=>set('llm.'+k,e.target.value)}><option value="">Inherit primary model</option>{Object.keys(s.llm.pricing||{}).map(m=><option key={m} value={m}>{m}</option>)}</Select></Field>)}
+             <Field label="Effort" help="Higher effort reasons longer and costs more."><Select value={s.llm.effort} onChange={(e) => set('llm.effort', e.target.value)}>{['low', 'medium', 'high', 'xhigh', 'max'].map((v) => <option key={v} value={v}>{v}</option>)}</Select></Field>
           </div>
         </Card>
       </div>

@@ -138,6 +138,20 @@ docker run -d -p 8787:8787 -v growthpilot-data:/data -e GP_PUBLIC_URL=https://gr
 
 Mount a volume at `/data`, or the database is lost when the container is replaced. Set `GP_PUBLIC_URL` to the HTTPS address. Set `GP_MASTER_KEY` to a key you keep somewhere else; you can generate one with `node -e "console.log(require('crypto').randomBytes(32).toString('base64'))"`. Run only one instance, because the worker and SQLite assume a single process.
 
+## Portfolio admission and target readiness
+
+Autopilot now observes configurable workspace-wide backlog limits (defaults: 15 pending approvals, 25 manual tasks, 20 approved/running executions). Existing and operator-created work counts toward limits but is never cancelled by these controls. Preparation rechecks capacity inside the action transaction. Blocked cycles back off and continue measurement; connected sites are monitored even before their first promotion. Scheduled work uses normalized opportunity priority with aging, not cross-currency revenue claims.
+
+Autopilot checks the actual promoted URL before drafting and again before unattended execution. Non-HTML responses, failed fetches, redirected targets and external canonicals are held. IndexNow additionally holds noindex and alternate-canonical URLs; a legitimate noindex referral asset is not automatically prohibited. These checks do not prove Google indexation or robots.txt access. The dashboard exposes workspace capacity and ranks sites by best open opportunity score, not opportunity count. AI citation sample counts are descriptive, not comparable consumer-search rankings.
+
+## URL intelligence and repair handoffs
+
+The URL intelligence tab registers submitted URLs, observed Search Console query/page assets and actual Autopilot targets. It preserves live HTTP checks separately from Google indexed-version evidence. Scan checks up to five stale assets; explicit Google checks use the existing read-only OAuth integration and a local limit of 20 attempts per property per UTC day. Routine inspection/recovery ownership remains with Index Engine; coordinate this manual budget with sibling usage. The Hermes request is a local READ_ONLY handoff, not an authenticated dispatch. A property change clears local incompatible analytics and learned measurements; export a backup first if historical data is needed. Snapshots now include the asset registry, repair missions, inspection quota and publication attempts.
+
+## Measurement and recovery hardening
+
+Purpose-specific Anthropic analysis/content models are optional, priced and inherit the selected model by default. A fresh, unchanged automatic draft can resume after capacity contention without a second generation call. Matched AI benchmark comparisons require identical prompt hash, provider, model, search tool and requested sample count across consecutive 14-day windows; incomplete and mixed runs are excluded. Backup restore validates columns and the CLI enables emergency stop until verified.
+
 ## Operations
 
 - **Operations → Jobs**: the queue, with retries (exponential backoff) and dead-lettered jobs you can retry or cancel.
@@ -182,3 +196,7 @@ test/           End-to-end and unit tests with a mock platform server
 ## License
 
 MIT. See [LICENSE](LICENSE).
+
+### Owner portfolio mode
+
+The default `alexios` preset adds 21 public growth properties on first authenticated access to Command Center, Assets or Results. Existing settings and canonical aliases are preserved; no AI requests, publishing or background jobs are triggered by initialization. Set `GP_PORTFOLIO_PRESET=off` before first use for a generic workspace. Tests default to off. Select one, several, all or none on Command Center or Assets. Selection persists in the browser and scopes Results. Discovery and measurement queue real jobs without publishing. Enabling Autopilot requires confirmation and preserves configured publishing policies. Approval queues and emergency stop remain global. Add new websites with Add website. Organic-search totals identify observed GSC reporting coverage, not incremental lift; AI citations are sampled API observations.

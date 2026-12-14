@@ -338,6 +338,25 @@ const MIGRATIONS = [
   `
   CREATE TABLE http_cache (key TEXT PRIMARY KEY, body TEXT NOT NULL, fetched_at TEXT NOT NULL);
   `,
+  // v8 — durable page-level evidence, local repair missions and inspection quota ledger
+  `
+  CREATE TABLE url_assets (
+    id INTEGER PRIMARY KEY, site_id INTEGER NOT NULL REFERENCES sites(id) ON DELETE CASCADE,
+    url_key TEXT NOT NULL, url TEXT NOT NULL, source TEXT NOT NULL,
+    query_clicks REAL, query_impressions REAL, demand_from TEXT, demand_through TEXT, demand_property TEXT,
+    checked_at TEXT, http_state TEXT, http_reason TEXT, indexability TEXT, checked_url TEXT,
+    google_checked_at TEXT, google_property TEXT, google_verdict TEXT, google_evidence TEXT,
+    updated_at TEXT NOT NULL, UNIQUE(site_id,url_key)
+  );
+  CREATE INDEX assets_site_demand ON url_assets(site_id,query_impressions DESC,id);
+  CREATE TABLE asset_missions (
+    asset_id INTEGER NOT NULL REFERENCES url_assets(id) ON DELETE CASCADE,
+    kind TEXT NOT NULL, owner TEXT NOT NULL, status TEXT NOT NULL,
+    reason TEXT NOT NULL, opened_at TEXT NOT NULL, updated_at TEXT NOT NULL,
+    PRIMARY KEY(asset_id,kind)
+  );
+  CREATE TABLE inspection_quota (property TEXT NOT NULL, day TEXT NOT NULL, attempts INTEGER NOT NULL DEFAULT 0, PRIMARY KEY(property,day));
+  `,
 ];
 
 let db;

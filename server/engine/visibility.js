@@ -6,13 +6,14 @@ import { loadIntegration } from '../integrations.js';
 import { CONNECTORS } from '../connectors/index.js';
 import { askWithWebSearch, llmAvailable, withBudget, estimateTokens } from '../llm/index.js';
 import { logger } from '../lib/log.js';
+import { visibilityBenchmark } from './benchmarks.js';
 
 const esc = (s) => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 
 function providers() {
   const wanted = getSettings().visibility.providers;
   const out = [];
-  if (wanted.includes('anthropic') && llmAvailable()) out.push({ id: 'anthropic', ask: async (prompt, ctx) => askWithWebSearch({ prompt, siteId: ctx.siteId, signal: ctx.signal }), model: () => getSettings().llm.model });
+  if (wanted.includes('anthropic') && loadIntegration('anthropic')?.config?.apiKey) out.push({ id: 'anthropic', ask: async (prompt, ctx) => askWithWebSearch({ prompt, siteId: ctx.siteId, signal: ctx.signal }), model: () => getSettings().llm.model });
   for (const id of ['openai', 'perplexity']) {
     const integ = loadIntegration(id);
     if (!wanted.includes(id) || !integ) continue;
@@ -120,6 +121,7 @@ export async function runVisibility(siteId, { signal, promptIds } = {}) {
         }
       }
       if (!responses.length && !error) continue;
+      if(new Set(responses.map(r=>r.model)).size>1)error='Mixed response models; excluded from matched benchmarks';
       q.run(
         `INSERT INTO visibility_runs (site_id, prompt_id, provider, model, prompt, prompt_hash, params, samples, mentioned, cited, competitor_hits, cited_domains, responses, error, created_at)
          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
@@ -178,6 +180,7 @@ export function visibilitySummary(siteId) {
   }
   return {
     method: 'api_samples',
+    benchmark:visibilityBenchmark(siteId),
     note: 'Answers sampled through provider APIs with web search, with 95% intervals. They indicate visibility; they are not the rankings people see in consumer AI search.',
     trend: Object.entries(byDay).sort().map(([date, v]) => ({ date, ...rates(v) })),
     by_provider: Object.entries(byStratum).map(([key, days]) => {

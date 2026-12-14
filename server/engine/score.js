@@ -160,7 +160,7 @@ export function rankOpportunities(rows, ctx) {
     // Published by a connected integration: the human cost is reviewing the draft.
     const conn = EXECUTABLE[`${o.channel}:${o.kind}`];
     if (conn && !(conn in connected)) connected[conn] = Boolean(loadIntegration(conn));
-    const automated = Boolean(conn && connected[conn]);
+    const automated = Boolean(conn && connected[conn] && ctx.settings.approval[conn] !== 'manual');
     const ev = expectedValue(o, r.breakdown.factors, ctx.valueModel, automated);
     return { o, r, ev };
   });

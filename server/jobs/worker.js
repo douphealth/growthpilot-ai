@@ -13,6 +13,9 @@ import { syncGsc, syncGa4, scanMentions, recheckBacklinks } from '../engine/moni
 import { runVisibility } from '../engine/visibility.js';
 import { optimizeSite } from '../engine/optimize.js';
 import { runCycle, scheduleMonitors } from '../engine/autopilot.js';
+import { duePriority } from '../engine/allocator.js';
+import { inspectGoogleAsset, assetFor, refreshAssetRegistry } from '../engine/assets.js';
+import { inspectTarget } from '../engine/readiness.js';
 import { BudgetExceededError } from '../llm/index.js';
 
 const log = logger('worker');
@@ -20,7 +23,32 @@ const log = logger('worker');
 export const MONITOR_STEPS = { mentions: scanMentions, backlinks: recheckBacklinks, gsc: syncGsc, ga4: syncGa4 };
 
 export const HANDLERS = {
-  analyze_site: ({ siteId }, ctx) => analyzeSite(siteId, ctx),
+  analyze_site: async ({ siteId }, ctx) => {const result=await analyzeSite(siteId,ctx);refreshAssetRegistry(siteId);return result;},
+  inspect_asset: async ({siteId,assetId,google},ctx)=>{
+    const asset=assetFor(siteId,assetId);
+    if(google)return inspectGoogleAsset(siteId,assetId,ctx);
+    const result=await inspectTarget(asset.url,{...ctx,siteId,fresh:true});
+    return {allowed:result.allowed,reason:result.reason,indexability:result.indexability};
+  },
+  asset_scan: async ({siteId},ctx)=>{
+    refreshAssetRegistry(siteId);
+    const rows=q.all('SELECT id,url FROM url_assets WHERE site_id=? AND (checked_at IS NULL OR checked_at<?) ORDER BY query_impressions DESC,id LIMIT 5',siteId,new Date(Date.now()-86400000).toISOString());
+    let checked=0,held=0;
+    for(const a of rows){ctx.signal?.throwIfAborted();const r=await inspectTarget(a.url,{...ctx,siteId,fresh:true});checked++;if(!r.allowed)held++;}
+    return {checked,held};
+  },
+  portfolio_scan: async ({siteId},ctx) => {
+    const site=q.get('SELECT * FROM sites WHERE id=?',siteId);
+    if (!site) throw Object.assign(new Error('Site not found'),{permanent:true});
+    if (q.get("SELECT id FROM jobs WHERE site_id=? AND type IN ('analyze_site','autopilot_cycle','discover') AND status='running' LIMIT 1",siteId)) throw new Error('Site already has work running');
+    if (site.status !== 'ready') await analyzeSite(siteId,ctx);
+    if (ctx.signal?.aborted) throw ctx.signal.reason || new Error('Scan cancelled');
+    let search=null;
+    if (site.gsc_property) { try {search=await syncGsc(siteId,ctx);} catch(err){if(ctx.signal?.aborted) throw err;search={error:err.message};} }
+    if (ctx.signal?.aborted) throw ctx.signal.reason || new Error('Scan cancelled');
+    refreshAssetRegistry(siteId);
+    const discovery=await discover(siteId,ctx); scoreSite(siteId); return {search,discovery};
+  },
   discover: async ({ siteId, only }, ctx) => {
     const r = await discover(siteId, { ...ctx, only });
     scoreSite(siteId);
@@ -153,12 +181,12 @@ function schedule() {
   const rec = reconcileActions();
   if (rec.requeued || rec.failed || rec.cancelled || rec.review || rec.recovered) log.warn('Reconciled actions with their jobs', rec);
   // Due autopilot cycles. next_cycle_at is pushed ahead so a slow cycle isn't queued twice.
-  for (const s of q.all(`SELECT id FROM sites WHERE autopilot = 1 AND (next_cycle_at IS NULL OR next_cycle_at <= ?)`, ts)) {
-    enqueue('autopilot_cycle', { siteId: s.id }, { dedupeKey: `cycle:${s.id}`, siteId: s.id, maxAttempts: 3 });
+  for (const s of q.all(`SELECT s.id, s.next_cycle_at, (SELECT MAX(COALESCE(o.priority,o.score)) FROM opportunities o WHERE o.site_id=s.id AND o.status='new') AS best_score FROM sites s WHERE s.autopilot=1 AND (s.next_cycle_at IS NULL OR s.next_cycle_at <= ?)`, ts)) {
+    enqueue('autopilot_cycle', { siteId: s.id }, { dedupeKey: `cycle:${s.id}`, siteId: s.id, maxAttempts: 3, priority: duePriority(s.best_score, s.next_cycle_at) });
     q.run('UPDATE sites SET next_cycle_at = ? WHERE id = ?', new Date(Date.now() + 3600_000).toISOString(), s.id);
   }
   // Daily monitoring for every analysed site that has activity, even without autopilot.
-  for (const s of q.all(`SELECT DISTINCT s.id FROM sites s JOIN actions a ON a.site_id = s.id WHERE s.status = 'ready' AND s.autopilot = 0`)) scheduleMonitors(s.id);
+  for (const s of q.all(`SELECT s.id FROM sites s WHERE s.status = 'ready' AND (s.gsc_property IS NOT NULL OR s.ga4_property IS NOT NULL OR EXISTS (SELECT 1 FROM actions a WHERE a.site_id=s.id))`)) scheduleMonitors(s.id);
   if (Date.now() - lastMaintenance > 3600_000) {
     lastMaintenance = Date.now();
     const n = recoverStale();

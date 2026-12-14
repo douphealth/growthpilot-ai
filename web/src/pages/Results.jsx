@@ -1,5 +1,6 @@
 import { useState } from 'react';
 import { useApi, go } from '../api.js';
+import { usePortfolioScope } from '../components/portfolio.jsx';
 import { Button, Card, Badge, Empty, Stat, Tabs, PageHeader, PageSkeleton, Callout, fmt, usd } from '../components/ui.jsx';
 
 const WINDOWS = [{ id: '30', label: '30 days' }, { id: '90', label: '90 days' }, { id: '365', label: '12 months' }];
@@ -9,6 +10,7 @@ const GA4_LABEL = {
   stale: { tone: 'amber', text: 'GA4 stale' },
   no_data: { tone: 'gray', text: 'GA4 no data yet' },
   not_connected: { tone: 'gray', text: 'GA4 not connected' },
+  unverified: { tone: 'amber', text: 'GA4 needs fresh sync' },
 };
 
 /** A measured value, or an explicit "unavailable" label instead of a false zero. */
@@ -17,11 +19,17 @@ function Measured({ value, format = fmt, why = 'unavailable' }) {
   return <span className="tnum">{format(value)}</span>;
 }
 
+const money = (value, currency) => value == null || !currency ? '—' : new Intl.NumberFormat(undefined, { style: 'currency', currency }).format(value);
+
 export default function Results() {
   const [days, setDays] = useState('90');
-  const { data, error, loading } = useApi(`/results?days=${days}`, { live: ['action', 'site'], deps: [days] });
+  const {data:sites,error:sitesError}=useApi('/sites',{live:['site']});
+  const selection=usePortfolioScope(sites);
+  const scoped=selection.all?'':'&ids='+selection.ids.join(',');
+  const {data,error,loading}=useApi(sites?'/results?days='+days+scoped:null,{live:['action','site'],deps:[days,scoped]});
 
-  if (loading && !data) return <PageSkeleton />;
+  if(sitesError) return <Callout tone="red" title="Website scope unavailable">{sitesError.message}</Callout>;
+  if(!sites||(loading&&!data)||(!data&&!error)) return <PageSkeleton/>;
   if (error) return <Callout tone="red" title="Results could not be loaded">{error.message}</Callout>;
   const t = data.totals;
   const o = t.outcomes;
@@ -29,21 +37,21 @@ export default function Results() {
   return (
     <div className="space-y-6">
       <PageHeader
-        eyebrow="Results"
+        eyebrow={selection.ids.length+' of '+sites.length+' websites selected'}
         title="Verified outcomes"
-        subtitle="What actually went live and what it measurably brought in. Only GA4 sessions tagged by GrowthPilot count as attributed; untagged referrals are context, not credit."
-        actions={<Tabs tabs={WINDOWS} active={days} onChange={setDays} />}
+        subtitle="What actually went live and what it measurably brought in. Only unambiguous published-action tags in complete GA4 reporting days count. Attribution is not proof of incremental lift."
+        actions={<div className="flex flex-wrap gap-2"><Button onClick={()=>go('/sites')}>Change websites</Button><Tabs tabs={WINDOWS} active={days} onChange={setDays}/></div>}
       />
 
       <div className="grid grid-cols-2 gap-3 lg:grid-cols-4">
         <Stat label="Published" value={fmt(t.published)} icon="rocket" hint={`${fmt(t.verified)} verified live`} />
         <Stat label="Links placed, live" value={fmt(t.live_backlinks)} icon="link" hint={`Checked on the page${t.preexisting_backlinks ? ` · ${fmt(t.preexisting_backlinks)} already existed, not counted` : ''}`} />
-        <Stat label="Attributed sessions" value={o ? fmt(o.sessions) : '—'} icon="chart" hint={o ? `${o.sites_measured} site${o.sites_measured === 1 ? '' : 's'} measured${o.sites_stale ? `, ${o.sites_stale} stale` : ''}` : 'Unavailable: connect GA4'} tone={o?.sites_stale ? 'amber' : undefined} />
-        <Stat label="Attributed revenue" value={o ? usd(o.revenue) : '—'} icon="coin" hint={o ? `${fmt(o.key_events)} key events · AI spend ${usd(t.ai_spend_usd)}` : `AI spend ${usd(t.ai_spend_usd)}`} />
+        <Stat label="Attributed sessions" value={o ? fmt(o.sessions) : '—'} icon="chart" hint={o ? `${o.sites_measured} site${o.sites_measured === 1 ? '' : 's'} measured · ${o.sites_partial || 0} partial · ${o.sites_stale || 0} stale excluded` : 'Unavailable: sync GA4'} tone={o?.sites_stale ? 'amber' : undefined} />
+        <Stat label="Attributed revenue" value={o ? money(o.revenue, o.currency) : '—'} icon="coin" hint={o ? `${fmt(o.key_events)} key events · AI spend ${usd(t.ai_spend_usd)}` : `AI spend ${usd(t.ai_spend_usd)}`} />
       </div>
 
       {!o && data.sites.length > 0 && (
-        <Callout tone="blue" title="Outcomes are unavailable until GA4 is connected">
+        <Callout tone="blue" title="Outcomes require current, verified GA4 coverage">
           Published and verified counts are real. Sessions, key events and revenue need a GA4 property per site: connect Google under Growth Engine → Integrations, then pick each site's property on its Performance tab.
         </Callout>
       )}
@@ -78,9 +86,9 @@ export default function Results() {
                       <td className="tnum px-3 py-3 text-right">{fmt(s.backlinks.live)}</td>
                       <td className="px-3 py-3 text-right"><Measured value={s.outcomes?.sessions} /></td>
                       <td className="px-3 py-3 text-right"><Measured value={s.outcomes?.key_events} /></td>
-                      <td className="px-3 py-3 text-right"><Measured value={s.outcomes?.revenue} format={usd} /></td>
+                      <td className="px-3 py-3 text-right"><Measured value={s.outcomes?.revenue} format={(v) => money(v, s.outcomes?.currency)} /></td>
                       <td className="px-3 py-3 text-right">{s.calibration ? <span className="tnum">{fmt(s.calibration.predicted_sessions)} → {fmt(s.calibration.measured_sessions)}</span> : <span className="text-zinc-400" title="No post has matured yet (14 days)">not matured</span>}</td>
-                      <td className="px-4 py-3"><Badge tone={g.tone} title={s.ga4.latest ? `Latest GA4 day ${s.ga4.latest}` : undefined}>{g.text}</Badge></td>
+                      <td className="px-4 py-3"><Badge tone={g.tone} title={s.ga4.latest ? `Latest GA4 day ${s.ga4.latest}` : undefined}>{g.text}</Badge>{s.coverage?.days > 0 && <div className="text-xs text-zinc-500 mt-1">{s.coverage.days}/{days} days covered</div>}</td>
                     </tr>
                   );
                 })}

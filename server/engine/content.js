@@ -1,10 +1,12 @@
 import { z } from 'zod';
+import crypto from 'node:crypto';
 import { q, now, parseJson } from '../db.js';
 import { generateStructured, llmAvailable, LlmUnavailableError } from '../llm/index.js';
-import { utmUrl, domainOf, truncate } from '../lib/text.js';
+import { utmUrl, domainOf, truncate, canonicalUrl } from '../lib/text.js';
 import { latestAnalysis } from './analyze.js';
 import { checkQuality, qualityContext } from './quality.js';
 import { pageFacts, templateDraft, NeedsWriterError } from './drafts.js';
+import { inspectTarget, TargetNotReadyError } from './readiness.js';
 import { logger } from '../lib/log.js';
 
 /** Platform specifications: format, limits, link and disclosure policy, writing guidance. */
@@ -95,7 +97,7 @@ export function targetPageFor(site, o) {
 
 function linkFor(site, o, spec, page = targetPageFor(site, o)) {
   if (!spec.utm) return page;
-  return utmUrl(page, { source: o.channel, medium: spec.utm.medium, campaign: 'growthpilot', content: `opp${o.id}` });
+  return utmUrl(page, { source: o.channel, medium: spec.utm.medium, campaign: 'growthpilot', content: `gp${crypto.randomUUID().replaceAll('-', '')}` });
 }
 
 /**
@@ -174,15 +176,34 @@ export async function generateContent(opportunityId, { signal, createdBy = 'user
   const target = targetPageFor(site, o);
   const link = linkFor(site, o, spec, target);
   const ts = now();
+  let checkedPage = analysis.page;
+  if (createdBy === 'autopilot') {
+    const readiness = await inspectTarget(target, { signal, indexing: o.kind === 'indexing', siteId:o.site_id });
+    if (!readiness.allowed) throw new TargetNotReadyError(readiness.reason);
+    checkedPage = readiness.page;
+  }
 
   if (spec.noGeneration) {
+    if(createdBy==='autopilot'){
+      const existing=q.get("SELECT c.id FROM contents c WHERE c.opportunity_id=? AND c.status='approved' AND c.link_url=? AND NOT EXISTS(SELECT 1 FROM actions a WHERE a.content_id=c.id) ORDER BY c.id DESC LIMIT 1",o.id,target);
+      if(existing)return existing.id;
+    }
     const r = q.run('INSERT INTO contents (site_id, opportunity_id, channel, format, title, body, link_url, angle, quality, status, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
       o.site_id, o.id, o.channel, spec.format, 'IndexNow submission', target, target, 'indexing', { passed: true, score: 100, checks: [] }, 'approved', ts, ts);
-    q.run(`UPDATE opportunities SET status = 'drafted', updated_at = ? WHERE id = ?`, ts, o.id);
+    if(createdBy!=='autopilot')q.run(`UPDATE opportunities SET status = 'drafted', updated_at = ? WHERE id = ?`, ts, o.id);
     return Number(r.lastInsertRowid);
   }
   // Every draft is checked against the exact page it links to, not the site's home page.
-  const facts = await pageFacts(target, analysis.page, { signal });
+  const facts = await pageFacts(target, checkedPage, { signal });
+  signal?.throwIfAborted();
+  // Resume a fresh, unadmitted automatic draft only if source facts and quality still match.
+  if(createdBy==='autopilot'){
+    const cached=q.get("SELECT * FROM contents c WHERE c.opportunity_id=? AND c.status='draft' AND c.updated_at>=? AND json_extract(c.meta,'$.created_by')='autopilot' AND NOT EXISTS(SELECT 1 FROM actions a WHERE a.content_id=c.id) ORDER BY c.id DESC LIMIT 1",o.id,new Date(Date.now()-6*3600000).toISOString());
+    if(cached&&canonicalUrl(cached.link_url)===canonicalUrl(target)&&parseJson(cached.meta,{}).source?.hash===facts.hash){
+      const check=checkQuality({title:cached.title,body:cached.body},spec,qualityContext(o.site_id,cached.id,{source:facts,strict:true}));
+      if(check.passed)return cached.id;
+    }
+  }
   const qctx = qualityContext(o.site_id, null, { source: facts, strict: true });
 
   if (!llmAvailable()) {
@@ -198,7 +219,7 @@ export async function generateContent(opportunityId, { signal, createdBy = 'user
       'INSERT INTO contents (site_id, opportunity_id, channel, format, title, body, link_url, angle, meta, quality, status, model, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
       o.site_id, o.id, o.channel, spec.format, t.title || null, t.body, link, t.angle, meta, quality, 'draft', 'template', ts, ts,
     );
-    q.run(`UPDATE opportunities SET status = 'drafted', updated_at = ? WHERE id = ? AND status = 'new'`, ts, o.id);
+    if(createdBy!=='autopilot')q.run(`UPDATE opportunities SET status = 'drafted', updated_at = ? WHERE id = ? AND status = 'new'`, ts, o.id);
     return Number(r.lastInsertRowid);
   }
 
@@ -217,6 +238,7 @@ export async function generateContent(opportunityId, { signal, createdBy = 'user
       system: 'You are a careful, honest growth writer. You write platform-native content that helps the reader first and follows each community\'s rules. You never fabricate facts or engagement, and you always disclose when the author created what is being shared.',
       prompt: buildPrompt({ site, o, spec, a, page: facts, link, avoidAngles: prevAngles, winningAngles, feedback }),
       schema: GenSchema,
+      maxTokens: spec.format === 'article' ? 10000 : Math.max(1000, Math.ceil((spec.maxChars || 2500) / 2) + 600),
     });
     quality = checkQuality({ title: result.data.title, body: result.data.body }, spec, qctx);
     if (quality.passed) break;
@@ -224,6 +246,7 @@ export async function generateContent(opportunityId, { signal, createdBy = 'user
     log.info(`Draft for opportunity #${o.id} failed quality checks; regenerating`, { failed: quality.checks.filter((c) => !c.ok).map((c) => c.id) });
   }
 
+  signal?.throwIfAborted();
   const g = result.data;
   const status = quality.passed ? 'draft' : 'blocked';
   const meta = draftMeta(spec, o, facts, a, { tags: g.tags.slice(0, 5), value_summary: g.value_summary, extras: g.extras, created_by: createdBy, generator: 'ai' });
@@ -231,7 +254,7 @@ export async function generateContent(opportunityId, { signal, createdBy = 'user
     'INSERT INTO contents (site_id, opportunity_id, channel, format, title, body, link_url, angle, meta, quality, status, model, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
     o.site_id, o.id, o.channel, spec.format, g.title || null, g.body, link, g.angle, meta, quality, status, result.model, ts, ts,
   );
-  q.run(`UPDATE opportunities SET status = 'drafted', updated_at = ? WHERE id = ? AND status = 'new'`, ts, o.id);
+  if(createdBy!=='autopilot'||status==='blocked')q.run(`UPDATE opportunities SET status = 'drafted', updated_at = ? WHERE id = ? AND status = 'new'`, ts, o.id);
   const id = Number(r.lastInsertRowid);
   if (status === 'blocked') log.warn(`Content #${id} blocked by quality gates — needs human edits`, { contentId: id });
   else log.info(`Generated ${spec.label} #${id} (quality ${quality.score})`);
@@ -249,6 +272,7 @@ export async function createManualContent(opportunityId, { title, body }, { sign
   const spec = specFor(o.channel, o.kind);
   const target = targetPageFor(site, o);
   const facts = await pageFacts(target, analysis?.page, { signal });
+  signal?.throwIfAborted();
   const quality = checkQuality({ title, body }, spec, qualityContext(o.site_id, null, { source: facts }));
   const ts = now();
   const meta = draftMeta(spec, o, facts, a, { created_by: 'user', generator: 'human' });

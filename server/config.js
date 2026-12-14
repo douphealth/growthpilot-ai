@@ -35,6 +35,7 @@ export const config = {
   userAgent: 'GrowthPilotAI/1.0 (self-hosted; policy-aware promotion assistant)',
   sessionTtlHours: Number(process.env.GP_SESSION_TTL_HOURS || 24 * 7),
   isTest: process.env.NODE_ENV === 'test',
+  portfolioPreset: process.env.GP_PORTFOLIO_PRESET || (process.env.NODE_ENV === 'test' ? 'off' : 'alexios'),
 };
 
 function parseTrustProxy(v) {

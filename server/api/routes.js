@@ -1,5 +1,5 @@
 import express from 'express';
-import { q, now, parseJson } from '../db.js';
+import { q, now, parseJson, tx } from '../db.js';
 import { config } from '../config.js';
 import { getSettings, updateSettings, isKilled } from '../settings.js';
 import { randomToken } from '../lib/crypto.js';
@@ -8,6 +8,9 @@ import { enqueue, queueStats, retryJob, cancelJob } from '../jobs/queue.js';
 import { connectorCatalog, CONNECTORS } from '../connectors/index.js';
 import { listIntegrations, saveIntegration, deleteIntegration, loadIntegration, setIntegrationStatus, mergeSecret } from '../integrations.js';
 import { addSites, latestAnalysis } from '../engine/analyze.js';
+import { ensurePortfolio, portfolioBatch, portfolioMetrics } from '../engine/portfolio.js';
+import { workspaceCapacity } from '../engine/allocator.js';
+import { assetReport, assetFor, refreshAssetRegistry, hermesHandoff, resetPropertyEvidence, propertyContains } from '../engine/assets.js';
 import { recheckContent, specFor, createManualContent } from '../engine/content.js';
 import { draftableWithoutAi } from '../engine/drafts.js';
 import { createAction, approveAction, rejectAction, completeManual, getAction } from '../engine/actions.js';
@@ -17,7 +20,8 @@ import { spentTodayUsd, llmAvailable } from '../llm/index.js';
 import { siblingReport } from '../engine/siblings.js';
 import { strikingDistance, siteTopCtr } from '../engine/demand.js';
 import { scoreSite } from '../engine/score.js';
-import { loadValueModel, ga4Status } from '../engine/value.js';
+import { loadValueModel, ga4Status, MATURITY_DAYS } from '../engine/value.js';
+import { attributedOutcomes, predictionCalibration, dateKey, publishedAttributions } from '../engine/attribution.js';
 import { operationalStatus } from '../engine/health.js';
 import { exportSnapshot } from '../engine/backup.js';
 import { adminExists, setupAdmin, setupTokenRequired, login, logout, isAuthenticated, requireAuth, changePassword } from './auth.js';
@@ -128,6 +132,7 @@ export function apiRouter() {
 
   // ---------- overview
   r.get('/overview', h(() => {
+    ensurePortfolio(config.portfolioPreset);
     const since30 = new Date(Date.now() - 30 * 86400_000).toISOString();
     const count = (sql, ...p) => q.get(sql, ...p).n;
     const actionsByStatus = Object.fromEntries(q.all('SELECT status, COUNT(*) AS n FROM actions WHERE created_at > ? GROUP BY status', since30).map((x) => [x.status, x.n]));
@@ -150,6 +155,7 @@ export function apiRouter() {
       mentions_30d: count(`SELECT COUNT(*) AS n FROM mentions WHERE kind != 'competitor' AND found_at > ?`, since30),
       llm: { spent_today: spentTodayUsd(), budget: s.budgets.llm_daily_usd },
       queue: queueStats(),
+      workspace_capacity: workspaceCapacity(s),
       integrations_ok: count(`SELECT COUNT(*) AS n FROM integrations WHERE status = 'ok'`),
       daily,
       recent: q.all(`SELECT * FROM logs WHERE level IN ('info', 'warn', 'error') ORDER BY id DESC LIMIT 25`).map((l) => ({ ...l, data: parseJson(l.data, null) })),
@@ -157,13 +163,18 @@ export function apiRouter() {
   }));
 
   // ---------- sites
-  r.get('/sites', h(() => q.all(`
+  r.get('/sites', h(() => {
+    ensurePortfolio(config.portfolioPreset);
+    return q.all(`
     SELECT s.*,
       (SELECT COUNT(*) FROM opportunities o WHERE o.site_id = s.id AND o.status = 'new') AS open_opportunities,
       (SELECT COUNT(*) FROM actions a WHERE a.site_id = s.id AND a.status IN ('published', 'verified')) AS live_actions,
       (SELECT COUNT(*) FROM actions a WHERE a.site_id = s.id AND a.status = 'pending_approval') AS pending_approvals,
       (SELECT COUNT(*) FROM backlinks b WHERE b.site_id = s.id AND b.status = 'live') AS backlinks
-    FROM sites s ORDER BY s.id DESC`).map(siteOut)));
+    FROM sites s ORDER BY s.id DESC`).map(siteOut);
+  }));
+  r.get('/portfolio/metrics', h(() => { ensurePortfolio(config.portfolioPreset); return portfolioMetrics(); }));
+  r.post('/sites/batch', h((req) => portfolioBatch(req.body?.ids, req.body?.action)));
 
   r.post('/sites', h((req) => {
     const raw = Array.isArray(req.body?.urls) ? req.body.urls : String(req.body?.urls || req.body?.url || '').split(/[\s,]+/);
@@ -192,6 +203,10 @@ export function apiRouter() {
   }));
 
   r.get('/sites/:id/siblings', h(async (req) => siblingReport(mustSite(id(req)).domain)));
+  r.get('/sites/:id/assets',h(req=>{const site=mustSite(id(req));const offset=Number(req.query.offset||0);if(!Number.isSafeInteger(offset)||offset<0)throw bad('Invalid offset');return assetReport(site.id,{offset});}));
+  r.post('/sites/:id/assets/scan',h(req=>{const site=mustSite(id(req));return enqueue('asset_scan',{siteId:site.id},{siteId:site.id,dedupeKey:'asset-scan:'+site.id,maxAttempts:2});}));
+  r.post('/sites/:id/assets/:assetId/inspect',h(req=>{const site=mustSite(id(req));const asset=assetFor(site.id,id(req,'assetId'));const google=req.body?.google===true;if(google&&!propertyContains(site.gsc_property,asset.url))throw bad('Select a Search Console property covering this URL');return enqueue('inspect_asset',{siteId:site.id,assetId:asset.id,google},{siteId:site.id,dedupeKey:'asset-inspect:'+asset.id+':'+google,maxAttempts:1});}));
+  r.get('/sites/:id/assets/handoff',h(req=>hermesHandoff(mustSite(id(req)).id)));
   r.get('/sites/:id/search-demand', h((req) => {
     const site = mustSite(id(req));
     const synced = q.get('SELECT COUNT(*) AS n, MAX(synced_at) AS at, MAX(end_date) AS end_date FROM search_queries WHERE site_id = ?', site.id);
@@ -205,7 +220,6 @@ export function apiRouter() {
   r.patch('/sites/:id', h((req) => {
     const site = mustSite(id(req));
     const b = req.body || {};
-    if ('autopilot' in b) setAutopilot(site.id, Boolean(b.autopilot));
     const fields = {};
     if ('name' in b) fields.name = String(b.name).slice(0, 200);
     if ('gsc_property' in b) fields.gsc_property = b.gsc_property || null;
@@ -220,8 +234,13 @@ export function apiRouter() {
     }
     if ('brand_terms' in b) fields.brand_terms = (Array.isArray(b.brand_terms) ? b.brand_terms : String(b.brand_terms).split(',')).map((x) => String(x).trim()).filter(Boolean).slice(0, 10);
     const keys = Object.keys(fields);
-    if (keys.length) q.run(`UPDATE sites SET ${keys.map((k) => `${k} = ?`).join(', ')}, updated_at = ? WHERE id = ?`, ...keys.map((k) => fields[k]), now(), site.id);
-    if ('value_per_key_event' in fields || 'brand_terms' in fields) scoreSite(site.id); // value unit or branded queries changed
+    tx(()=>{
+      if ('gsc_property' in fields && fields.gsc_property!==site.gsc_property) resetPropertyEvidence(site.id,'gsc');
+      if ('ga4_property' in fields && fields.ga4_property!==site.ga4_property) resetPropertyEvidence(site.id,'ga4');
+      if(keys.length)q.run(`UPDATE sites SET ${keys.map((k)=>k+' = ?').join(', ')}, updated_at = ? WHERE id = ?`,...keys.map(k=>fields[k]),now(),site.id);
+      if('autopilot' in b)setAutopilot(site.id,Boolean(b.autopilot));
+    });
+    if ('value_per_key_event' in fields || 'brand_terms' in fields || 'gsc_property' in fields || 'ga4_property' in fields) scoreSite(site.id); // value unit or branded queries changed
     return siteOut(q.get('SELECT * FROM sites WHERE id = ?', site.id));
   }));
 
@@ -383,7 +402,11 @@ export function apiRouter() {
     const since = new Date(Date.now() - days * 86400_000);
     const sinceDay = since.toISOString().slice(0, 10);
     const sinceTs = since.toISOString();
-    const sites = q.all('SELECT id, domain, url FROM sites ORDER BY domain').map((site) => {
+    ensurePortfolio(config.portfolioPreset);
+    const ids = req.query.ids === undefined ? null : String(req.query.ids).split(',').filter(Boolean).map(Number);
+    if (ids && (ids.length > 200 || ids.some(x => !Number.isSafeInteger(x) || x <= 0))) throw bad('Invalid site selection');
+    const selected = ids === null ? q.all('SELECT id, domain, url FROM sites ORDER BY domain') : q.all('SELECT id, domain, url FROM sites WHERE id IN (SELECT value FROM json_each(?)) ORDER BY domain', JSON.stringify(ids));
+    const sites = selected.map((site) => {
       const acts = q.get(`SELECT COUNT(*) AS total,
           SUM(status IN ('published', 'verified')) AS published,
           SUM(status = 'verified') AS verified,
@@ -398,32 +421,32 @@ export function apiRouter() {
           SUM(status = 'live' AND origin != 'action') AS preexisting
         FROM backlinks WHERE site_id = ? AND first_seen >= ?`, site.id, sinceTs) || {};
       const g = ga4Status(site.id);
-      let outcomes = null;
-      if (g.status === 'current' || g.status === 'stale') {
-        const m = {};
-        for (const r of q.all(`SELECT metric, SUM(value) AS v FROM metrics WHERE site_id = ? AND source = 'ga4_utm' AND date >= ? GROUP BY metric`, site.id, sinceDay)) m[r.metric] = r.v;
-        outcomes = { sessions: m.sessions ?? 0, key_events: m.key_events ?? 0, revenue: m.revenue ?? 0 };
-      }
-      const pred = q.get('SELECT SUM(prior_sessions) AS predicted, SUM(sessions) AS measured, SUM(exposure) AS exposure FROM channel_stats WHERE site_id = ?', site.id) || {};
+      const measurement = attributedOutcomes(site.id, { since: sinceDay, through: dateKey(1), horizonDays: MATURITY_DAYS });
+      const outcomes = g.usable && measurement.dates.length ? measurement.totals : null;
+      const historical_outcomes = !g.usable && measurement.dates.length ? measurement.totals : null;
+      const coverage = { from: measurement.dates[0] || null, through: measurement.dates.at(-1) || null, days: measurement.dates.length, requested_days: days };
+      const calibration = g.usable ? predictionCalibration(measurement) : null;
       const spend = q.get('SELECT COALESCE(SUM(cost_usd), 0) AS usd FROM llm_usage WHERE site_id = ? AND ts >= ?', site.id, sinceTs).usd;
       return {
         id: site.id, domain: site.domain, url: site.url,
         actions: { total: acts.total || 0, published: acts.published || 0, verified: acts.verified || 0, submitted: acts.submitted || 0, problems: acts.problems || 0 },
         backlinks: { live: links.live || 0, followed: links.followed || 0, lost: links.lost || 0, preexisting: links.preexisting || 0 },
-        ga4: g, outcomes,
-        calibration: pred.exposure > 0 ? { predicted_sessions: Math.round(pred.predicted || 0), measured_sessions: Math.round(pred.measured || 0) } : null,
+        ga4: g, outcomes, historical_outcomes, coverage, calibration,
+        unmatched_sessions: measurement.unmatched_sessions,
         ai_spend_usd: Math.round(spend * 100) / 100,
       };
     });
     const sum = (f) => sites.reduce((n, x) => n + (f(x) || 0), 0);
     const measured = sites.filter((x) => x.outcomes);
+    const currencies = new Set(measured.map((x) => x.outcomes.currency));
+    const currency = currencies.size === 1 && !currencies.has(null) ? [...currencies][0] : null;
     return {
       days,
       sites,
       totals: {
         published: sum((x) => x.actions.published), verified: sum((x) => x.actions.verified), live_backlinks: sum((x) => x.backlinks.live), preexisting_backlinks: sum((x) => x.backlinks.preexisting),
         ai_spend_usd: Math.round(sum((x) => x.ai_spend_usd) * 100) / 100,
-        outcomes: measured.length ? { sessions: sum((x) => x.outcomes?.sessions), key_events: sum((x) => x.outcomes?.key_events), revenue: sum((x) => x.outcomes?.revenue), sites_measured: measured.length, sites_stale: measured.filter((x) => x.ga4.status === 'stale').length } : null,
+        outcomes: measured.length ? { sessions: sum((x) => x.outcomes?.sessions), key_events: sum((x) => x.outcomes?.key_events), revenue: currency ? sum((x) => x.outcomes?.revenue) : null, currency, sites_measured: measured.length, sites_stale: sites.filter((x) => x.ga4.status === 'stale').length, sites_partial: measured.filter((x) => x.coverage.days < days).length } : null,
       },
     };
   }));
@@ -431,7 +454,22 @@ export function apiRouter() {
     const site = mustSite(id(req));
     const since = new Date(Date.now() - 90 * 86400_000).toISOString().slice(0, 10);
     const series = q.all(`SELECT source, metric, date, SUM(value) AS value FROM metrics WHERE site_id = ? AND date >= ? AND dim = '' AND source IN ('gsc', 'ga4', 'internal') GROUP BY source, metric, date ORDER BY date`, site.id, since);
-    const attribution = q.all(`SELECT dim, metric, SUM(value) AS value FROM metrics WHERE site_id = ? AND source = 'ga4_utm' AND date >= ? GROUP BY dim, metric`, site.id, since);
+    const measurement = attributedOutcomes(site.id, { since });
+    const attribution = [];
+    if (ga4Status(site.id).usable) {
+      const grouped = new Map();
+      for (const [key, a] of publishedAttributions(site.id)) {
+        const out = measurement.byAction.get(a.id)?.total;
+        if (!out) continue;
+        const dim = key;
+        for (const metric of ['sessions','key_events','revenue']) {
+          if (metric === 'revenue' && !measurement.totals.currency) continue;
+          const k = dim + '|' + metric;
+          grouped.set(k, { dim, metric, value: (grouped.get(k)?.value || 0) + out[metric] });
+        }
+      }
+      attribution.push(...grouped.values());
+    }
     const referrals = q.all(`SELECT dim AS source, SUM(value) AS sessions FROM metrics WHERE site_id = ? AND source = 'ga4_referral' AND date >= ? GROUP BY dim ORDER BY sessions DESC LIMIT 25`, site.id, since);
     return {
       series,

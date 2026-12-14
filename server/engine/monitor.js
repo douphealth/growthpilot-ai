@@ -7,6 +7,7 @@ import { loadIntegration } from '../integrations.js';
 import { CONNECTORS } from '../connectors/index.js';
 import { logger } from '../lib/log.js';
 import { syncSearchQueries } from './demand.js';
+import { ga4Coverage, ownTrackingTokens, recordGa4Coverage } from './attribution.js';
 
 const day = (offset) => new Date(Date.now() - offset * 86400_000).toISOString().slice(0, 10);
 
@@ -27,13 +28,18 @@ const hasHistory = (siteId, source) => Boolean(q.get('SELECT 1 FROM metrics WHER
  * Throws when the report has more rows than `maxRows`: a partial import would replace
  * complete data with a truncated window, so nothing is stored instead.
  */
-export async function ga4AllRows(g, integ, property, body, { pageSize = 10000, maxRows = 200000, signal } = {}) {
+export async function ga4AllRows(g, integ, property, body, { pageSize = 10000, maxRows = 200000, signal, onMetadata } = {}) {
   const rows = [];
   let total = null;
   for (let offset = 0; ; offset += pageSize) {
     const res = await g.ga4Report(integ, property, { ...body, limit: pageSize, offset }, signal);
+    signal?.throwIfAborted();
+    if (res.metadata?.subjectToThresholding || res.metadata?.dataLossFromOtherRow) throw new Error('GA4 report is incomplete (thresholding or aggregated rows); previous data retained');
+    onMetadata?.(res.metadata || {});
     total = res.rowCount ?? total;
+    if (total > maxRows || rows.length + (res.rows || []).length > maxRows) throw new Error('GA4 report exceeds the safe row limit; the previous data was kept');
     rows.push(...(res.rows || []));
+    if (total !== null && !res.rows?.length && rows.length < total) throw new Error('GA4 report ended before its declared row count');
     // Without a rowCount, only a short page proves the report is complete.
     if (!res.rows?.length || (total !== null ? rows.length >= total : res.rows.length < pageSize)) break;
     if (rows.length >= maxRows) throw new Error(`GA4 report has ${total} rows, more than the ${maxRows} one sync reads; the previous data was kept`);
@@ -59,6 +65,7 @@ export async function syncGsc(siteId, { signal } = {}) {
   // A cancelled or timed-out job must not write after it has given up its claim.
   signal?.throwIfAborted();
   tx(() => {
+    if (q.get('SELECT gsc_property FROM sites WHERE id = ?', siteId)?.gsc_property !== site.gsc_property) throw new Error('Search Console property changed during sync');
     for (const r of total.rows || []) {
       putMetric(siteId, 'gsc', 'clicks', r.keys[0], r.clicks);
       putMetric(siteId, 'gsc', 'impressions', r.keys[0], r.impressions);
@@ -82,21 +89,25 @@ export async function syncGa4(siteId, { signal } = {}) {
   if (!integ?.config?.refreshToken) return { skipped: 'google not connected' };
   if (!site.ga4_property) return { skipped: 'no GA4 property selected for this site' };
   const g = CONNECTORS.google;
-  const days = hasHistory(siteId, 'ga4') ? 30 : BACKFILL_DAYS;
-  const dateRanges = [{ startDate: `${days}daysAgo`, endDate: 'yesterday' }];
+  const previous = ga4Coverage(siteId);
+  const days = Object.keys(previous.dates).length ? 30 : BACKFILL_DAYS;
+  const startDate = day(days), endDate = day(1), completeThrough = day(2);
+  const dateRanges = [{ startDate, endDate }];
+  const currencies = new Set();
+  const onMetadata = (m) => { if (m.currencyCode) currencies.add(m.currencyCode); };
   const metrics = [{ name: 'sessions' }, { name: 'keyEvents' }, { name: 'totalRevenue' }];
   // A GA4 property can be shared by several sites: count only this site's hostname.
   const host = { filter: { fieldName: 'hostName', inListFilter: { values: [site.domain, `www.${site.domain}`] } } };
   const filter = (...f) => ({ andGroup: { expressions: [host, ...f] } });
-  const totals = await ga4AllRows(g, integ, site.ga4_property, { dateRanges, dimensions: [{ name: 'date' }], metrics, dimensionFilter: host }, { signal });
+  const totals = await ga4AllRows(g, integ, site.ga4_property, { dateRanges, dimensions: [{ name: 'date' }], metrics, dimensionFilter: host }, { signal, onMetadata });
   const campaignAll = await ga4AllRows(g, integ, site.ga4_property, {
     dateRanges, metrics,
     dimensions: [{ name: 'date' }, { name: 'sessionSource' }, { name: 'sessionManualAdContent' }],
     dimensionFilter: filter({ filter: { fieldName: 'sessionCampaignName', stringFilter: { matchType: 'EXACT', value: 'growthpilot' } } }),
-  }, { signal });
-  // utm_content is opp<ID>; IDs are global, so only this site's opportunities are its results.
-  const ownOpps = new Set(q.all('SELECT id FROM opportunities WHERE site_id = ?', siteId).map((r) => `opp${r.id}`));
-  const campaign = { rows: campaignAll.filter((r) => ownOpps.has(r.dimensionValues[2]?.value)) };
+  }, { signal, onMetadata });
+  // Accept historic opportunity tags and new unique draft tags belonging to this site.
+  const ownTokens = ownTrackingTokens(siteId);
+  const campaign = { rows: campaignAll.filter((r) => ownTokens.has(r.dimensionValues[2]?.value)) };
   // Plain referrals, excluding sessions that came through GrowthPilot's own tagged links.
   const referral = { rows: await ga4AllRows(g, integ, site.ga4_property, {
     dateRanges, metrics: [{ name: 'sessions' }],
@@ -110,6 +121,9 @@ export async function syncGa4(siteId, { signal } = {}) {
   const ymd = (s) => `${s.slice(0, 4)}-${s.slice(4, 6)}-${s.slice(6, 8)}`;
   const val = (r, i) => Number(r.metricValues[i]?.value || 0);
   tx(() => {
+    if (q.get('SELECT ga4_property FROM sites WHERE id = ?', siteId)?.ga4_property !== site.ga4_property) throw new Error('GA4 property changed during sync');
+    // Replace the same explicit window for all reports. Missing rows are zero only within successful coverage.
+    q.run(`DELETE FROM metrics WHERE site_id = ? AND source IN ('ga4','ga4_utm','ga4_referral') AND date >= ? AND date <= ?`, siteId, startDate, endDate);
     for (const r of totals) {
       const d = ymd(r.dimensionValues[0].value);
       putMetric(siteId, 'ga4', 'sessions', d, val(r, 0));
@@ -117,7 +131,6 @@ export async function syncGa4(siteId, { signal } = {}) {
       putMetric(siteId, 'ga4', 'revenue', d, val(r, 2));
     }
     // Clear the attributed window first so re-syncs replace rather than double-count.
-    q.run(`DELETE FROM metrics WHERE site_id = ? AND source = 'ga4_utm' AND date >= ?`, siteId, day(days + 1));
     for (const r of campaign.rows || []) {
       const d = ymd(r.dimensionValues[0].value);
       const dim = `${r.dimensionValues[1].value}|${r.dimensionValues[2].value}`;
@@ -125,10 +138,10 @@ export async function syncGa4(siteId, { signal } = {}) {
       putMetric(siteId, 'ga4_utm', 'key_events', d, val(r, 1), dim);
       putMetric(siteId, 'ga4_utm', 'revenue', d, val(r, 2), dim);
     }
-    q.run(`DELETE FROM metrics WHERE site_id = ? AND source = 'ga4_referral' AND date >= ?`, siteId, day(days + 1));
     for (const r of referral.rows || []) {
       putMetric(siteId, 'ga4_referral', 'sessions', ymd(r.dimensionValues[0].value), val(r, 0), r.dimensionValues[1].value);
     }
+    recordGa4Coverage(siteId, site.ga4_property, startDate, completeThrough, currencies.size === 1 ? [...currencies][0] : null);
   });
   const foreign = campaignAll.length - campaign.rows.length;
   logger('monitor', { siteId }).info(`GA4 synced: ${totals.length} days, ${campaign.rows.length} attributed rows${foreign ? `, ${foreign} rows of other sites' posts ignored` : ''}`);

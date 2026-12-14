@@ -7,6 +7,8 @@ export const DEFAULT_SETTINGS = {
     provider: 'anthropic',
     model: 'claude-opus-5-5',
     effort: 'medium',
+    analysis_model: '',
+    content_model: '',
     // USD per million tokens, used to meter spend against the daily budget.
     pricing: {
       'claude-opus-5-5': { input: 4, output: 20 },
@@ -43,6 +45,9 @@ export const DEFAULT_SETTINGS = {
     min_score: 55,
     max_actions_per_cycle: 3,
     max_manual_tasks_per_cycle: 5,
+    max_pending_approvals_workspace: 15,
+    max_pending_manual_workspace: 25,
+    max_pending_execution_workspace: 20,
     pause_after_empty_cycles: 4,
     pause_after_consecutive_failures: 5,
     reanalyze_after_days: 14,
@@ -115,6 +120,9 @@ export function updateSettings(patch) {
     if (!(p && p.input >= 0 && p.output >= 0 && (p.per_request ?? 0) >= 0)) throw new Error(`llm.pricing.${model} needs non-negative input and output prices (USD per million tokens)`);
   }
   if (!(next.budgets.max_actions_per_day >= 0)) throw new Error('budgets.max_actions_per_day must be >= 0');
+  for (const k of ['max_pending_approvals_workspace', 'max_pending_manual_workspace', 'max_pending_execution_workspace']) {
+    if (!Number.isSafeInteger(next.autopilot[k]) || next.autopilot[k] < 0 || next.autopilot[k] > 1000) throw new Error('autopilot.' + k + ' must be an integer from 0 to 1000');
+  }
   for (const [k, v] of Object.entries(next.rate_limits || {})) {
     if (!(v.per_hour >= 0 && v.per_day >= 0)) throw new Error(`rate_limits.${k} must have non-negative per_hour/per_day`);
   }
@@ -128,6 +136,10 @@ export function updateSettings(patch) {
     throw new Error('siblings needs a GitHub owner, branch and repository names (letters, digits, "-", "_", ".")');
   }
   if (!['low', 'medium', 'high', 'xhigh', 'max'].includes(next.llm.effort)) throw new Error('llm.effort is invalid');
+  for(const key of ['analysis_model','content_model']) {
+    const v=next.llm[key];
+    if(typeof v!=='string'||(v && (!Object.hasOwn(next.llm.pricing,v)||v.length>150))) throw new Error('llm.'+key+' must be empty or a priced model');
+  }
   const ts = now();
   for (const key of Object.keys(patch)) {
     if (!(key in DEFAULT_SETTINGS)) throw new Error(`Unknown setting: ${key}`);

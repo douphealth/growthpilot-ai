@@ -14,6 +14,9 @@ import { BudgetExceededError, LlmUnavailableError } from '../llm/index.js';
 import { NeedsWriterError } from './drafts.js';
 import { rulesHold } from './policy.js';
 import { MATURITY_DAYS } from './value.js';
+import { workspaceCapacity, cycleDelay, AdmissionError } from './allocator.js';
+import { TargetNotReadyError } from './readiness.js';
+import { refreshAssetRegistry } from './assets.js';
 
 const today = () => new Date().toISOString().slice(0, 10);
 
@@ -41,8 +44,10 @@ export function scheduleMonitors(siteId) {
     state.last_monitor_date = today();
   }
   const lastVis = q.get('SELECT MAX(created_at) AS t FROM visibility_runs WHERE site_id = ?', siteId).t;
-  if (!lastVis || daysSince(lastVis) >= s.autopilot.visibility_every_days) {
+  const lastAttempt = state.last_visibility_scheduled_at;
+  if ((!lastVis || daysSince(lastVis) >= s.autopilot.visibility_every_days) && (!lastAttempt || daysSince(lastAttempt) >= 1)) {
     jobs.push(enqueue('visibility_run', { siteId }, { dedupeKey: `visibility:${siteId}`, siteId, maxAttempts: 2 }));
+    state.last_visibility_scheduled_at = now();
   }
   saveState(siteId, state);
   return jobs.length;
@@ -137,12 +142,28 @@ export async function runCycle(siteId, { signal } = {}) {
   const s = getSettings().autopilot;
   const state = siteState(site);
   log.info('Autopilot cycle started');
+  // Keep measurement alive even when every preparation lane is blocked. Do not spend AI or
+  // discovery capacity just to make a bigger backlog. Retry automatically on a bounded cadence.
+  const initialCapacity = workspaceCapacity().remaining;
+  if (Object.values(initialCapacity).every(n => n === 0)) {
+    scheduleMonitors(siteId);
+    const current = q.get('SELECT autopilot, autopilot_state FROM sites WHERE id = ?', siteId);
+    if (!current?.autopilot) return { skipped: 'autopilot stopped' };
+    const stored = parseJson(current.autopilot_state, {});
+    stored.idle_cycles = (stored.idle_cycles || 0) + 1;
+    stored.interval_hours = cycleDelay(s, { blocked: true, idleCycles: stored.idle_cycles });
+    stored.last_summary = { at: now(), actions_created: 0, blocked_reason: 'Workspace backlog full', capacity: initialCapacity };
+    saveState(siteId, stored, { next_cycle_at: new Date(Date.now() + stored.interval_hours * 3600000).toISOString(), last_cycle_at: now() });
+    emit('site', { id: siteId });
+    return stored.last_summary;
+  }
 
   let analysis = latestAnalysis(siteId);
   if (!analysis || daysSince(analysis.created_at) > s.reanalyze_after_days) {
     await analyzeSite(siteId, { signal });
     analysis = latestAnalysis(siteId);
   }
+  refreshAssetRegistry(siteId);
   const disc = await discover(siteId, { signal });
   scoreSite(siteId);
 
@@ -153,18 +174,19 @@ export async function runCycle(siteId, { signal } = {}) {
   // The lane is the mode the action will really get: a connected integration whose channel is
   // set to manual publishing produces a manual task, not an automated action.
   const approval = getSettings().approval;
-  const laneOf = (o) => {
+  const modeOf = (o) => {
     const conn = EXECUTABLE[`${o.channel}:${o.kind}`];
-    return conn && (approval[conn] || 'approval') !== 'manual' && loadIntegration(conn) ? 'exec' : 'manual';
+    return conn && loadIntegration(conn) ? approval[conn] || 'approval' : 'manual';
   };
+  const laneOf = (o) => modeOf(o) === 'manual' ? 'manual' : 'exec';
   const lanes = { exec: [], manual: [] };
   for (const o of candidates) lanes[laneOf(o)].push(o);
   // Quota per lane: the per-cycle maximum, never more than the room left under the caps on
   // work waiting for a person. Skipped candidates (cooldown, blocked draft, needs a writer,
   // duplicate target) are backfilled from the next best in the same lane.
   const quota = {
-    exec: Math.max(0, Math.min(s.max_actions_per_cycle, MAX_PENDING_APPROVALS - pendingApprovals)),
-    manual: Math.max(0, Math.min(s.max_manual_tasks_per_cycle, MAX_PENDING_MANUAL - pendingManual)),
+    exec: Math.max(0, Math.min(s.max_actions_per_cycle, Math.max(0,Math.min(MAX_PENDING_APPROVALS - pendingApprovals, initialCapacity.pending_approval)) + initialCapacity.approved)),
+    manual: Math.max(0, Math.min(s.max_manual_tasks_per_cycle, MAX_PENDING_MANUAL - pendingManual, initialCapacity.manual_todo)),
   };
   // Bounded: at most this many drafts are attempted per cycle, however many are skipped.
   const maxTries = 3 * (quota.exec + quota.manual) + 3;
@@ -172,25 +194,41 @@ export async function runCycle(siteId, { signal } = {}) {
   let generationStopped = null;
   let awaitingWriter = 0;
   const stillOn = () => q.get('SELECT autopilot FROM sites WHERE id = ?', siteId)?.autopilot === 1;
-  const skipped = { cooldown: 0, blocked: 0, duplicate_target: 0, failed: 0 };
+  const skipped = { cooldown: 0, blocked: 0, duplicate_target: 0, failed: 0, readiness: 0, capacity: 0 };
+  const blockedReasons = new Set();
   const tally = await fillLanes(lanes, quota, {
     maxTries,
     // Stopped, killed, or Autopilot turned off (or the site deleted) while the cycle ran.
     stop: () => signal?.aborted || isKilled() || !stillOn(),
     tryOne: async (o) => {
       try {
+        const mode = modeOf(o);
+        const status = mode === 'manual' ? 'manual_todo' : mode === 'auto' ? 'approved' : 'pending_approval';
+        const room = workspaceCapacity().remaining;
+        if (room[status] <= 0 || (status === 'pending_approval' && q.get("SELECT COUNT(*) AS n FROM actions WHERE site_id=? AND status='pending_approval'", siteId).n >= MAX_PENDING_APPROVALS)) {
+          skipped.capacity++;
+          blockedReasons.add('Waiting for ' + status + ' capacity');
+          return 'free';
+        }
         const contentId = await generateContent(o.id, { signal, createdBy: 'autopilot' });
+        signal?.throwIfAborted();
+        if (!stillOn() || isKilled()) return 'stop';
         if (q.get('SELECT status FROM contents WHERE id = ?', contentId).status === 'blocked') {
           skipped.blocked++;
           return 'skipped';
         }
-        createAction(contentId, { createdBy: 'autopilot', cooldownDays });
+        createAction(contentId, { createdBy: 'autopilot', cooldownDays, autopilotLimits: { approvals: MAX_PENDING_APPROVALS, manual: MAX_PENDING_MANUAL } });
         return 'created';
       } catch (err) {
         if (err instanceof NeedsWriterError) {
           // Not a failure and no work done: this format needs a person or an AI provider.
           awaitingWriter++;
           return 'free';
+        }
+        if (err instanceof AdmissionError || err instanceof TargetNotReadyError) {
+          skipped[err instanceof AdmissionError ? 'capacity' : 'readiness']++;
+          blockedReasons.add(err.message);
+          return err instanceof AdmissionError ? 'free' : 'skipped';
         }
         if (err instanceof CooldownError) {
           skipped.cooldown++;
@@ -212,6 +250,8 @@ export async function runCycle(siteId, { signal } = {}) {
   const created = tally.created;
   skipped.duplicate_target = tally.duplicate_target;
 
+  signal?.throwIfAborted();
+  if (!stillOn() || isKilled()) return { skipped: 'autopilot stopped', actions_created: created };
   scheduleMonitors(siteId);
   optimizeSite(siteId);
 
@@ -220,10 +260,12 @@ export async function runCycle(siteId, { signal } = {}) {
   state.empty_cycles = qualified === 0 && disc.inserted === 0 ? (state.empty_cycles || 0) + 1 : 0;
   const recent = q.all(`SELECT status FROM actions WHERE site_id = ? AND created_by = 'autopilot' AND status IN ('published', 'verified', 'failed', 'submitted') ORDER BY updated_at DESC LIMIT ?`, siteId, s.pause_after_consecutive_failures);
   const failingStreak = recent.length >= s.pause_after_consecutive_failures && recent.every((r) => r.status === 'failed');
-  const intervalH = Math.min(s.max_interval_hours, s.base_interval_hours * 2 ** Math.min(state.empty_cycles, 3));
+  state.idle_cycles = created === 0 ? (state.idle_cycles || 0) + 1 : 0;
+  const blocked = Boolean(generationStopped || awaitingWriter || skipped.capacity || skipped.readiness || (qualified > 0 && maxTries === 3));
+  const intervalH = cycleDelay(s, { created, blocked, idleCycles: state.idle_cycles, emptyCycles: state.empty_cycles });
   state.cycles = (state.cycles || 0) + 1;
   state.interval_hours = intervalH;
-  state.last_summary = { at: now(), new_opportunities: disc.inserted, qualified, actions_created: created, generation_stopped: generationStopped, awaiting_writer: awaitingWriter, skipped, sources: disc.report };
+  state.last_summary = { at: now(), new_opportunities: disc.inserted, qualified, actions_created: created, generation_stopped: generationStopped, awaiting_writer: awaitingWriter, blocked_reasons: [...blockedReasons].slice(0, 10), idle_cycles: state.idle_cycles, skipped, sources: disc.report };
   // Re-read: the user may have switched Autopilot off while this cycle ran. A cycle may
   // pause Autopilot, but it must never switch it back on.
   const current = q.get('SELECT autopilot, autopilot_state FROM sites WHERE id = ?', siteId);
@@ -231,7 +273,7 @@ export async function runCycle(siteId, { signal } = {}) {
   // Merge into what is stored now, not the copy read at the start: scheduleMonitors (and the
   // user) may have written fields during the cycle, and the stale copy would erase them.
   const stored = parseJson(current.autopilot_state, {});
-  for (const k of ['last_monitor_date']) if (stored[k] !== undefined) state[k] = stored[k];
+  for (const k of ['last_monitor_date', 'last_visibility_scheduled_at']) if (stored[k] !== undefined) state[k] = stored[k];
   let autopilot = 1;
   if (current.autopilot !== 1) {
     autopilot = 0;
@@ -260,6 +302,7 @@ export function setAutopilot(siteId, on) {
   const state = siteState(site);
   if (on) {
     state.empty_cycles = 0;
+    state.idle_cycles = 0;
     state.paused_reason = null;
   }
   // Turning it on queues the first cycle now: queuing wakes the Cloudflare alarm, whereas a

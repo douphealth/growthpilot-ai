@@ -6,6 +6,7 @@ import { loadIntegration } from '../integrations.js';
 import { CONNECTORS } from '../connectors/index.js';
 import { logger } from '../lib/log.js';
 import { cachedJson, dayStart } from '../lib/cache.js';
+import { refreshAssetRegistry } from './assets.js';
 
 /**
  * Search demand from Search Console. Queries where the site already ranks on page one or two
@@ -52,6 +53,7 @@ export async function syncSearchQueries(siteId, integ, gscProperty, { signal } =
   if (rows.length >= 25000) logger('demand', { siteId }).warn('Search Console has more than 25,000 query/page rows; the 25,000 with most clicks were kept');
   const ts = now();
   tx(() => {
+    if (q.get('SELECT gsc_property FROM sites WHERE id = ?', siteId)?.gsc_property !== gscProperty) throw new Error('Search Console property changed during sync');
     q.run('DELETE FROM search_queries WHERE site_id = ?', siteId);
     for (const r of rows) {
       q.run(
@@ -60,6 +62,7 @@ export async function syncSearchQueries(siteId, integ, gscProperty, { signal } =
       );
     }
   });
+  refreshAssetRegistry(siteId);
   return rows.length;
 }
 

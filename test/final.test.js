@@ -33,6 +33,7 @@ const { saveIntegration } = await import('../server/integrations.js');
 const { updateSettings } = await import('../server/settings.js');
 const { fillLanes, runCycle, setAutopilot } = await import('../server/engine/autopilot.js');
 const { optimizeSite } = await import('../server/engine/optimize.js');
+const { attributedOutcomes, recordGa4Coverage, predictionCalibration } = await import('../server/engine/attribution.js');
 const { ga4Status, loadValueModel, expectedValue, priorityOf } = await import('../server/engine/value.js');
 const { scoreSite } = await import('../server/engine/score.js');
 const { createAction, executeAction } = await import('../server/engine/actions.js');
@@ -108,6 +109,7 @@ test('an Autopilot cycle keeps the monitor date scheduleMonitors wrote during th
 test('learning credits outcomes once, to the published action, over the forecast horizon', () => {
   const s = site({ ga4_property: 'properties/1' });
   for (let d = 1; d <= 40; d++) q.run(`INSERT INTO metrics (site_id, source, metric, date, value, dim, collected_at) VALUES (?, 'ga4', 'sessions', ?, 100, '', ?)`, s, ymd(d), iso());
+  recordGa4Coverage(s, 'properties/1', ymd(40), ymd(1), 'USD');
   const pubs = [];
   for (let i = 0; i < 3; i++) {
     const o = opp(s, { channel: 'devto', kind: 'publish' });
@@ -125,7 +127,8 @@ test('learning credits outcomes once, to the published action, over the forecast
   assert.ok(!JSON.stringify(insights).includes('never-published'), 'an unpublished draft gets no credit');
   const pred = insights.find((x) => x.type === 'prediction');
   assert.deepEqual(pred.evidence, { predicted: 15, measured: 12, posts: 3 }, 'measured over the same 14 days the forecast covers');
-  assert.equal(q.get(`SELECT sessions FROM channel_stats WHERE site_id = ? AND channel = 'devto'`, s).sessions, 312);
+  assert.equal(q.get(`SELECT sessions FROM channel_stats WHERE site_id = ? AND channel = 'devto'`, s).sessions, 12, 'only the 14-day horizon trains the value model');
+  assert.equal(attributedOutcomes(s, { since: ymd(40) }).totals.sessions, 312, 'reporting still includes later attributed traffic');
   assert.equal(q.get(`SELECT COUNT(*) AS n FROM channel_stats WHERE site_id = ? AND channel = 'mastodon'`, s).n, 0, 'unmatched tagged visits are not channel credit');
 });
 
@@ -239,4 +242,48 @@ test('a machine-written draft that ignores the promoted page\'s topic is blocked
   assert.equal(off.passed, false);
   const on = checkQuality({ title: 'Profiling widget latency', body: 'How we profile widget latency in the browser and find slow calls.' }, spec, ctx);
   assert.equal(on.checks.find((c) => c.id === 'on_topic').ok, true);
+});
+
+
+test('shared attribution rejects wrong-source and ambiguous legacy tags, and excludes incomplete cohorts', () => {
+  const s = site({ ga4_property: 'properties/77' });
+  recordGa4Coverage(s, 'properties/77', ymd(35), ymd(2), 'EUR');
+  const o = opp(s, { channel: 'mastodon', kind: 'social' });
+  const a = action(s, o, content(s,o), { channel: 'mastodon', at: iso(30), predicted: { sessions: 10 } });
+  const b = action(s, o, content(s,o), { channel: 'mastodon', at: iso(20), predicted: { sessions: 6 } });
+  const tokenA = 'gp' + 'a'.repeat(32), tokenB = 'gp' + 'b'.repeat(32);
+  q.run('UPDATE actions SET target_url = ? WHERE id = ?', 'https://widget.test/?utm_campaign=growthpilot&utm_source=mastodon&utm_content=' + tokenA, a);
+  q.run('UPDATE actions SET target_url = ? WHERE id = ?', 'https://widget.test/?utm_campaign=growthpilot&utm_source=mastodon&utm_content=' + tokenB, b);
+  const tagged = (source, token, age, v) => q.run("INSERT INTO metrics (site_id,source,metric,date,value,dim,collected_at) VALUES (?, 'ga4_utm', 'sessions', ?, ?, ?, ?)", s, ymd(age), v, source+'|'+token, iso());
+  tagged('mastodon',tokenA,29,8);
+  tagged('mastodon',tokenB,19,4);
+  tagged('bluesky',tokenA,28,90);
+  tagged('mastodon',tokenB,25,90);
+  const legacy = opp(s, { channel: 'devto', kind: 'publish' });
+  action(s,legacy,content(s,legacy),{channel:'devto',at:iso(30)});
+  action(s,legacy,content(s,legacy),{channel:'devto',at:iso(29)});
+  utm(s,'devto',legacy,25,100);
+  const m = attributedOutcomes(s,{since:ymd(35)});
+  assert.equal(m.totals.sessions,12);
+  assert.equal(m.unmatched_sessions,280);
+  assert.equal(m.totals.currency,'EUR');
+  assert.deepEqual(predictionCalibration(m),{predicted_sessions:16,measured_sessions:12,posts:2});
+  q.run("UPDATE sites SET ga4_property = 'properties/78' WHERE id = ?",s);
+  assert.equal(ga4Status(s).usable,false,'another property cannot inherit coverage');
+  assert.equal(attributedOutcomes(s,{since:ymd(35)}).dates.length,0);
+});
+
+test('Autopilot transactional creation refuses paused cycles, full quotas and concurrent probation probes', () => {
+  const s = site();
+  const o = opp(s,{channel:'directory',kind:'listing'});
+  const c = content(s,o,{channel:'directory'});
+  const opts = {createdBy:'autopilot',autopilotLimits:{approvals:10,manual:1}};
+  assert.throws(()=>createAction(c,opts),/Emergency stop/);
+  setAutopilot(s,true);
+  q.run("INSERT INTO channel_stats (site_id,channel,probation,updated_at) VALUES (?, 'directory',1,?)",s,iso());
+  createAction(c,opts);
+  const second = content(s,opp(s,{channel:'directory'}),{channel:'directory'});
+  assert.throws(()=>createAction(second,opts),/probation probe/);
+  q.run("UPDATE channel_stats SET probation=0 WHERE site_id=?",s);
+  assert.throws(()=>createAction(second,opts),/cap reached/);
 });

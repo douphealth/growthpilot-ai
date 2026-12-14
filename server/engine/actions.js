@@ -9,6 +9,9 @@ import { qualityOf } from './content.js';
 import { domainOf } from '../lib/text.js';
 import { indexnowDecision } from './siblings.js';
 import { pageChangedAt } from './analyze.js';
+import { MATURITY_DAYS } from './value.js';
+import { assertWorkspaceCapacity, AdmissionError } from './allocator.js';
+import { inspectTarget } from './readiness.js';
 import { bindingFor, bindingMismatch, rulesHold } from './policy.js';
 import { logger, emit } from '../lib/log.js';
 
@@ -101,7 +104,7 @@ export class CooldownError extends Error {
  *   targeted within that many days. Checked inside the same transaction that creates the
  *   action, so two concurrent cycles cannot both claim it.
  */
-export function createAction(contentId, { createdBy = 'user', cooldownDays = null } = {}) {
+export function createAction(contentId, { createdBy = 'user', cooldownDays = null, autopilotLimits = null } = {}) {
   const c = q.get('SELECT * FROM contents WHERE id = ?', contentId);
   if (!c) throw permanent('Content not found');
   if (['blocked', 'rejected'].includes(c.status)) throw permanent('Content must pass quality checks (edit it first) and not be rejected');
@@ -130,6 +133,16 @@ export function createAction(contentId, { createdBy = 'user', cooldownDays = nul
     ? sealApproval(null, payload, bindingOf(connector, integ, c, 'policy'))
     : { approved_payload: null, approved_hash: null, approved_binding: null, approved_at: null, target_url: payload.link };
   const id = tx(() => {
+    if (autopilotLimits) {
+      if (isKilled() || q.get('SELECT autopilot FROM sites WHERE id = ?', c.site_id)?.autopilot !== 1) throw new HaltedError();
+      if (hold) throw permanent(hold);
+      const channel = q.get('SELECT paused, probation FROM channel_stats WHERE site_id = ? AND channel = ?', c.site_id, o.channel);
+      if (channel?.paused) throw permanent('Channel is paused');
+      if (channel?.probation && q.get(`SELECT 1 FROM actions WHERE site_id = ? AND channel = ? AND created_at > ? AND status NOT IN ('cancelled','failed') LIMIT 1`, c.site_id, o.channel, new Date(Date.now() - MATURITY_DAYS * 86400_000).toISOString())) throw permanent('A probation probe is already in progress');
+      const cap = status === 'pending_approval' ? autopilotLimits.approvals : status === 'manual_todo' ? autopilotLimits.manual : null;
+      if (cap !== null && q.get('SELECT COUNT(*) AS n FROM actions WHERE site_id = ? AND status = ?', c.site_id, status).n >= cap) throw new AdmissionError('Autopilot waiting-work cap reached');
+      assertWorkspaceCapacity(status, settings);
+    }
     // Never two in-flight actions for one opportunity, whatever number of drafts it took, and
     // never a second post to a third-party destination (a thread, list or publication). Your
     // own accounts may be posted to again once the earlier post is live, within the cooldown.
@@ -377,6 +390,11 @@ async function runAction(actionId, { signal } = {}) {
   const chan = q.get('SELECT paused, manual_override FROM channel_stats WHERE site_id = ? AND channel = ?', a.site_id, a.channel);
   if (chan?.paused && chan.manual_override) return back('You paused this channel');
 
+  if (a.created_by === 'autopilot') {
+    const readiness = await inspectTarget(payload.link, { signal, fresh: true, indexing: a.connector === 'indexnow', siteId:a.site_id });
+    if (!readiness.allowed) return back('Target readiness: ' + readiness.reason);
+    signal?.throwIfAborted();
+  }
   if (a.connector === 'indexnow') {
     // When the page content actually changed (content fingerprints), not when GrowthPilot
     // first noticed the opportunity: a sibling's later send of the same version holds this one.
