@@ -65,6 +65,7 @@ export async function syncGsc(siteId, { signal } = {}) {
   // A cancelled or timed-out job must not write after it has given up its claim.
   signal?.throwIfAborted();
   tx(() => {
+    if (q.get('SELECT gsc_property FROM sites WHERE id = ?', siteId)?.gsc_property !== site.gsc_property) throw new Error('Search Console property changed during sync');
     for (const r of total.rows || []) {
       putMetric(siteId, 'gsc', 'clicks', r.keys[0], r.clicks);
       putMetric(siteId, 'gsc', 'impressions', r.keys[0], r.impressions);

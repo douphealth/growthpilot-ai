@@ -9,6 +9,7 @@ import { connectorCatalog, CONNECTORS } from '../connectors/index.js';
 import { listIntegrations, saveIntegration, deleteIntegration, loadIntegration, setIntegrationStatus, mergeSecret } from '../integrations.js';
 import { addSites, latestAnalysis } from '../engine/analyze.js';
 import { ensurePortfolio, portfolioBatch, portfolioMetrics } from '../engine/portfolio.js';
+import { workspaceCapacity } from '../engine/allocator.js';
 import { recheckContent, specFor, createManualContent } from '../engine/content.js';
 import { draftableWithoutAi } from '../engine/drafts.js';
 import { createAction, approveAction, rejectAction, completeManual, getAction } from '../engine/actions.js';
@@ -153,6 +154,7 @@ export function apiRouter() {
       mentions_30d: count(`SELECT COUNT(*) AS n FROM mentions WHERE kind != 'competitor' AND found_at > ?`, since30),
       llm: { spent_today: spentTodayUsd(), budget: s.budgets.llm_daily_usd },
       queue: queueStats(),
+      workspace_capacity: workspaceCapacity(s),
       integrations_ok: count(`SELECT COUNT(*) AS n FROM integrations WHERE status = 'ok'`),
       daily,
       recent: q.all(`SELECT * FROM logs WHERE level IN ('info', 'warn', 'error') ORDER BY id DESC LIMIT 25`).map((l) => ({ ...l, data: parseJson(l.data, null) })),

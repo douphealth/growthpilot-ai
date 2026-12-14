@@ -43,6 +43,9 @@ export const DEFAULT_SETTINGS = {
     min_score: 55,
     max_actions_per_cycle: 3,
     max_manual_tasks_per_cycle: 5,
+    max_pending_approvals_workspace: 15,
+    max_pending_manual_workspace: 25,
+    max_pending_execution_workspace: 20,
     pause_after_empty_cycles: 4,
     pause_after_consecutive_failures: 5,
     reanalyze_after_days: 14,
@@ -115,6 +118,9 @@ export function updateSettings(patch) {
     if (!(p && p.input >= 0 && p.output >= 0 && (p.per_request ?? 0) >= 0)) throw new Error(`llm.pricing.${model} needs non-negative input and output prices (USD per million tokens)`);
   }
   if (!(next.budgets.max_actions_per_day >= 0)) throw new Error('budgets.max_actions_per_day must be >= 0');
+  for (const k of ['max_pending_approvals_workspace', 'max_pending_manual_workspace', 'max_pending_execution_workspace']) {
+    if (!Number.isSafeInteger(next.autopilot[k]) || next.autopilot[k] < 0 || next.autopilot[k] > 1000) throw new Error('autopilot.' + k + ' must be an integer from 0 to 1000');
+  }
   for (const [k, v] of Object.entries(next.rate_limits || {})) {
     if (!(v.per_hour >= 0 && v.per_day >= 0)) throw new Error(`rate_limits.${k} must have non-negative per_hour/per_day`);
   }

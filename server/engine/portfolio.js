@@ -172,5 +172,6 @@ export function portfolioMetrics() {
   const ai=new Map(q.all(`SELECT site_id,SUM(samples) AS samples,SUM(cited) AS cited FROM visibility_runs
     WHERE created_at>=? AND samples>0 GROUP BY site_id`,new Date(Date.now()-30*86400000).toISOString()).map(r=>[r.site_id,r]));
   const links=new Map(q.all("SELECT site_id,COUNT(*) AS n FROM backlinks WHERE status='live' AND origin='action' GROUP BY site_id").map(r=>[r.site_id,r.n]));
-  return {from,through,sites:q.all('SELECT id,gsc_property FROM sites ORDER BY id').map(s=>({id:s.id,property:s.gsc_property,search:search.get(s.id)||null,ai:ai.get(s.id)||null,placed_links:links.get(s.id)||0}))};
+  const opportunities=new Map(q.all("SELECT site_id,MAX(COALESCE(priority,score)) AS best_priority,COUNT(*) AS n FROM opportunities WHERE status='new' GROUP BY site_id").map(r=>[r.site_id,r]));
+  return {from,through,sites:q.all('SELECT id,gsc_property FROM sites ORDER BY id').map(s=>({id:s.id,property:s.gsc_property,search:search.get(s.id)||null,ai:ai.get(s.id)||null,placed_links:links.get(s.id)||0,opportunities:opportunities.get(s.id)||null}))};
 }

@@ -10,6 +10,8 @@ import { domainOf } from '../lib/text.js';
 import { indexnowDecision } from './siblings.js';
 import { pageChangedAt } from './analyze.js';
 import { MATURITY_DAYS } from './value.js';
+import { assertWorkspaceCapacity, AdmissionError } from './allocator.js';
+import { inspectTarget } from './readiness.js';
 import { bindingFor, bindingMismatch, rulesHold } from './policy.js';
 import { logger, emit } from '../lib/log.js';
 
@@ -138,7 +140,8 @@ export function createAction(contentId, { createdBy = 'user', cooldownDays = nul
       if (channel?.paused) throw permanent('Channel is paused');
       if (channel?.probation && q.get(`SELECT 1 FROM actions WHERE site_id = ? AND channel = ? AND created_at > ? AND status NOT IN ('cancelled','failed') LIMIT 1`, c.site_id, o.channel, new Date(Date.now() - MATURITY_DAYS * 86400_000).toISOString())) throw permanent('A probation probe is already in progress');
       const cap = status === 'pending_approval' ? autopilotLimits.approvals : status === 'manual_todo' ? autopilotLimits.manual : null;
-      if (cap !== null && q.get('SELECT COUNT(*) AS n FROM actions WHERE site_id = ? AND status = ?', c.site_id, status).n >= cap) throw permanent('Autopilot waiting-work cap reached');
+      if (cap !== null && q.get('SELECT COUNT(*) AS n FROM actions WHERE site_id = ? AND status = ?', c.site_id, status).n >= cap) throw new AdmissionError('Autopilot waiting-work cap reached');
+      assertWorkspaceCapacity(status, settings);
     }
     // Never two in-flight actions for one opportunity, whatever number of drafts it took, and
     // never a second post to a third-party destination (a thread, list or publication). Your
@@ -387,6 +390,11 @@ async function runAction(actionId, { signal } = {}) {
   const chan = q.get('SELECT paused, manual_override FROM channel_stats WHERE site_id = ? AND channel = ?', a.site_id, a.channel);
   if (chan?.paused && chan.manual_override) return back('You paused this channel');
 
+  if (a.created_by === 'autopilot') {
+    const readiness = await inspectTarget(payload.link, { signal, fresh: true, indexing: a.connector === 'indexnow' });
+    if (!readiness.allowed) return back('Target readiness: ' + readiness.reason);
+    signal?.throwIfAborted();
+  }
   if (a.connector === 'indexnow') {
     // When the page content actually changed (content fingerprints), not when GrowthPilot
     // first noticed the opportunity: a sibling's later send of the same version holds this one.

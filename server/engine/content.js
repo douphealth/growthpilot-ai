@@ -6,6 +6,7 @@ import { utmUrl, domainOf, truncate } from '../lib/text.js';
 import { latestAnalysis } from './analyze.js';
 import { checkQuality, qualityContext } from './quality.js';
 import { pageFacts, templateDraft, NeedsWriterError } from './drafts.js';
+import { inspectTarget, TargetNotReadyError } from './readiness.js';
 import { logger } from '../lib/log.js';
 
 /** Platform specifications: format, limits, link and disclosure policy, writing guidance. */
@@ -175,6 +176,12 @@ export async function generateContent(opportunityId, { signal, createdBy = 'user
   const target = targetPageFor(site, o);
   const link = linkFor(site, o, spec, target);
   const ts = now();
+  let checkedPage = analysis.page;
+  if (createdBy === 'autopilot') {
+    const readiness = await inspectTarget(target, { signal, indexing: o.kind === 'indexing' });
+    if (!readiness.allowed) throw new TargetNotReadyError(readiness.reason);
+    checkedPage = readiness.page;
+  }
 
   if (spec.noGeneration) {
     const r = q.run('INSERT INTO contents (site_id, opportunity_id, channel, format, title, body, link_url, angle, quality, status, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
@@ -183,7 +190,7 @@ export async function generateContent(opportunityId, { signal, createdBy = 'user
     return Number(r.lastInsertRowid);
   }
   // Every draft is checked against the exact page it links to, not the site's home page.
-  const facts = await pageFacts(target, analysis.page, { signal });
+  const facts = await pageFacts(target, checkedPage, { signal });
   signal?.throwIfAborted();
   const qctx = qualityContext(o.site_id, null, { source: facts, strict: true });
 

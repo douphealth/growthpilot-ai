@@ -10,7 +10,7 @@ export async function fetchPage(url, { signal } = {}) {
     maxBytes: 4_000_000,
     headers: { accept: 'text/html,application/xhtml+xml;q=0.9,*/*;q=0.5' },
   });
-  return { url: res.url, status: res.status, html: res.text, contentType: res.headers.get('content-type') || '' };
+  return { url: res.url, status: res.status, html: res.text, contentType: res.headers.get('content-type') || '', robotsHeader: res.headers.get('x-robots-tag') || '' };
 }
 
 const clean = (s) => String(s || '').replace(/\s+/g, ' ').trim();
@@ -19,6 +19,7 @@ const clean = (s) => String(s || '').replace(/\s+/g, ' ').trim();
 export function extractPage(html, url) {
   const $ = cheerio.load(html);
   const meta = (sel) => clean($(sel).attr('content'));
+  const robots = $('meta[name]').toArray().filter(el => /^(robots|googlebot|bingbot)$/i.test($(el).attr('name') || '')).map(el => clean($(el).attr('content'))).join(', ');
   const jsonLd = [];
   $('script[type="application/ld+json"]').each((_, el) => {
     try {
@@ -70,6 +71,7 @@ export function extractPage(html, url) {
     ogType: meta('meta[property="og:type"]'),
     ogImage: meta('meta[property="og:image"]'),
     canonical: clean($('link[rel="canonical"]').attr('href')),
+    robots,
     lang: clean($('html').attr('lang')),
     h1: headings[0] || '',
     headings,

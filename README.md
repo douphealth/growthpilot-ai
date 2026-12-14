@@ -138,6 +138,12 @@ docker run -d -p 8787:8787 -v growthpilot-data:/data -e GP_PUBLIC_URL=https://gr
 
 Mount a volume at `/data`, or the database is lost when the container is replaced. Set `GP_PUBLIC_URL` to the HTTPS address. Set `GP_MASTER_KEY` to a key you keep somewhere else; you can generate one with `node -e "console.log(require('crypto').randomBytes(32).toString('base64'))"`. Run only one instance, because the worker and SQLite assume a single process.
 
+## Portfolio admission and target readiness
+
+Autopilot now observes configurable workspace-wide backlog limits (defaults: 15 pending approvals, 25 manual tasks, 20 approved/running executions). Existing and operator-created work counts toward limits but is never cancelled by these controls. Preparation rechecks capacity inside the action transaction. Blocked cycles back off and continue measurement; connected sites are monitored even before their first promotion. Scheduled work uses normalized opportunity priority with aging, not cross-currency revenue claims.
+
+Autopilot checks the actual promoted URL before drafting and again before unattended execution. Non-HTML responses, failed fetches, redirected targets and external canonicals are held. IndexNow additionally holds noindex and alternate-canonical URLs; a legitimate noindex referral asset is not automatically prohibited. These checks do not prove Google indexation or robots.txt access. The dashboard exposes workspace capacity and ranks sites by best open opportunity score, not opportunity count. AI citation sample counts are descriptive, not comparable consumer-search rankings.
+
 ## Operations
 
 - **Operations → Jobs**: the queue, with retries (exponential backoff) and dead-lettered jobs you can retry or cancel.
