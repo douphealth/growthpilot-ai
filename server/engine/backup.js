@@ -10,6 +10,7 @@ export const BACKUP_FORMAT = 'growthpilot-backup/1';
 const TABLES = [
   'admin', 'settings', 'sites', 'analyses', 'competitors', 'opportunities', 'contents', 'actions', 'backlinks', 'mentions',
   'metrics', 'search_queries', 'channel_stats', 'visibility_prompts', 'visibility_runs', 'llm_usage', 'integrations', 'jobs',
+  'url_assets', 'asset_missions', 'inspection_quota', 'action_attempts',
 ];
 const META_KEYS_EXCLUDED = new Set(['master_key', 'scheduler_heartbeat', 'schema_version']);
 

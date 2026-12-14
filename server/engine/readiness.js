@@ -2,6 +2,7 @@ import { q, now } from '../db.js';
 import { fetchPage, extractPage } from '../lib/page.js';
 import { canonicalUrl, domainOf } from '../lib/text.js';
 import { sha256 } from '../lib/crypto.js';
+import { recordTargetEvidence } from './assets.js';
 
 export class TargetNotReadyError extends Error {
   constructor(reason) { super(reason); this.name = 'TargetNotReadyError'; this.permanent = true; }
@@ -22,17 +23,19 @@ export function classifyTarget(requested, evidence, indexing = false) {
 }
 // This is an HTTP/HTML readiness check, NOT a Google indexation result. Cache public page
 // evidence briefly and recheck before unattended execution. Failures never become success.
-export async function inspectTarget(url, { signal, fresh = false, indexing = false } = {}) {
+export async function inspectTarget(url, { signal, fresh = false, indexing = false, siteId = null } = {}) {
   signal?.throwIfAborted();
   const key = sha256('target-readiness:' + url);
   const old = !fresh && q.get('SELECT body, fetched_at FROM http_cache WHERE key = ?', key);
   let e = null;
+  let checkedAt=old?.fetched_at||now();
   if (old && Date.now() - Date.parse(old.fetched_at) < 3600000) {
     try { e = JSON.parse(old.body); } catch { /* re-fetch corrupt cache */ }
   }
   if (!e) {
     try {
       const p = await fetchPage(url, { signal });
+      checkedAt=now();
       const ex = extractPage(p.html, p.url);
       e = { url: p.url, status: p.status, contentType: p.contentType, robotsHeader: p.robotsHeader,
         canonical: ex.canonical, robots: ex.robots,
@@ -41,8 +44,13 @@ export async function inspectTarget(url, { signal, fresh = false, indexing = fal
       q.run('INSERT INTO http_cache (key, body, fetched_at) VALUES (?, ?, ?) ON CONFLICT(key) DO UPDATE SET body=excluded.body, fetched_at=excluded.fetched_at', key, JSON.stringify(e), now());
     } catch (err) {
       signal?.throwIfAborted();
-      return { allowed: false, reason: 'Target fetch failed: ' + String(err.message || err).slice(0, 200), indexability: 'unknown' };
+      const failed={allowed:false,reason:'Target fetch failed: '+String(err.message||err).slice(0,200),indexability:'unknown'};
+      recordTargetEvidence(siteId,url,failed,now());
+      return failed;
     }
   }
-  return { ...classifyTarget(url, e, indexing), page: e.page, checked_url: e.url };
+  const referral=classifyTarget(url,e,false);
+  const result={...classifyTarget(url,e,indexing),indexability:referral.indexability||'unknown',referral_allowed:referral.allowed,page:e.page,checked_url:e.url};
+  recordTargetEvidence(siteId,url,result,checkedAt);
+  return result;
 }

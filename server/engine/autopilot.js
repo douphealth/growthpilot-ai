@@ -16,6 +16,7 @@ import { rulesHold } from './policy.js';
 import { MATURITY_DAYS } from './value.js';
 import { workspaceCapacity, cycleDelay, AdmissionError } from './allocator.js';
 import { TargetNotReadyError } from './readiness.js';
+import { refreshAssetRegistry } from './assets.js';
 
 const today = () => new Date().toISOString().slice(0, 10);
 
@@ -162,6 +163,7 @@ export async function runCycle(siteId, { signal } = {}) {
     await analyzeSite(siteId, { signal });
     analysis = latestAnalysis(siteId);
   }
+  refreshAssetRegistry(siteId);
   const disc = await discover(siteId, { signal });
   scoreSite(siteId);
 

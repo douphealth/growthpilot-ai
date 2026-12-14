@@ -144,6 +144,10 @@ Autopilot now observes configurable workspace-wide backlog limits (defaults: 15 
 
 Autopilot checks the actual promoted URL before drafting and again before unattended execution. Non-HTML responses, failed fetches, redirected targets and external canonicals are held. IndexNow additionally holds noindex and alternate-canonical URLs; a legitimate noindex referral asset is not automatically prohibited. These checks do not prove Google indexation or robots.txt access. The dashboard exposes workspace capacity and ranks sites by best open opportunity score, not opportunity count. AI citation sample counts are descriptive, not comparable consumer-search rankings.
 
+## URL intelligence and repair handoffs
+
+The URL intelligence tab registers submitted URLs, observed Search Console query/page assets and actual Autopilot targets. It preserves live HTTP checks separately from Google indexed-version evidence. Scan checks up to five stale assets; explicit Google checks use the existing read-only OAuth integration and a local limit of 20 attempts per property per UTC day. Routine inspection/recovery ownership remains with Index Engine; coordinate this manual budget with sibling usage. The Hermes request is a local READ_ONLY handoff, not an authenticated dispatch. A property change clears local incompatible analytics and learned measurements; export a backup first if historical data is needed. Snapshots now include the asset registry, repair missions, inspection quota and publication attempts.
+
 ## Operations
 
 - **Operations → Jobs**: the queue, with retries (exponential backoff) and dead-lettered jobs you can retry or cancel.

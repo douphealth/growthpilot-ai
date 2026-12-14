@@ -391,7 +391,7 @@ async function runAction(actionId, { signal } = {}) {
   if (chan?.paused && chan.manual_override) return back('You paused this channel');
 
   if (a.created_by === 'autopilot') {
-    const readiness = await inspectTarget(payload.link, { signal, fresh: true, indexing: a.connector === 'indexnow' });
+    const readiness = await inspectTarget(payload.link, { signal, fresh: true, indexing: a.connector === 'indexnow', siteId:a.site_id });
     if (!readiness.allowed) return back('Target readiness: ' + readiness.reason);
     signal?.throwIfAborted();
   }

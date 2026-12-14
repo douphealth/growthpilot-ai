@@ -5,6 +5,32 @@ import { SiteAvatar } from './Overview.jsx';
 import { ContentModal, ManualWriteModal, ScoreBreakdown, ActionItem, ValueCell } from '../components/work.jsx';
 import { LineChart, SERIES } from '../components/charts.jsx';
 
+function AssetsTab({site}){
+  const [offset,setOffset]=useState(0);
+  const {data,error,loading,reload}=useApi('/sites/'+site.id+'/assets?offset='+offset,{live:['job','site']});
+  const [busy,run]=useAction();
+  const [handoff,setHandoff]=useState(null);
+  const post=(path,body={})=>run(path,()=>api(path,{method:'POST',body}).then(reload),'Inspection queued');
+  const base='/sites/'+site.id+'/assets';
+  if(loading&&!data)return <PageSkeleton/>;
+  if(error)return <Card title="URL intelligence unavailable">{error.message}</Card>;
+  return <div className="space-y-5">
+    <Card title="URL intelligence" subtitle="Observed search demand and actual target-page evidence. Google indexed-version inspection is separate from live HTML readiness." actions={<Button loading={busy===base+'/scan'} onClick={()=>post(base+'/scan')}>Check 5 stale assets</Button>}>
+      <p className="mb-3 text-xs text-zinc-500">{fmt(data?.total||0)} known URLs. Query/page clicks and impressions are returned-row lower bounds, not complete page totals. Google inspection is explicit to respect Index Engine ownership.</p>
+      <div className="overflow-x-auto"><table className="w-full text-left text-sm"><thead><tr className="border-b border-line text-xs text-zinc-500"><th className="p-2">URL</th><th className="p-2">Impressions</th><th className="p-2">HTTP / canonical</th><th className="p-2">Google verdict</th><th className="p-2">Checks</th></tr></thead><tbody>
+      {(data?.assets||[]).map(a=><tr key={a.id} className="border-b border-line"><td className="max-w-xs break-all p-2"><a href={a.url} target="_blank" rel="noreferrer" className="text-accent">{a.url}</a></td><td className="p-2 tabular-nums">{a.query_impressions==null?'—':fmt(a.query_impressions)}</td><td className="p-2">{a.http_state||'Not checked'}<div className="text-xs text-zinc-500">{a.http_reason||a.indexability||''}</div><div className="text-xs text-zinc-500">{a.checked_at?timeAgo(a.checked_at):''}</div></td><td className="p-2">{a.google_verdict||'Not inspected'}<div className="text-xs text-zinc-500">{a.google_evidence?.coverageState||''}</div><div className="text-xs text-zinc-500">{a.google_checked_at?timeAgo(a.google_checked_at):''}</div></td><td className="p-2"><div className="flex flex-wrap gap-1"><Button size="sm" onClick={()=>post(base+'/'+a.id+'/inspect')}>Live</Button><Button size="sm" disabled={!site.gsc_property} onClick={()=>post(base+'/'+a.id+'/inspect',{google:true})}>Google</Button></div></td></tr>)}
+      </tbody></table></div>
+      {!data?.assets?.length&&<p className="p-3 text-sm text-zinc-500">Run a scan or sync Search Console to register assets.</p>}
+      <div className="mt-3 flex gap-2"><Button size="sm" disabled={offset===0} onClick={()=>setOffset(Math.max(0,offset-100))}>Previous</Button><Button size="sm" disabled={data?.next_offset==null} onClick={()=>setOffset(data.next_offset)}>Next</Button></div>
+    </Card>
+    <Card title="Repair handoffs" subtitle="Observed blockers routed to the responsible engine for review, not automatic WordPress edits." actions={<Button size="sm" loading={busy==='handoff'} onClick={()=>run('handoff',()=>api(base+'/handoff').then(setHandoff))}>Prepare Hermes request</Button>}>
+      {(data?.missions||[]).map(m=><div key={m.asset_id+':'+m.kind} className="border-b border-line py-2 text-sm"><div className="break-all font-medium">{m.url}</div><div className="text-xs text-zinc-500">{m.owner} · {m.reason}</div></div>)}
+      {!data?.missions?.length&&<p className="text-sm text-zinc-500">No open blockers recorded. Unchecked URLs are not proven healthy.</p>}
+      {handoff&&<><p className="mt-3 text-xs text-zinc-500">READ_ONLY request. Submit using your authenticated Hermes connection; no remote run has been started.</p><pre className="mt-2 overflow-auto whitespace-pre-wrap rounded bg-surface-2 p-3 text-xs">{JSON.stringify(handoff,null,2)}</pre></>}
+    </Card>
+  </div>;
+}
+
 // ------------------------------------------------------------------ overview / analysis
 function OverviewTab({ d, reload }) {
   const [busy, run] = useAction();
@@ -511,6 +537,7 @@ export default function SiteDetail({ id, tab }) {
     { id: 'content', label: 'Content' },
     { id: 'actions', label: 'Actions', count: (ac.pending_approval || 0) + (ac.manual_todo || 0) + (ac.needs_review || 0) || undefined },
     { id: 'performance', label: 'Performance' },
+    { id: 'assets', label: 'URL intelligence' },
     { id: 'visibility', label: 'AI visibility' },
     { id: 'links', label: 'Links & mentions' },
   ];
@@ -555,6 +582,7 @@ export default function SiteDetail({ id, tab }) {
       {tab === 'content' && <ContentTab site={s} />}
       {tab === 'actions' && <ActionsTab site={s} />}
       {tab === 'performance' && <PerformanceTab site={s} reload={reload} />}
+      {tab === 'assets' && <AssetsTab site={s} />}
       {tab === 'visibility' && <VisibilityTab site={s} />}
       {tab === 'links' && <LinksTab site={s} />}
       <Modal open={confirmDelete} onClose={() => setConfirmDelete(false)} title="Delete this site?" footer={<><Button onClick={() => setConfirmDelete(false)}>Cancel</Button><Button variant="danger" loading={busy === 'del'} onClick={() => run('del', () => api(`/sites/${s.id}`, { method: 'DELETE' }).then(() => go('/sites')), 'Site deleted')}>Delete permanently</Button></>}>

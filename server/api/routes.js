@@ -1,5 +1,5 @@
 import express from 'express';
-import { q, now, parseJson } from '../db.js';
+import { q, now, parseJson, tx } from '../db.js';
 import { config } from '../config.js';
 import { getSettings, updateSettings, isKilled } from '../settings.js';
 import { randomToken } from '../lib/crypto.js';
@@ -10,6 +10,7 @@ import { listIntegrations, saveIntegration, deleteIntegration, loadIntegration, 
 import { addSites, latestAnalysis } from '../engine/analyze.js';
 import { ensurePortfolio, portfolioBatch, portfolioMetrics } from '../engine/portfolio.js';
 import { workspaceCapacity } from '../engine/allocator.js';
+import { assetReport, assetFor, refreshAssetRegistry, hermesHandoff, resetPropertyEvidence, propertyContains } from '../engine/assets.js';
 import { recheckContent, specFor, createManualContent } from '../engine/content.js';
 import { draftableWithoutAi } from '../engine/drafts.js';
 import { createAction, approveAction, rejectAction, completeManual, getAction } from '../engine/actions.js';
@@ -202,6 +203,10 @@ export function apiRouter() {
   }));
 
   r.get('/sites/:id/siblings', h(async (req) => siblingReport(mustSite(id(req)).domain)));
+  r.get('/sites/:id/assets',h(req=>{const site=mustSite(id(req));const offset=Number(req.query.offset||0);if(!Number.isSafeInteger(offset)||offset<0)throw bad('Invalid offset');return assetReport(site.id,{offset});}));
+  r.post('/sites/:id/assets/scan',h(req=>{const site=mustSite(id(req));return enqueue('asset_scan',{siteId:site.id},{siteId:site.id,dedupeKey:'asset-scan:'+site.id,maxAttempts:2});}));
+  r.post('/sites/:id/assets/:assetId/inspect',h(req=>{const site=mustSite(id(req));const asset=assetFor(site.id,id(req,'assetId'));const google=req.body?.google===true;if(google&&!propertyContains(site.gsc_property,asset.url))throw bad('Select a Search Console property covering this URL');return enqueue('inspect_asset',{siteId:site.id,assetId:asset.id,google},{siteId:site.id,dedupeKey:'asset-inspect:'+asset.id+':'+google,maxAttempts:1});}));
+  r.get('/sites/:id/assets/handoff',h(req=>hermesHandoff(mustSite(id(req)).id)));
   r.get('/sites/:id/search-demand', h((req) => {
     const site = mustSite(id(req));
     const synced = q.get('SELECT COUNT(*) AS n, MAX(synced_at) AS at, MAX(end_date) AS end_date FROM search_queries WHERE site_id = ?', site.id);
@@ -215,7 +220,6 @@ export function apiRouter() {
   r.patch('/sites/:id', h((req) => {
     const site = mustSite(id(req));
     const b = req.body || {};
-    if ('autopilot' in b) setAutopilot(site.id, Boolean(b.autopilot));
     const fields = {};
     if ('name' in b) fields.name = String(b.name).slice(0, 200);
     if ('gsc_property' in b) fields.gsc_property = b.gsc_property || null;
@@ -230,8 +234,13 @@ export function apiRouter() {
     }
     if ('brand_terms' in b) fields.brand_terms = (Array.isArray(b.brand_terms) ? b.brand_terms : String(b.brand_terms).split(',')).map((x) => String(x).trim()).filter(Boolean).slice(0, 10);
     const keys = Object.keys(fields);
-    if (keys.length) q.run(`UPDATE sites SET ${keys.map((k) => `${k} = ?`).join(', ')}, updated_at = ? WHERE id = ?`, ...keys.map((k) => fields[k]), now(), site.id);
-    if ('value_per_key_event' in fields || 'brand_terms' in fields) scoreSite(site.id); // value unit or branded queries changed
+    tx(()=>{
+      if ('gsc_property' in fields && fields.gsc_property!==site.gsc_property) resetPropertyEvidence(site.id,'gsc');
+      if ('ga4_property' in fields && fields.ga4_property!==site.ga4_property) resetPropertyEvidence(site.id,'ga4');
+      if(keys.length)q.run(`UPDATE sites SET ${keys.map((k)=>k+' = ?').join(', ')}, updated_at = ? WHERE id = ?`,...keys.map(k=>fields[k]),now(),site.id);
+      if('autopilot' in b)setAutopilot(site.id,Boolean(b.autopilot));
+    });
+    if ('value_per_key_event' in fields || 'brand_terms' in fields || 'gsc_property' in fields || 'ga4_property' in fields) scoreSite(site.id); // value unit or branded queries changed
     return siteOut(q.get('SELECT * FROM sites WHERE id = ?', site.id));
   }));
 

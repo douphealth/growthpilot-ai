@@ -161,9 +161,16 @@ test('search demand: sync replaces the stored rows', async () => {
     return { rows: [{ keys: ['only query', 'https://pixel.test/a'], clicks: 1, impressions: 50, ctr: 0.02, position: 9 }] };
   };
   try {
+    q.run('UPDATE sites SET gsc_property=? WHERE id=?','sc-domain:pixel.test',siteId);
     assert.equal(await demand.syncSearchQueries(siteId, {}, 'sc-domain:pixel.test'), 1);
     assert.deepEqual(body.dimensions, ['query', 'page']);
     assert.deepEqual(q.all('SELECT query FROM search_queries WHERE site_id = ?', siteId).map((r) => r.query), ['only query']);
+    CONNECTORS.google.gscQuery = async () => {
+      q.run('UPDATE sites SET gsc_property=? WHERE id=?','sc-domain:other.test',siteId);
+      return { rows: [{ keys:['wrong property','https://pixel.test/wrong'], clicks:1, impressions:9 }] };
+    };
+    await assert.rejects(demand.syncSearchQueries(siteId, {}, 'sc-domain:pixel.test'),/property changed/);
+    assert.deepEqual(q.all('SELECT query FROM search_queries WHERE site_id=?',siteId).map(r=>r.query),['only query']);
   } finally {
     CONNECTORS.google.gscQuery = orig;
   }

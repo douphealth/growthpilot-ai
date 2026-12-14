@@ -14,6 +14,8 @@ import { runVisibility } from '../engine/visibility.js';
 import { optimizeSite } from '../engine/optimize.js';
 import { runCycle, scheduleMonitors } from '../engine/autopilot.js';
 import { duePriority } from '../engine/allocator.js';
+import { inspectGoogleAsset, assetFor, refreshAssetRegistry } from '../engine/assets.js';
+import { inspectTarget } from '../engine/readiness.js';
 import { BudgetExceededError } from '../llm/index.js';
 
 const log = logger('worker');
@@ -21,7 +23,20 @@ const log = logger('worker');
 export const MONITOR_STEPS = { mentions: scanMentions, backlinks: recheckBacklinks, gsc: syncGsc, ga4: syncGa4 };
 
 export const HANDLERS = {
-  analyze_site: ({ siteId }, ctx) => analyzeSite(siteId, ctx),
+  analyze_site: async ({ siteId }, ctx) => {const result=await analyzeSite(siteId,ctx);refreshAssetRegistry(siteId);return result;},
+  inspect_asset: async ({siteId,assetId,google},ctx)=>{
+    const asset=assetFor(siteId,assetId);
+    if(google)return inspectGoogleAsset(siteId,assetId,ctx);
+    const result=await inspectTarget(asset.url,{...ctx,siteId,fresh:true});
+    return {allowed:result.allowed,reason:result.reason,indexability:result.indexability};
+  },
+  asset_scan: async ({siteId},ctx)=>{
+    refreshAssetRegistry(siteId);
+    const rows=q.all('SELECT id,url FROM url_assets WHERE site_id=? AND (checked_at IS NULL OR checked_at<?) ORDER BY query_impressions DESC,id LIMIT 5',siteId,new Date(Date.now()-86400000).toISOString());
+    let checked=0,held=0;
+    for(const a of rows){ctx.signal?.throwIfAborted();const r=await inspectTarget(a.url,{...ctx,siteId,fresh:true});checked++;if(!r.allowed)held++;}
+    return {checked,held};
+  },
   portfolio_scan: async ({siteId},ctx) => {
     const site=q.get('SELECT * FROM sites WHERE id=?',siteId);
     if (!site) throw Object.assign(new Error('Site not found'),{permanent:true});
@@ -31,6 +46,7 @@ export const HANDLERS = {
     let search=null;
     if (site.gsc_property) { try {search=await syncGsc(siteId,ctx);} catch(err){if(ctx.signal?.aborted) throw err;search={error:err.message};} }
     if (ctx.signal?.aborted) throw ctx.signal.reason || new Error('Scan cancelled');
+    refreshAssetRegistry(siteId);
     const discovery=await discover(siteId,ctx); scoreSite(siteId); return {search,discovery};
   },
   discover: async ({ siteId, only }, ctx) => {

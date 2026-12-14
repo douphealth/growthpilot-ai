@@ -81,6 +81,9 @@ export const google = {
   async gscQuery(integ, siteUrl, body, signal) {
     return this.api(integ, `https://www.googleapis.com/webmasters/v3/sites/${encodeURIComponent(siteUrl)}/searchAnalytics/query`, { method: 'POST', json: body, signal });
   },
+  async inspectUrl(integ, property, url, signal) {
+    return this.api(integ, 'https://searchconsole.googleapis.com/v1/urlInspection/index:inspect', { method:'POST', json:{ inspectionUrl:url, siteUrl:property, languageCode:'en-US' }, signal, retries:0 });
+  },
   async ga4Report(integ, property, body, signal) {
     return this.api(integ, `https://analyticsdata.googleapis.com/v1beta/${property}:runReport`, { method: 'POST', json: body, signal });
   },

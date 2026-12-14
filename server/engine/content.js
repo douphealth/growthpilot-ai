@@ -178,7 +178,7 @@ export async function generateContent(opportunityId, { signal, createdBy = 'user
   const ts = now();
   let checkedPage = analysis.page;
   if (createdBy === 'autopilot') {
-    const readiness = await inspectTarget(target, { signal, indexing: o.kind === 'indexing' });
+    const readiness = await inspectTarget(target, { signal, indexing: o.kind === 'indexing', siteId:o.site_id });
     if (!readiness.allowed) throw new TargetNotReadyError(readiness.reason);
     checkedPage = readiness.page;
   }

@@ -6,6 +6,7 @@ import { loadIntegration } from '../integrations.js';
 import { CONNECTORS } from '../connectors/index.js';
 import { logger } from '../lib/log.js';
 import { cachedJson, dayStart } from '../lib/cache.js';
+import { refreshAssetRegistry } from './assets.js';
 
 /**
  * Search demand from Search Console. Queries where the site already ranks on page one or two
@@ -61,6 +62,7 @@ export async function syncSearchQueries(siteId, integ, gscProperty, { signal } =
       );
     }
   });
+  refreshAssetRegistry(siteId);
   return rows.length;
 }
 
