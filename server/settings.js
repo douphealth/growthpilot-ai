@@ -56,6 +56,10 @@ export const DEFAULT_SETTINGS = {
     repos: ['index-engine', 'aeo-optimization', 'backlink-command-center', 'amazon-optimization'],
     indexnow_owner: 'amazon-optimization',
   },
+  // Holdout test: a share of the site's pages (never the home page) is kept out of Autopilot
+  // so promotion's effect on their Search Console clicks can be measured against them.
+  // Active only for sites with a Search Console property; 0 turns it off.
+  experiments: { holdout_share: 0.1, window_days: 28, min_pages_per_arm: 8 },
   scoring: {
     weights: {
       relevance: 0.24,

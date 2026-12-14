@@ -7,6 +7,7 @@ import { loadIntegration } from '../integrations.js';
 import { CONNECTORS } from '../connectors/index.js';
 import { logger } from '../lib/log.js';
 import { syncSearchQueries } from './demand.js';
+import { storePageClicks } from './experiment.js';
 
 const day = (offset) => new Date(Date.now() - offset * 86400_000).toISOString().slice(0, 10);
 
@@ -70,9 +71,30 @@ export async function syncGsc(siteId, { signal } = {}) {
       putMetric(siteId, 'gsc', 'impressions', r.keys[0], r.impressions, 'page');
     }
   });
+  const pages = await syncPageClicks(siteId, g, integ, site.gsc_property, body, { signal });
   const queries = await syncSearchQueries(siteId, integ, site.gsc_property, { signal });
   logger('monitor', { siteId }).info(`Search Console synced: ${(total.rows || []).length} days, ${queries} query/page rows`);
-  return { days: (total.rows || []).length, queries, backfill: days === BACKFILL_DAYS };
+  return { days: (total.rows || []).length, queries, pages, backfill: days === BACKFILL_DAYS };
+}
+
+/**
+ * Daily clicks per page (for the holdout test), read page by page. A report larger than
+ * maxRows is not stored at all: a partial import would bias the comparison.
+ */
+export async function syncPageClicks(siteId, g, integ, property, body, { signal, pageSize = 25000, maxRows = 200000 } = {}) {
+  const rows = [];
+  for (let startRow = 0; ; startRow += pageSize) {
+    const res = await g.gscQuery(integ, property, { ...body, dimensions: ['date', 'page'], rowLimit: pageSize, startRow }, signal);
+    rows.push(...(res.rows || []));
+    if (!res.rows || res.rows.length < pageSize) break;
+    if (rows.length >= maxRows) {
+      logger('monitor', { siteId }).warn(`Search Console page report has more than ${maxRows} rows; page-level clicks not updated`);
+      return { skipped: 'too many rows' };
+    }
+  }
+  signal?.throwIfAborted();
+  tx(() => storePageClicks(siteId, rows));
+  return { rows: rows.length };
 }
 
 /** GA4: site totals, referral sources, and sessions/key events/revenue attributed to GrowthPilot UTM links. */

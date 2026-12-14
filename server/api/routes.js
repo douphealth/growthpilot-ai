@@ -21,6 +21,7 @@ import { loadValueModel, ga4Status } from '../engine/value.js';
 import { operationalStatus } from '../engine/health.js';
 import { exportSnapshot } from '../engine/backup.js';
 import { backupStatus } from '../engine/offsite.js';
+import { liftReport } from '../engine/experiment.js';
 import { adminExists, setupAdmin, setupTokenRequired, login, logout, isAuthenticated, requireAuth, changePassword } from './auth.js';
 
 const h = (fn) => async (req, res) => {
@@ -446,6 +447,7 @@ export function apiRouter() {
         ga4: g, outcomes,
         calibration: pred.exposure > 0 ? { predicted_sessions: Math.round(pred.predicted || 0), measured_sessions: Math.round(pred.measured || 0) } : null,
         ai_spend_usd: Math.round(spend * 100) / 100,
+        experiment: liftReport(site.id),
       };
     });
     const sum = (f) => sites.reduce((n, x) => n + (f(x) || 0), 0);

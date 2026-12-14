@@ -13,6 +13,7 @@ import { logger, emit } from '../lib/log.js';
 import { BudgetExceededError, LlmUnavailableError } from '../llm/index.js';
 import { NeedsWriterError } from './drafts.js';
 import { rulesHold } from './policy.js';
+import { cohortOf, targetPageOf } from './experiment.js';
 import { MATURITY_DAYS } from './value.js';
 
 const today = () => new Date().toISOString().slice(0, 10);
@@ -72,6 +73,7 @@ export function eligibleCandidates(siteId, s = getSettings().autopilot) {
   // Ineligible opportunities are excluded before the limit, so paused channels, cooling
   // targets and destinations with unknown or prohibitive rules cannot crowd out eligible work.
   const pausedList = [...paused];
+  const site = q.get('SELECT * FROM sites WHERE id = ?', siteId);
   const cooledList = [...cooled];
   // Destination rules are checked in code, so pages are read until 200 eligible ones are
   // found: a run of held destinations at the top can never starve the rest.
@@ -84,7 +86,8 @@ export function eligibleCandidates(siteId, s = getSettings().autopilot) {
        ORDER BY COALESCE(priority, score) DESC, score DESC, id DESC LIMIT 200 OFFSET ?`,
       siteId, s.min_score, JSON.stringify(pausedList), JSON.stringify(cooledList), offset,
     );
-    candidates.push(...page.filter((o) => !rulesHold(o)).slice(0, 200 - candidates.length));
+    // Pages in the holdout group are left alone so promotion's effect can be measured.
+    candidates.push(...page.filter((o) => !rulesHold(o) && cohortOf(site, targetPageOf(o, site)) !== 'holdout').slice(0, 200 - candidates.length));
     if (page.length < 200) break;
   }
   return { candidates, cooldownSince };

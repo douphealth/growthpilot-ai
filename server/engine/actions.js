@@ -11,6 +11,7 @@ import { indexnowDecision } from './siblings.js';
 import { pageChangedAt } from './analyze.js';
 import { bindingFor, bindingMismatch, rulesHold } from './policy.js';
 import { logger, emit } from '../lib/log.js';
+import { markTreated } from './experiment.js';
 
 /** Which opportunity types can be executed by which connector. Everything else is a manual task. */
 export const EXECUTABLE = {
@@ -564,6 +565,7 @@ export async function verifyAction(actionId, { signal } = {}) {
     if (chk.reachable && chk.found) {
       recordBacklink(a, a.external_url, chk.link);
       touch(actionId, { status: 'verified', result: { ...result, link: chk.link, note: null } });
+      markTreated(a.site_id, targets[0]);
       log.info(`Verified: ${a.external_url} is live and links to ${chk.link.href}${chk.link?.rel ? ` (rel="${chk.link.rel}")` : ''}`);
     } else if (chk.reachable) {
       const note = chk.domainOnly ? wrongTarget(chk.link) : 'Page is live but no link to your page was found in its HTML (it may be rendered by JavaScript or removed).';
@@ -605,6 +607,7 @@ export async function verifyAction(actionId, { signal } = {}) {
   if (found) {
     recordBacklink(a, v.url || a.external_url, link);
     touch(actionId, { status: 'verified', external_url: v.url || a.external_url, result: { ...result, link, note: null } });
+    markTreated(a.site_id, targets[0]);
     log.info(`Verified live with link to ${link?.href || targets[0]}: ${v.url || a.external_url}`);
   } else {
     touch(actionId, { status: 'published', external_url: v.url || a.external_url, result: { ...result, note: domainOnly ? wrongTarget(link) : 'Live, but the link to your page could not be confirmed' } });

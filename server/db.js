@@ -338,6 +338,43 @@ const MIGRATIONS = [
   `
   CREATE TABLE http_cache (key TEXT PRIMARY KEY, body TEXT NOT NULL, fetched_at TEXT NOT NULL);
   `,
+  // v8 — holdout experiment (pages kept unpromoted to measure lift) and daily Search Console
+  // clicks per page; campaigns with their own spend limits
+  `
+  CREATE TABLE page_cohorts (
+    site_id INTEGER NOT NULL REFERENCES sites(id) ON DELETE CASCADE,
+    page TEXT NOT NULL,
+    cohort TEXT NOT NULL,
+    assigned_at TEXT NOT NULL,
+    first_treated_at TEXT,
+    contaminated INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY (site_id, page)
+  );
+  CREATE TABLE page_clicks (
+    site_id INTEGER NOT NULL REFERENCES sites(id) ON DELETE CASCADE,
+    page TEXT NOT NULL,
+    date TEXT NOT NULL,
+    clicks REAL NOT NULL DEFAULT 0,
+    impressions REAL NOT NULL DEFAULT 0,
+    PRIMARY KEY (site_id, page, date)
+  );
+  CREATE TABLE campaigns (
+    id INTEGER PRIMARY KEY,
+    site_id INTEGER NOT NULL REFERENCES sites(id) ON DELETE CASCADE,
+    name TEXT NOT NULL,
+    pages TEXT NOT NULL DEFAULT '[]',
+    ai_budget_usd REAL,
+    max_actions INTEGER,
+    starts_at TEXT,
+    ends_at TEXT,
+    status TEXT NOT NULL DEFAULT 'active',
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+  );
+  ALTER TABLE opportunities ADD COLUMN campaign_id INTEGER;
+  ALTER TABLE actions ADD COLUMN campaign_id INTEGER;
+  ALTER TABLE llm_usage ADD COLUMN campaign_id INTEGER;
+  `,
 ];
 
 let db;

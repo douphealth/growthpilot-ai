@@ -112,7 +112,8 @@ test('value model: a value per key event switches the unit to money', () => {
   scoreSite(siteId);
   const ev = JSON.parse(q.get(`SELECT expected_value FROM opportunities WHERE site_id = ? AND status = 'new' AND channel = 'stackexchange'`, siteId).expected_value);
   assert.equal(ev.unit, 'money');
-  assert.ok(Math.abs(ev.value - ev.key_events * 25) < 0.01);
+  // key_events is rounded to 3 decimals, so ×25 can differ from value by up to 0.0125.
+  assert.ok(Math.abs(ev.value - ev.key_events * 25) <= 0.013);
   q.run('UPDATE sites SET value_per_key_event = NULL WHERE id = ?', siteId);
 });
 

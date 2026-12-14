@@ -89,6 +89,39 @@ export default function Results() {
           </div>
         )}
       </Card>
+      {data?.sites?.length > 0 && <LiftCard sites={data.sites} />}
     </div>
+  );
+}
+
+/**
+ * The holdout test: promotion's measured effect on organic clicks, or exactly why it can't be
+ * measured yet. Never shown as a number until both groups have enough complete data.
+ */
+function LiftCard({ sites }) {
+  return (
+    <Card title="Measured lift (holdout test)" subtitle="Pages Autopilot leaves alone, compared with pages it promotes, in Search Console clicks over the same dates. This is the only number here that measures cause, not just association.">
+      <ul className="divide-y divide-line">
+        {sites.map((s) => {
+          const e = s.experiment || {};
+          return (
+            <li key={s.id} className="flex flex-wrap items-center gap-x-4 gap-y-1 py-2.5 text-sm">
+              <span className="w-44 truncate font-medium text-zinc-900">{s.domain}</span>
+              {e.status === 'measured' ? (
+                <span className="tnum">
+                  <span className={e.significant ? (e.lift_pct >= 0 ? 'text-success' : 'text-danger-strong') : 'text-zinc-900'}>{e.lift_pct >= 0 ? '+' : ''}{e.lift_pct}%</span>
+                  <span className="text-zinc-500"> (95% range {e.ci95_pct[0]}% to {e.ci95_pct[1]}%, {e.n_treated} promoted vs {e.n_holdout} holdout pages{e.significant ? '' : ', not significant'})</span>
+                </span>
+              ) : (
+                <span className="text-zinc-500">
+                  <Badge tone="gray">{e.status === 'off' ? 'off' : 'collecting'}</Badge> {e.reason}
+                </span>
+              )}
+              {e.active && <span className="ml-auto text-xs text-zinc-500">{e.pages.treatment} promoted · {e.pages.holdout} held out · {Math.round(e.holdout_share * 100)}% holdout</span>}
+            </li>
+          );
+        })}
+      </ul>
+    </Card>
   );
 }

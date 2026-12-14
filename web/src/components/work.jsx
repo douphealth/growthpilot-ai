@@ -131,7 +131,7 @@ export function ValueCell({ ev }) {
   return (
     <div className="whitespace-nowrap" title={ev.evidence}>
       <div className="tnum text-zinc-900">{evText(ev)}</div>
-      <div className="text-[11px] text-zinc-500">{ev.cost_minutes} min · {ev.basis === 'measured' ? `${Math.round(ev.confidence * 100)}% measured` : 'estimate'}</div>
+      <div className="text-[11px] text-zinc-500">{ev.cost_minutes} min · {ev.basis === 'measured' ? `${Math.round(ev.confidence * 100)}% measured` : ev.basis === 'portfolio' ? 'from your other sites' : 'estimate'}</div>
     </div>
   );
 }
@@ -148,7 +148,7 @@ function ExpectedValue({ ev }) {
   ];
   return (
     <div className="mt-4">
-      <div className="mb-2 text-xs font-medium text-zinc-700">Expected value {ev.basis === 'measured' ? `(measured, ${Math.round(ev.confidence * 100)}% confidence)` : '(estimate from starting assumptions)'}</div>
+      <div className="mb-2 text-xs font-medium text-zinc-700">Expected value {ev.basis === 'measured' ? `(measured, ${Math.round(ev.confidence * 100)}% confidence)` : ev.basis === 'portfolio' ? `(learned from your other sites, ${Math.round(ev.confidence * 100)}% confidence)` : '(estimate from starting assumptions)'}</div>
       <dl className="grid grid-cols-2 gap-x-4 gap-y-1 text-xs">{rows.map(([k, v]) => <Fragment key={k}><dt className="text-zinc-600">{k}</dt><dd className="tnum text-right text-zinc-900">{v}</dd></Fragment>)}</dl>
       <p className="mt-2 text-[11px] text-zinc-500">{ev.evidence}</p>
     </div>
