@@ -147,6 +147,7 @@ function tick() {
 }
 
 let lastMaintenance = 0;
+let lastRecovery = 0;
 function schedule() {
   // Heartbeat: readiness reports the scheduler as stalled when this stops advancing.
   meta.set('scheduler_heartbeat', now());
@@ -170,10 +171,15 @@ function schedule() {
   } catch (err) {
     log.warn(`Backup scheduling skipped: ${err.message}`);
   }
-  if (Date.now() - lastMaintenance > 3600_000) {
-    lastMaintenance = Date.now();
+  // Stale jobs are re-queued soon after their lease runs out (not once an hour); old jobs are
+  // pruned hourly.
+  if (Date.now() - lastRecovery > 5 * 60_000) {
+    lastRecovery = Date.now();
     const n = recoverStale();
     if (n) log.warn(`Recovered ${n} stale jobs`);
+  }
+  if (Date.now() - lastMaintenance > 3600_000) {
+    lastMaintenance = Date.now();
     pruneJobs();
   }
 }
@@ -225,8 +231,13 @@ export async function runSlice({ budgetMs = 10 * 60_000, hardLimitMs = 14 * 60_0
   }
 }
 
-/** When the next job or Autopilot cycle is due (ms), capped so schedules are re-checked regularly. */
-export function nextWakeAt(maxWaitMs = 5 * 60_000) {
+/**
+ * When the next job or Autopilot cycle is due (ms), capped so schedules (backups, reconciling
+ * unclear posts) are re-checked regularly. New work wakes the worker straight away, so an idle
+ * workspace only needs a check every 30 minutes (48 wake-ups a day instead of 288).
+ */
+export const IDLE_WAKE_MS = 30 * 60_000;
+export function nextWakeAt(maxWaitMs = IDLE_WAKE_MS) {
   // While the emergency stop is on nothing may run, so overdue jobs must not pull the
   // alarm forward (that re-fired every second). Releasing the stop wakes the worker.
   if (isKilled()) return Date.now() + maxWaitMs;

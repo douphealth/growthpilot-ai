@@ -3,6 +3,8 @@ import { scoreSite } from './score.js';
 import { WINDOW_DAYS, MATURITY_DAYS, maturity, priorSessions, ga4Status } from './value.js';
 import { logger } from '../lib/log.js';
 
+export const MIN_ANGLE_POSTS = 3;
+
 const REFERRAL_CHANNEL = [
   [/(^|\.)reddit\.com$/, 'reddit'], [/^news\.ycombinator\.com$/, 'hackernews'], [/(^|\.)github\.com$/, 'github'],
   [/(^|\.)(stackoverflow|stackexchange|superuser|serverfault)\.com$/, 'stackexchange'], [/^dev\.to$/, 'devto'],
@@ -166,7 +168,7 @@ export function optimizeSite(siteId) {
     }
   });
 
-  // Messaging angles: only when at least two angles have attributed traffic.
+  // Messaging angles: only when at least two angles each have MIN_ANGLE_POSTS published posts.
   const angles = {};
   // One credit per publication, to the angle of the draft that was actually published.
   for (const a of Object.values(published)) {
@@ -178,7 +180,9 @@ export function optimizeSite(siteId) {
     angles[c.angle].key_events += out.key_events;
     angles[c.angle].n++;
   }
-  const rankedAngles = Object.entries(angles).map(([angle, v]) => ({ angle, ...v, per: (v.sessions + 20 * v.key_events) / v.n })).sort((x, y) => y.per - x.per);
+  // An angle needs several published posts before it says anything: one lucky post would
+  // otherwise steer every future draft (the winner's curse).
+  const rankedAngles = Object.entries(angles).filter(([, v]) => v.n >= MIN_ANGLE_POSTS).map(([angle, v]) => ({ angle, ...v, per: (v.sessions + 20 * v.key_events) / v.n })).sort((x, y) => y.per - x.per);
   if (rankedAngles.length >= 2) {
     const top = rankedAngles[0];
     const bottom = rankedAngles[rankedAngles.length - 1];

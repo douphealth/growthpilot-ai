@@ -206,7 +206,7 @@ export async function generateContent(opportunityId, { signal, createdBy = 'user
   // Every draft is checked against the exact page it links to, not the site's home page.
   const facts = await pageFacts(target, analysis.page, { signal });
   const canonical = Boolean(canonicalFor(spec, o, facts));
-  const qctx = qualityContext(o.site_id, null, { source: facts, strict: true, destination: o.url, canonical });
+  const qctx = qualityContext(o.site_id, null, { source: facts, strict: true, destination: o.url, canonical, noLinks: linksBanned(o) });
   const aiCtx = { ...qctx, aiWritten: true };
 
   if (!llmAvailable()) {
@@ -275,7 +275,7 @@ export async function createManualContent(opportunityId, { title, body }, { sign
   const spec = specFor(o.channel, o.kind);
   const target = targetPageFor(site, o);
   const facts = await pageFacts(target, analysis?.page, { signal });
-  const quality = checkQuality({ title, body }, spec, qualityContext(o.site_id, null, { source: facts, destination: o.url, canonical: Boolean(canonicalFor(spec, o, facts)) }));
+  const quality = checkQuality({ title, body }, spec, qualityContext(o.site_id, null, { source: facts, destination: o.url, canonical: Boolean(canonicalFor(spec, o, facts)), noLinks: linksBanned(o) }));
   const ts = now();
   const meta = draftMeta(spec, o, facts, a, { created_by: 'user', generator: 'human' });
   const r = q.run(
@@ -293,14 +293,20 @@ export function recheckContent(contentId) {
 }
 
 /** Quality checks for the exact text that would be published for content row `c`. */
+/** The destination's rules restrict self-promotion or links: the text must not link your site. */
+export function linksBanned(o) {
+  const comp = parseJson(o.compliance, {});
+  return comp.no_links === true || comp.self_promo === 'limited';
+}
+
 export function qualityOf(c, { title, body }) {
-  const o = c.opportunity_id ? q.get('SELECT channel, kind, url FROM opportunities WHERE id = ?', c.opportunity_id) : null;
+  const o = c.opportunity_id ? q.get('SELECT channel, kind, url, compliance FROM opportunities WHERE id = ?', c.opportunity_id) : null;
   const spec = specFor(o?.channel ?? c.channel, o?.kind ?? 'discussion');
   // Checked against the facts the draft was written from; machine-written text stays strict
   // even after a person edits it.
   const meta = parseJson(c.meta, {});
   const strict = Boolean(c.model) && c.model !== 'human';
   return checkQuality({ title, body, extras: meta.extras }, spec, qualityContext(c.site_id, c.id, {
-    source: meta.source || null, strict, aiWritten: strict && c.model !== 'template', destination: o?.url || null, canonical: Boolean(meta.canonical),
+    source: meta.source || null, strict, aiWritten: strict && c.model !== 'template', destination: o?.url || null, canonical: Boolean(meta.canonical), noLinks: o ? linksBanned(o) : false,
   }));
 }

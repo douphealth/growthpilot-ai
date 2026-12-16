@@ -12,6 +12,7 @@ import { searchDemand, strikingDistance } from './demand.js';
 import { getChannelSettings } from './channels.js';
 import { tokenize } from '../lib/text.js';
 import crypto from 'node:crypto';
+import { vetWebPage } from './vet.js';
 import { loadPageIndex, pickTargetPage, pageInfo } from './pages.js';
 import { cachedJson, cachedText, dayStart, pruneCache, recentlyRefused, markRefused } from '../lib/cache.js';
 
@@ -148,19 +149,28 @@ async function reddit(ctx) {
       subs.set(s.display_name.toLowerCase(), s);
     }
   }
-  const ranked = [...subs.values()].sort((x, y) => (y.subscribers || 0) - (x.subscribers || 0)).slice(0, 8);
-  for (const s of ranked) {
-    let rulesText = '';
+  // Rules are read from each community's rules text, for communities and for threads alike.
+  const rulesBySub = new Map();
+  const readRules = async (name) => {
+    const key = name.toLowerCase();
+    if (rulesBySub.has(key)) return rulesBySub.get(key);
     let rules = [];
     try {
-      const r = await api.get(cfg, `/r/${s.display_name}/about/rules`, signal);
+      const r = await api.get(cfg, `/r/${name}/about/rules`, signal);
       rules = (r.rules || []).map((x) => `${x.short_name}: ${truncate(x.description || '', 300)}`);
-      rulesText = rules.join('\n');
     } catch (err) {
-      log.debug(`Could not read rules for r/${s.display_name}: ${err.message}`);
+      log.debug(`Could not read rules for r/${name}: ${err.message}`);
     }
-    const banned = SELF_PROMO_BAN_RE.test(rulesText);
-    const limited = SELF_PROMO_LIMIT_RE.test(rulesText);
+    const text = rules.join('\n');
+    const v = { rules, banned: SELF_PROMO_BAN_RE.test(text), limited: SELF_PROMO_LIMIT_RE.test(text) };
+    rulesBySub.set(key, v);
+    return v;
+  };
+  // Active members say more about whether anyone will read a reply than total subscribers.
+  const reach = (s) => (s.active_user_count || s.accounts_active || 0) * 50 || s.subscribers || 0;
+  const ranked = [...subs.values()].sort((x, y) => reach(y) - reach(x)).slice(0, 8);
+  for (const s of ranked) {
+    const { rules, banned, limited } = await readRules(s.display_name);
     out.push({
       channel: 'reddit', kind: 'community', source: 'reddit-api',
       title: `r/${s.display_name} — ${truncate(s.public_description || s.title || '', 120)}`,
@@ -172,6 +182,7 @@ async function reddit(ctx) {
         risk: banned ? 0.92 : limited ? 0.6 : rules.length ? 0.4 : 0.55,
         // Unknown rules are a hold, not a lower score: nothing is prepared until they are read.
         rules_status: banned ? 'prohibits' : rules.length ? 'known' : 'unknown',
+        ...(limited && !banned ? { self_promo: 'limited' } : {}),
         rules,
         notes: [
           banned ? 'Rules prohibit self-promotion here — do not post your link.' : limited ? 'Self-promotion is restricted (ratio, dedicated threads or specific days). Follow the rule exactly.' : 'No explicit self-promotion rule found; Reddit-wide guidance still applies (participate genuinely, disclose affiliation).',
@@ -186,14 +197,20 @@ async function reddit(ctx) {
     for (const c of res.data?.children || []) {
       const p = c.data;
       if (p.over_18 || p.locked || p.archived) continue;
-      const sub = subs.get(String(p.subreddit).toLowerCase());
+      const rr = await readRules(p.subreddit);
       out.push({
         channel: 'reddit', kind: 'discussion', source: 'reddit-api',
         title: p.title, url: `https://www.reddit.com${p.permalink}`, target: `r/${p.subreddit}`,
         dedupe_key: `reddit:post:${p.id}`,
         details: { subreddit: p.subreddit, text: truncate(p.selftext || '', 1500), created_utc: p.created_utc, matched_keyword: kw },
         signals: { audience: p.score + p.num_comments * 2, audienceRef: 400, comments: p.num_comments, ageDays: daysSince(p.created_utc * 1000), intent: intentOf(`${p.title} ${p.selftext || ''}`) },
-        compliance: { risk: sub && SELF_PROMO_BAN_RE.test(JSON.stringify(sub)) ? 0.9 : 0.5, notes: ['Reply only if you can genuinely answer the question; disclose that you made the site.'] },
+        compliance: {
+          risk: rr.banned ? 0.92 : rr.limited ? 0.6 : 0.5,
+          rules_status: rr.banned ? 'prohibits' : rr.rules.length ? 'known' : 'unknown',
+          ...(rr.limited && !rr.banned ? { self_promo: 'limited' } : {}),
+          rules: rr.rules,
+          notes: [rr.limited ? 'r/' + p.subreddit + ' restricts self-promotion: answer without your link.' : 'Reply only if you can genuinely answer the question; disclose that you made the site.'],
+        },
       });
     }
   }
@@ -278,20 +295,35 @@ const WEB_QUERIES = [
 async function webSearch(ctx) {
   const integ = loadIntegration('brave');
   if (!integ) return null;
-  const { a, site, signal, competitors } = ctx;
+  const { a, site, signal, competitors, log } = ctx;
   const out = [];
   const seenDomains = new Set([site.domain, ...competitors.map((c) => c.domain)]);
-  for (const wq of WEB_QUERIES) {
+  // Several keywords, not only the first, so resource pages match the site's real topics.
+  const kws = (a.keywords || []).slice(0, 3);
+  const queries = WEB_QUERIES.flatMap((wq) => (wq.kind === 'resource_page' ? kws.map((k) => ({ ...wq, q: () => wq.q({ ...a, keywords: [k] }) })) : [wq]));
+  const hits = [];
+  for (const wq of queries) {
     const results = await CONNECTORS.brave.search(integ.config, wq.q(a), { count: 10, signal });
-    for (const r of results.slice(0, 6)) {
+    for (const r of results.slice(0, 4)) {
       const d = domainOf(r.url);
       if (!d || seenDomains.has(d) || BIG_PLATFORMS.test(d)) continue;
       seenDomains.add(d);
+      hits.push({ wq, r, d });
+    }
+  }
+  // Each page is read before it is queued: it must load, be indexable and have a contact.
+  const vetted = [];
+  for (let i = 0; i < hits.length; i += 4) vetted.push(...await Promise.all(hits.slice(i, i + 4).map(async (h) => ({ ...h, vet: await vetWebPage(h.r.url, h.wq.kind, { signal }) }))));
+  const rejected = vetted.filter((h) => !h.vet.ok).length;
+  if (rejected) log.info(`Web search: ${rejected} of ${vetted.length} results dropped after reading the page (no contact, noindex, unreachable or not a real list)`);
+  for (const { wq, r, d, vet } of vetted) {
+    if (!vet.ok) continue;
+    {
       out.push({
         channel: 'web', kind: wq.kind, source: 'brave-search',
         title: r.title, url: r.url, target: d,
         dedupe_key: `web:${wq.kind}:${d}`,
-        details: { description: truncate(r.description?.replace(/<[^>]+>/g, '') || '', 400), query: wq.q(a), age: r.age },
+        details: { description: truncate(r.description?.replace(/<[^>]+>/g, '') || '', 400), query: wq.q(a), age: r.age, contact: vet.contact, outbound_sites: vet.outbound },
         signals: { audiencePrior: 0.4, intent: wq.kind },
         compliance: { risk: wq.risk, notes: ['Personal, relevant outreach only; one follow-up at most; honour opt-outs.'] },
       });
@@ -381,6 +413,8 @@ async function native(ctx) {
           risk: g.self_promo === 'limited' ? 0.4 : 0.25,
           rules: g.rules ? g.rules.split(/\n+/).map((r) => r.trim()).filter(Boolean).slice(0, 15) : [],
           ...(rulesStatus ? { rules_status: rulesStatus } : {}),
+          ...(g.links_allowed ? {} : { no_links: true }),
+          ...(g.self_promo === 'limited' ? { self_promo: 'limited' } : {}),
           notes: [`Engagement first: a question members care about. ${g.links_allowed ? 'Link in the first comment, with an ownership line.' : 'This group does not allow links: no link.'} At most once every ${g.every_days} days.`],
         },
       });

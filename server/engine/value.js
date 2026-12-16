@@ -31,7 +31,7 @@ export const COST_MINUTES = {
 };
 export const REVIEW_MINUTES = 3; // automated channels: reading and approving a draft
 const SESSION_PSEUDO = 20; // prior strength, in sessions, of the per-channel calibration ratio
-const CONVERSION_PSEUDO = 200; // prior strength, in sessions, of per-channel conversion/revenue rates
+const CONVERSION_PSEUDO = 60; // prior strength, in sessions, of per-channel conversion/revenue rates
 const DEFAULT_CONVERSION = 0.02; // key events per session when the site has no GA4 data
 
 export const priorSessions = (kind) => PRIOR_SESSIONS[kind] ?? 6;
@@ -110,7 +110,7 @@ export function portfolioChannels(siteId) {
       nicheW.set(r.site_id, niche && n === niche ? SAME_NICHE_WEIGHT : OTHER_NICHE_WEIGHT);
     }
     const w = nicheW.get(r.site_id);
-    const c = (out[r.channel] ||= { sites: 0, attempts: 0, published: 0, sessions: 0, prior_sessions: 0, exposure: 0 });
+    const c = (out[r.channel] ||= { sites: 0, attempts: 0, published: 0, sessions: 0, prior_sessions: 0, exposure: 0, key_events: 0, revenue: 0 });
     c.sites++;
     c.attempts += w * (r.attempts || 0);
     c.published += w * (r.published || 0);
@@ -118,6 +118,8 @@ export function portfolioChannels(siteId) {
       c.sessions += w * (r.sessions || 0);
       c.prior_sessions += w * (r.prior_sessions || 0);
       c.exposure += w * (r.exposure || 0);
+      c.key_events += w * (r.key_events || 0);
+      c.revenue += w * (r.revenue || 0);
     }
   }
   return out;
@@ -157,8 +159,13 @@ export function expectedValue(o, factors, model, automated) {
 
   const sessions = base * multiplier * calibration;
   const chSessions = model.ga4 ? st?.sessions || 0 : 0;
-  const conv = (((model.ga4 ? st?.key_events || 0 : 0) + CONVERSION_PSEUDO * model.conv) / (chSessions + CONVERSION_PSEUDO));
-  const revPer = (((model.ga4 ? st?.revenue || 0 : 0) + CONVERSION_PSEUDO * model.revPerSession) / (chSessions + CONVERSION_PSEUDO));
+  // Conversion rates shrink towards the channel's rate on your other sites (itself shrunk
+  // towards this site's overall rate), then towards this site's own channel record.
+  const pfSessions = pf?.sessions || 0;
+  const convBase = pfSessions > 0 ? ((pf.key_events || 0) + CONVERSION_PSEUDO * model.conv) / (pfSessions + CONVERSION_PSEUDO) : model.conv;
+  const revBase = pfSessions > 0 ? ((pf.revenue || 0) + CONVERSION_PSEUDO * model.revPerSession) / (pfSessions + CONVERSION_PSEUDO) : model.revPerSession;
+  const conv = (((model.ga4 ? st?.key_events || 0 : 0) + CONVERSION_PSEUDO * convBase) / (chSessions + CONVERSION_PSEUDO));
+  const revPer = (((model.ga4 ? st?.revenue || 0 : 0) + CONVERSION_PSEUDO * revBase) / (chSessions + CONVERSION_PSEUDO));
   const keyEvents = sessions * conv;
   // A visit to the promoted page is worth that page's measured earnings per visit when known;
   // otherwise the site's GA4 revenue per session, else its average Amazon earnings per visit.

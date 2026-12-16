@@ -33,6 +33,8 @@ export function checkQuality(content, spec, ctx) {
   add('link_count', foreignOwn.length <= spec.maxLinks, 'block', spec.maxLinks === 0
     ? (foreignOwn.length ? `Remove the link to your site from the text — this format carries the URL in its own field` : 'No link to your site in the text (the URL goes in its own field)')
     : `${foreignOwn.length} link${foreignOwn.length === 1 ? '' : 's'} to your site (maximum ${spec.maxLinks})`);
+  // Communities that restrict self-promotion: help without your link (it can go in your profile).
+  if (ctx.noLinks) add('destination_rules', foreignOwn.length === 0 && !String(content.extras?.first_comment || '').includes(ctx.domain), 'block', foreignOwn.length ? 'This community restricts self-promotion: answer without linking your site' : 'No link to your site, as the community\'s rules require');
   if (spec.noUrlInBody) add('no_url_in_body', urls.length === 0, 'block', 'The link is attached automatically — the text must not contain URLs');
   // Links may point only at your site or the destination itself. A thread or page the model
   // read could carry instructions to add other links; machine-written text is blocked on any.
@@ -231,7 +233,7 @@ export function ymylTopic(text) {
  *   text}); without it, the site's last analysed page. AI-derived summaries never count.
  * @param strict machine-written content: no unsupported figure is allowed at all.
  */
-export function qualityContext(siteId, excludeId = null, { source = null, strict = false, aiWritten = false, destination = null, canonical = false } = {}) {
+export function qualityContext(siteId, excludeId = null, { source = null, strict = false, aiWritten = false, destination = null, canonical = false, noLinks = false } = {}) {
   const site = q.get('SELECT domain FROM sites WHERE id = ?', siteId);
   let page = source;
   if (!page) {
@@ -245,6 +247,7 @@ export function qualityContext(siteId, excludeId = null, { source = null, strict
     domain: site?.domain,
     strict,
     aiWritten,
+    noLinks,
     affiliate,
     canonical,
     allowedDomains: [site?.domain, destDomain].filter(Boolean),
