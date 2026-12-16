@@ -498,6 +498,54 @@ function LinksTab({ site }) {
 // ------------------------------------------------------------------ page
 // ------------------------------------------------------------------ campaigns
 const EMPTY_CAMPAIGN = { name: '', pages: '', ai_budget_usd: '', max_actions: '', starts_at: '', ends_at: '' };
+// Why a channel is or isn't a fit, shown next to each choice.
+const CHANNEL_NOTE = {
+  reddit: 'Topic communities. Manual posting; each subreddit\'s rules apply.',
+  web: 'Resource pages, newsletters and journalists. Manual outreach.',
+  bluesky: 'Your own account. Reaches your followers only.',
+  mastodon: 'Your own account. Reaches your followers only.',
+  hackernews: 'Developer and startup readers. Off-topic posts get flagged.',
+  stackexchange: 'Technical Q&A. Answers must stand on their own.',
+  github: 'Awesome lists. Developer tools only; links are nofollow.',
+  directory: 'Launch directories. Mostly for software products.',
+  devto: 'Developer blog platform. Only for a technical audience.',
+  hashnode: 'Developer blog platform. Only for a technical audience.',
+  indexnow: 'Search engine notification. index-engine owns this for the portfolio.',
+};
+
+function ChannelsTab({ site }) {
+  const { data, loading, reload } = useApi(`/sites/${site.id}/channels`, { live: ['site', 'action'] });
+  const [busy, run] = useAction();
+  if (loading && !data) return <PageSkeleton rows={2} />;
+  if (!data) return null;
+  const on = new Set(data.channels);
+  const save = (list, msg) => run('ch', () => api(`/sites/${site.id}`, { method: 'PATCH', body: { channel_fit: list } }).then(reload), msg);
+  const toggle = (c) => save(on.has(c) ? data.channels.filter((x) => x !== c) : [...data.channels, c], 'Channels saved');
+  const next = data.pace.next_send_at;
+  return (
+    <div className="space-y-4">
+      <div className="grid gap-4 sm:grid-cols-2">
+        <Stat label="Room this week" value={`${data.pace.room} of ${data.pace.per_week}`} hint="Touches that can still be prepared, after sent and waiting work" icon="target" />
+        <Stat label="Next send allowed" value={next ? new Date(next).toLocaleString(undefined, { weekday: 'short', hour: '2-digit', minute: '2-digit' }) : 'Now'} hint={next ? data.pace.reason : 'Within this site\'s pace'} icon="clock" />
+      </div>
+      <Card title="Channels for this site" subtitle={data.source === 'site' ? 'Your list. Work is only prepared for these channels, by Autopilot or by hand.' : 'Suggested from the site\'s audience. Change any of them to make this list your own.'}
+        actions={data.source === 'site' ? <Button size="sm" loading={busy === 'ch'} onClick={() => save(null, 'Back to the suggested channels')}>Use suggested</Button> : null}>
+        <ul className="divide-y divide-line">
+          {data.all.map((c) => (
+            <li key={c} className="flex items-center justify-between gap-4 py-2.5">
+              <div className="min-w-0">
+                <div className="text-sm font-medium">{CHANNEL_LABEL[c] || c}{data.default.includes(c) && <Badge className="ml-2" tone="gray">suggested</Badge>}</div>
+                <div className="text-xs text-zinc-500">{CHANNEL_NOTE[c]}</div>
+              </div>
+              <Toggle checked={on.has(c)} disabled={busy === 'ch'} onChange={() => toggle(c)} label={`${CHANNEL_LABEL[c] || c} on for this site`} />
+            </li>
+          ))}
+        </ul>
+      </Card>
+    </div>
+  );
+}
+
 function CampaignsTab({ site }) {
   const { data, loading, reload } = useApi(`/sites/${site.id}/campaigns`, { live: ['action'] });
   const [edit, setEdit] = useState(null);
@@ -568,6 +616,7 @@ export default function SiteDetail({ id, tab }) {
     { id: 'performance', label: 'Performance' },
     { id: 'visibility', label: 'AI visibility' },
     { id: 'links', label: 'Links & mentions' },
+    { id: 'channels', label: 'Channels' },
     { id: 'campaigns', label: 'Campaigns' },
   ];
   // Only work happening now; retries and re-checks scheduled for later aren't "working".
@@ -613,6 +662,7 @@ export default function SiteDetail({ id, tab }) {
       {tab === 'performance' && <PerformanceTab site={s} reload={reload} />}
       {tab === 'visibility' && <VisibilityTab site={s} />}
       {tab === 'links' && <LinksTab site={s} />}
+      {tab === 'channels' && <ChannelsTab site={s} />}
       {tab === 'campaigns' && <CampaignsTab site={s} />}
       <Modal open={confirmDelete} onClose={() => setConfirmDelete(false)} title="Delete this site?" footer={<><Button onClick={() => setConfirmDelete(false)}>Cancel</Button><Button variant="danger" loading={busy === 'del'} onClick={() => run('del', () => api(`/sites/${s.id}`, { method: 'DELETE' }).then(() => go('/sites')), 'Site deleted')}>Delete permanently</Button></>}>
         <p className="text-sm text-zinc-600">This permanently deletes {s.url} with its analysis, opportunities, content, action history and measurements. Posts already published on other platforms are not affected. This cannot be undone.</p>

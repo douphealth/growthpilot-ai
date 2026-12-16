@@ -11,7 +11,7 @@ import { listIntegrations, saveIntegration, deleteIntegration, loadIntegration, 
 import { addSites, latestAnalysis } from '../engine/analyze.js';
 import { recheckContent, specFor, createManualContent } from '../engine/content.js';
 import { draftableWithoutAi } from '../engine/drafts.js';
-import { createAction, approveAction, rejectAction, completeManual, getAction } from '../engine/actions.js';
+import { createAction, approveAction, rejectAction, completeManual, getAction, paceRoom, paceDelay } from '../engine/actions.js';
 import { setAutopilot } from '../engine/autopilot.js';
 import { visibilitySummary, aeoGaps } from '../engine/visibility.js';
 import { spentTodayUsd, llmAvailable } from '../llm/index.js';
@@ -210,7 +210,13 @@ export function apiRouter() {
   r.get('/sites/:id/channels', h((req) => {
     const site = mustSite(id(req));
     const fit = channelFit(site);
-    return { channels: [...fit.channels], source: fit.source, all: ALL_CHANNELS, default: defaultFit(latestAnalysis(site.id)?.data) };
+    const pd = paceDelay(site.id);
+    const pace = getSettings().pacing;
+    return {
+      channels: [...fit.channels], source: fit.source, all: ALL_CHANNELS, default: defaultFit(latestAnalysis(site.id)?.data),
+      // This week's pace: touches that can still be prepared, and when the next send may go out.
+      pace: { room: paceRoom(site.id), per_week: pace.per_site_per_week, next_send_at: pd.ms ? new Date(Date.now() + pd.ms).toISOString() : null, reason: pd.reason || null },
+    };
   }));
 
   r.patch('/sites/:id', h((req) => {
