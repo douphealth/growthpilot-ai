@@ -6,7 +6,7 @@
  *   node scripts/smoke.mjs <base-url> --setup [--token T]  also creates the admin on a FRESH
  *        instance with a random password (written to --password-file, never printed) and runs
  *        an end-to-end flow: secrets, emergency stop, a site analysed by the background worker,
- *        sibling coordination files read from GitHub.
+ *        page inventory and native channel settings.
  *   node scripts/smoke.mjs <base-url> --password-file F    signs in to an instance this script set
  *        up earlier and runs the same flow (turns the emergency stop on and off; removes the test
  *        site unless it was already there). Use on staging, not production.
@@ -119,13 +119,14 @@ async function signedInChecks() {
     throw new Error('analysis did not finish within 90s');
   });
   if (siteId) {
-    await check('sibling coordination files are readable', async () => {
-      const r = await req('GET', `/api/sites/${siteId}/siblings`);
-      expect(r.status === 200 && Array.isArray(r.json?.siblings), `siblings ${r.status}`);
-      if (!r.json.enabled) return 'coordination is off';
-      const unreadable = r.json.siblings.filter((x) => x.state === 'unknown').map((x) => x.repo);
-      expect(!unreadable.length && !r.json.indexnowOwnerUnknown, `unreadable: ${unreadable.join(', ') || 'IndexNow owner list'}`);
-      return r.json.siblings.map((x) => `${x.repo.split('/')[1]}=${x.state}`).join(' ');
+    await check('page inventory and native channel settings respond', async () => {
+      const r = await req('GET', `/api/sites/${siteId}/pages?limit=5`);
+      expect(r.status === 200 && r.json?.summary && Array.isArray(r.json.pages), `pages ${r.status}`);
+      const n = await req('GET', `/api/sites/${siteId}/native`);
+      expect(n.status === 200 && n.json?.pinterest && n.json?.facebook, `native ${n.status}`);
+      const c = await req('GET', `/api/sites/${siteId}/pins.csv`);
+      expect(c.status === 200 && /^Title,Media URL/.test(c.text || ''), `pins.csv ${c.status}`);
+      return `pages=${r.json.summary.total} boards=${n.json.pinterest.boards.length}`;
     });
     await check('search demand and value model respond', async () => {
       const r = await req('GET', `/api/sites/${siteId}/search-demand`);
