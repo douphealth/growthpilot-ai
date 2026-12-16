@@ -1,6 +1,6 @@
 import { useEffect, useState } from 'react';
 import { api, useApi } from '../api.js';
-import { Button, Card, Field, Input, Select, Spinner, PageHeader, useAction, useToast, CHANNEL_LABEL } from '../components/ui.jsx';
+import { Button, Card, Field, Input, Select, Spinner, PageHeader, Modal, useAction, useToast, CHANNEL_LABEL } from '../components/ui.jsx';
 
 const MODELS = [
   ['claude-opus-5-5', 'Claude Opus 5.5 — best quality'],
@@ -22,7 +22,9 @@ const AUTOPILOT_FIELDS = [
   ['pause_after_empty_cycles', 'Pause after N cycles with nothing to do'],
   ['pause_after_consecutive_failures', 'Pause after N consecutive failures'],
   ['reanalyze_after_days', 'Re-analyze the page every N days'],
-  ['visibility_every_days', 'Measure AI visibility every N days'],
+  ['visibility_every_days', 'Measure AI visibility every N days (0 = off)', 'Off by default: a few samples per question are noise. aeo-optimization owns visibility work.'],
+  ['max_pending_approvals', 'Waiting approvals per site', 'Autopilot stops preparing work for a site at this many.'],
+  ['max_pending_manual', 'Waiting manual tasks per site'],
 ];
 
 const num = (v) => (v === '' ? '' : Number(v));
@@ -56,6 +58,7 @@ export default function Settings() {
   const [s, setS] = useState(null);
   const [busy, run] = useAction();
   const toast = useToast();
+  const [confirm, setConfirm] = useState(null);
   useEffect(() => {
     if (data) setS(structuredClone(data));
   }, [data]);
@@ -71,10 +74,27 @@ export default function Settings() {
     });
   };
   const changed = Object.keys(s).filter((k) => k !== 'kill_switch' && JSON.stringify(s[k]) !== JSON.stringify(data[k]));
-  const save = async () => {
+  // Loosening a safety limit (auto-publishing, higher budgets or pace, coordination off) needs
+  // the password again: the server says which changes, and the save is retried with it.
+  const save = async (password) => {
     const patch = Object.fromEntries(changed.map((k) => [k, s[k]]));
-    const r = await run('save', () => api('/settings', { method: 'PUT', body: patch }), 'Settings saved');
-    if (r) reload();
+    if (password) patch.confirm_password = password;
+    const r = await run('save', async () => {
+      try {
+        return await api('/settings', { method: 'PUT', body: patch });
+      } catch (err) {
+        if (err.data?.needs_password && !password) {
+          setConfirm({ changes: err.data.changes || [], password: '' });
+          return undefined;
+        }
+        throw err;
+      }
+    });
+    if (r) {
+      toast('Settings saved', 'success');
+      setConfirm(null);
+      reload();
+    }
   };
   const weightSum = Object.values(s.scoring.weights).reduce((a, b) => a + (Number(b) || 0), 0);
   const connectors = Object.keys(s.approval);
@@ -113,6 +133,22 @@ export default function Settings() {
           </div>
         </Card>
       </div>
+
+      <Card title="Pace" subtitle="How often each site may touch the outside world: automated posts plus manual tasks you finish. Enforced when work is prepared, by Autopilot or by you, and again when it is sent.">
+        <div className="grid gap-4 sm:grid-cols-3">
+          <NumberField label="Touches per site per week" max={14} value={s.pacing.per_site_per_week} onChange={(v) => set('pacing.per_site_per_week', v)} help="Waiting approvals and tasks count too." />
+          <NumberField label="Hours between a site's touches" max={336} value={s.pacing.min_hours_between} onChange={(v) => set('pacing.min_hours_between', v)} />
+          <NumberField label="Touches per day, all sites" max={100} value={s.pacing.portfolio_per_day} onChange={(v) => set('pacing.portfolio_per_day', v)} />
+        </div>
+      </Card>
+
+      <Card title="Value bar" subtitle="Autopilot prepares only work whose expected value per hour of your time reaches this, in the site's unit. An empty queue is an acceptable answer.">
+        <div className="grid gap-4 sm:grid-cols-3">
+          <NumberField label="Money per hour" step={0.5} value={s.value_bar.money} onChange={(v) => set('value_bar.money', v)} help="Sites with GA4 revenue or a value per key event." />
+          <NumberField label="Key events per hour" step={0.05} value={s.value_bar.key_events} onChange={(v) => set('value_bar.key_events', v)} />
+          <NumberField label="Sessions per hour" value={s.value_bar.sessions} onChange={(v) => set('value_bar.sessions', v)} help="Sites without conversion data." />
+        </div>
+      </Card>
 
       <Card title="Autopilot" subtitle="Applies to every site with Autopilot on">
         <div className="grid gap-4 sm:grid-cols-2 lg:grid-cols-3">
@@ -165,11 +201,22 @@ export default function Settings() {
             <span className="text-sm text-zinc-600">Unsaved changes: {changed.join(', ')}</span>
             <div className="flex gap-2">
               <Button onClick={() => { setS(structuredClone(data)); toast('Changes discarded'); }}>Discard</Button>
-              <Button variant="primary" loading={busy === 'save'} onClick={save}>Save settings</Button>
+              <Button variant="primary" loading={busy === 'save'} onClick={() => save()}>Save settings</Button>
             </div>
           </div>
         </div>
       )}
+
+      <Modal open={Boolean(confirm)} onClose={() => setConfirm(null)} title="Confirm with your password"
+        footer={<><Button onClick={() => setConfirm(null)}>Cancel</Button><Button variant="primary" loading={busy === 'save'} disabled={!confirm?.password} onClick={() => save(confirm.password)}>Confirm and save</Button></>}>
+        <p className="text-sm text-zinc-600 dark:text-zinc-400">These changes loosen a safety limit:</p>
+        <ul className="my-3 list-disc space-y-1 pl-5 text-sm">{confirm?.changes.map((c) => <li key={c}>{c}</li>)}</ul>
+        <Field label="Admin password">
+          <Input type="password" autoFocus autoComplete="current-password" value={confirm?.password || ''}
+            onChange={(e) => setConfirm((x) => ({ ...x, password: e.target.value }))}
+            onKeyDown={(e) => { if (e.key === 'Enter' && confirm?.password) save(confirm.password); }} />
+        </Field>
+      </Modal>
     </div>
   );
 }

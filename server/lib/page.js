@@ -70,6 +70,8 @@ export function extractPage(html, url) {
     ogType: meta('meta[property="og:type"]'),
     ogImage: meta('meta[property="og:image"]'),
     canonical: clean($('link[rel="canonical"]').attr('href')),
+    // Empty string when the page sets no robots meta (so "unknown" stays distinguishable from "none").
+    robots: (meta('meta[name="robots"]') || '').toLowerCase(),
     lang: clean($('html').attr('lang')),
     h1: headings[0] || '',
     headings,

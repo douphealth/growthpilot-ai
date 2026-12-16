@@ -4,8 +4,10 @@ import { config } from '../config.js';
 import { runtime } from './runtime.js';
 
 export class HttpError extends Error {
-  constructor(message, { status = 0, body = '', retryAfterMs = 0, url = '', network = false, circuit = false } = {}) {
+  constructor(message, { status = 0, body = '', retryAfterMs = 0, url = '', network = false, circuit = false, permanent = false } = {}) {
     super(message);
+    // A refusal (e.g. credentials to a non-HTTPS host) that retrying cannot fix.
+    this.permanent = permanent;
     this.name = 'HttpError';
     this.status = status;
     this.body = body;
@@ -179,6 +181,9 @@ export const resetCircuits = () => circuits.clear();
 /** Outbound requests made by this process, per host (observability and benchmarks). */
 export const httpStats = { total: 0, byHost: {} };
 
+/** Header names that carry a secret: requests with any of them are treated as credentialed. */
+export const CREDENTIAL_HEADERS = new Set(['authorization', 'api-key', 'x-api-key', 'x-subscription-token', 'x-goog-api-key', 'cookie']);
+
 export async function http(url, opts = {}) {
   const {
     method = 'GET',
@@ -189,9 +194,20 @@ export async function http(url, opts = {}) {
     retries = method === 'GET' ? 2 : 0,
     signal,
     maxBytes = 5_000_000,
-    publicOnly = false,
+    publicOnly: publicOnlyOpt = false,
     redirects = 5,
+    // Credentials (an Authorization header, or a password in the body) go only to public HTTPS
+    // hosts and never follow a redirect to another origin. allowPrivate is a per-integration
+    // opt-in for a self-hosted server on a private network.
+    credentialed: credentialedOpt = false,
+    allowPrivate = false,
   } = opts;
+  const credentialed = credentialedOpt || Object.keys(headers).some((k) => CREDENTIAL_HEADERS.has(k.toLowerCase()));
+  const privateOk = allowPrivate || config.allowPrivateFetch;
+  if (credentialed && !privateOk && new URL(url).protocol !== 'https:') {
+    throw new HttpError(`Refusing to send credentials over ${new URL(url).protocol.replace(':', '')} to ${new URL(url).host} (HTTPS required)`, { url, permanent: true });
+  }
+  const publicOnly = publicOnlyOpt || (credentialed && !privateOk);
   const h = { 'user-agent': config.userAgent, accept: 'application/json, text/html;q=0.9, */*;q=0.5', ...headers };
   let payload = body;
   if (json !== undefined) {
@@ -219,16 +235,20 @@ export async function http(url, opts = {}) {
           const pinned = publicOnly && !config.allowPrivateFetch && runtime.kind === 'node';
           res = pinned
             ? await fetchPinned(current, { method, headers: h, body: payload, signal: sig })
-            : await fetch(current, { method, headers: h, body: payload, signal: sig, redirect: publicOnly ? 'manual' : 'follow' });
+            : await fetch(current, { method, headers: h, body: payload, signal: sig, redirect: publicOnly || credentialed ? 'manual' : 'follow' });
         } catch (err) {
           if (signal?.aborted) throw err;
           // Name the real cause (TLS, DNS, reset, timeout…): "Error" alone is undiagnosable.
           const why = [err.cause?.code, err.cause?.message, err.name === 'TimeoutError' ? 'timed out' : null, err.message].filter((x) => x && x !== 'Error' && x !== 'fetch failed')[0] || 'connection failed';
           throw new HttpError(`Network error for ${new URL(current).host}: ${why}`, { url: current, network: true });
         }
-        if (publicOnly && res.status >= 300 && res.status < 400 && res.headers.get('location')) {
+        if ((publicOnly || credentialed) && res.status >= 300 && res.status < 400 && res.headers.get('location')) {
           if (hop >= redirects) throw new HttpError('Too many redirects', { url: current });
-          current = new URL(res.headers.get('location'), current).toString();
+          const nextUrl = new URL(res.headers.get('location'), current);
+          if (credentialed && nextUrl.origin !== new URL(current).origin) {
+            throw new HttpError(`Refusing to follow a redirect from ${new URL(current).host} to ${nextUrl.host} with credentials`, { url: current, permanent: true });
+          }
+          current = nextUrl.toString();
           continue;
         }
         break;

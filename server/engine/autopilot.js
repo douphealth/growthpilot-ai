@@ -6,7 +6,7 @@ import { analyzeSite, latestAnalysis } from './analyze.js';
 import { discover } from './discover.js';
 import { scoreSite } from './score.js';
 import { generateContent } from './content.js';
-import { createAction, EXECUTABLE, HaltedError, CooldownError } from './actions.js';
+import { createAction, EXECUTABLE, HaltedError, CooldownError, PacingError } from './actions.js';
 import { optimizeSite } from './optimize.js';
 import { daysSince } from '../lib/text.js';
 import { logger, emit } from '../lib/log.js';
@@ -14,13 +14,14 @@ import { BudgetExceededError, LlmUnavailableError } from '../llm/index.js';
 import { NeedsWriterError } from './drafts.js';
 import { rulesHold } from './policy.js';
 import { cohortOf, targetPageOf } from './experiment.js';
-import { MATURITY_DAYS } from './value.js';
+import { MATURITY_DAYS, parseValue } from './value.js';
+import { paceRoom } from './actions.js';
+import { channelFit } from './fit.js';
 
 const today = () => new Date().toISOString().slice(0, 10);
 
-// Hard caps on work waiting for a human, per site. A cycle never pushes past them.
-export const MAX_PENDING_APPROVALS = 10;
-export const MAX_PENDING_MANUAL = 15;
+// Hard caps on work waiting for a human, per site (settings.autopilot.max_pending_*). A cycle
+// never pushes past them; createAction enforces them for work prepared by hand too.
 
 export function siteState(site) {
   return parseJson(site.autopilot_state, {});
@@ -42,7 +43,8 @@ export function scheduleMonitors(siteId) {
     state.last_monitor_date = today();
   }
   const lastVis = q.get('SELECT MAX(created_at) AS t FROM visibility_runs WHERE site_id = ?', siteId).t;
-  if (!lastVis || daysSince(lastVis) >= s.autopilot.visibility_every_days) {
+  // 0 = off (the default: aeo-optimization owns AI-visibility measurement).
+  if (s.autopilot.visibility_every_days > 0 && (!lastVis || daysSince(lastVis) >= s.autopilot.visibility_every_days)) {
     jobs.push(enqueue('visibility_run', { siteId }, { dedupeKey: `visibility:${siteId}`, siteId, maxAttempts: 2 }));
   }
   saveState(siteId, state);
@@ -75,6 +77,15 @@ export function eligibleCandidates(siteId, s = getSettings().autopilot) {
   const pausedList = [...paused];
   const site = q.get('SELECT * FROM sites WHERE id = ?', siteId);
   const cooledList = [...cooled];
+  // Only channels that fit this site's audience, and only work worth the owner's time: the
+  // expected value per hour must reach the absolute bar for the site's value unit.
+  const fit = channelFit(site).channels;
+  const bar = getSettings().value_bar || {};
+  const worth = (o) => {
+    const ev = parseValue(o.expected_value);
+    if (!ev || ev.objective !== 'referral') return true;
+    return ev.per_hour >= (bar[ev.unit] ?? 0);
+  };
   // Destination rules are checked in code, so pages are read until 200 eligible ones are
   // found: a run of held destinations at the top can never starve the rest.
   const candidates = [];
@@ -87,7 +98,7 @@ export function eligibleCandidates(siteId, s = getSettings().autopilot) {
       siteId, s.min_score, JSON.stringify(pausedList), JSON.stringify(cooledList), offset,
     );
     // Pages in the holdout group are left alone so promotion's effect can be measured.
-    candidates.push(...page.filter((o) => !rulesHold(o) && cohortOf(site, targetPageOf(o, site)) !== 'holdout').slice(0, 200 - candidates.length));
+    candidates.push(...page.filter((o) => fit.has(o.channel) && worth(o) && !rulesHold(o) && cohortOf(site, targetPageOf(o, site)) !== 'holdout').slice(0, 200 - candidates.length));
     if (page.length < 200) break;
   }
   return { candidates, cooldownSince };
@@ -146,13 +157,21 @@ export async function runCycle(siteId, { signal } = {}) {
     await analyzeSite(siteId, { signal });
     analysis = latestAnalysis(siteId);
   }
-  const disc = await discover(siteId, { signal });
-  scoreSite(siteId);
-
-  const { candidates } = eligibleCandidates(siteId, s);
-
+  // Room first: with the waiting-work caps or this week's pace already used up, nothing could
+  // be added, so discovery (outbound requests, and AI spend where used) is not run at all.
   const pendingApprovals = q.get(`SELECT COUNT(*) AS n FROM actions WHERE site_id = ? AND status = 'pending_approval'`, siteId).n;
   const pendingManual = q.get(`SELECT COUNT(*) AS n FROM actions WHERE site_id = ? AND status = 'manual_todo'`, siteId).n;
+  const room = paceRoom(siteId);
+  const capRoom = Math.max(0, s.max_pending_approvals - pendingApprovals) + Math.max(0, s.max_pending_manual - pendingManual);
+  let disc = { inserted: 0, skipped_for_room: true };
+  if (room > 0 && capRoom > 0) {
+    disc = await discover(siteId, { signal });
+    scoreSite(siteId);
+  } else {
+    log.info(`Discovery skipped: ${room === 0 ? 'this week\'s pace for the site is used up' : 'waiting work is at its caps'}`);
+  }
+
+  const { candidates } = room > 0 && capRoom > 0 ? eligibleCandidates(siteId, s) : { candidates: [] };
   // The lane is the mode the action will really get: a connected integration whose channel is
   // set to manual publishing produces a manual task, not an automated action.
   const approval = getSettings().approval;
@@ -166,9 +185,11 @@ export async function runCycle(siteId, { signal } = {}) {
   // work waiting for a person. Skipped candidates (cooldown, blocked draft, needs a writer,
   // duplicate target) are backfilled from the next best in the same lane.
   const quota = {
-    exec: Math.max(0, Math.min(s.max_actions_per_cycle, MAX_PENDING_APPROVALS - pendingApprovals)),
-    manual: Math.max(0, Math.min(s.max_manual_tasks_per_cycle, MAX_PENDING_MANUAL - pendingManual)),
+    exec: Math.max(0, Math.min(s.max_actions_per_cycle, s.max_pending_approvals - pendingApprovals, room)),
+    manual: Math.max(0, Math.min(s.max_manual_tasks_per_cycle, s.max_pending_manual - pendingManual, room)),
   };
+  // Both lanes share the week's room: never prepare more than it allows in all.
+  if (quota.exec + quota.manual > room) quota.manual = Math.max(0, room - quota.exec);
   // Bounded: at most this many drafts are attempted per cycle, however many are skipped.
   const maxTries = 3 * (quota.exec + quota.manual) + 3;
   const cooldownDays = getSettings().same_target_cooldown_days;
@@ -195,6 +216,11 @@ export async function runCycle(siteId, { signal } = {}) {
           awaitingWriter++;
           return 'free';
         }
+        if (err instanceof PacingError) {
+          // The site's weekly pace is used up: nothing more can be prepared this cycle.
+          log.info(err.message);
+          return 'stop';
+        }
         if (err instanceof CooldownError) {
           skipped.cooldown++;
           log.info(`Skipped opportunity #${o.id}: ${err.message}`);
@@ -220,13 +246,14 @@ export async function runCycle(siteId, { signal } = {}) {
 
   // Adaptive frequency and stopping conditions.
   const qualified = candidates.length;
-  state.empty_cycles = qualified === 0 && disc.inserted === 0 ? (state.empty_cycles || 0) + 1 : 0;
+  // A cycle that had no room is not an empty one: the queue is full, not the niche.
+  if (!disc.skipped_for_room) state.empty_cycles = qualified === 0 && disc.inserted === 0 ? (state.empty_cycles || 0) + 1 : 0;
   const recent = q.all(`SELECT status FROM actions WHERE site_id = ? AND created_by = 'autopilot' AND status IN ('published', 'verified', 'failed', 'submitted') ORDER BY updated_at DESC LIMIT ?`, siteId, s.pause_after_consecutive_failures);
   const failingStreak = recent.length >= s.pause_after_consecutive_failures && recent.every((r) => r.status === 'failed');
-  const intervalH = Math.min(s.max_interval_hours, s.base_interval_hours * 2 ** Math.min(state.empty_cycles, 3));
+  const intervalH = Math.min(s.max_interval_hours, s.base_interval_hours * 2 ** Math.min(state.empty_cycles || 0, 3));
   state.cycles = (state.cycles || 0) + 1;
   state.interval_hours = intervalH;
-  state.last_summary = { at: now(), new_opportunities: disc.inserted, qualified, actions_created: created, generation_stopped: generationStopped, awaiting_writer: awaitingWriter, skipped, sources: disc.report };
+  state.last_summary = { at: now(), new_opportunities: disc.inserted, qualified, actions_created: created, generation_stopped: generationStopped, awaiting_writer: awaitingWriter, skipped, sources: disc.report, room_this_week: room, discovery_skipped: Boolean(disc.skipped_for_room) };
   // Re-read: the user may have switched Autopilot off while this cycle ran. A cycle may
   // pause Autopilot, but it must never switch it back on.
   const current = q.get('SELECT autopilot, autopilot_state FROM sites WHERE id = ?', siteId);

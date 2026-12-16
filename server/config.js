@@ -16,7 +16,9 @@ export const config = {
   // First-time setup must present this token when set. Public deployments (Cloudflare)
   // require one, so nobody who finds the URL first can claim the workspace.
   setupToken: process.env.GP_SETUP_TOKEN || '',
-  requireSetupToken: process.env.GP_REQUIRE_SETUP_TOKEN === '1',
+  // Also required whenever the server listens beyond this machine (e.g. Docker's 0.0.0.0):
+  // whoever reaches it first could otherwise claim the workspace.
+  requireSetupToken: process.env.GP_REQUIRE_SETUP_TOKEN === '1' || !isLoopback(process.env.HOST || '127.0.0.1'),
   // Allow fetching private/loopback addresses (only for local testing fixtures).
   allowPrivateFetch: process.env.GP_ALLOW_PRIVATE_FETCH === '1',
   // Base URL overrides exist only so tests can point connectors at local mock servers.
@@ -33,9 +35,13 @@ export const config = {
     githubRaw: process.env.GP_GITHUB_RAW || 'https://raw.githubusercontent.com',
   },
   userAgent: 'GrowthPilotAI/1.0 (self-hosted; policy-aware promotion assistant)',
-  sessionTtlHours: Number(process.env.GP_SESSION_TTL_HOURS || 24 * 7),
+  sessionTtlHours: Number(process.env.GP_SESSION_TTL_HOURS || 24),
   isTest: process.env.NODE_ENV === 'test',
 };
+
+export function isLoopback(host) {
+  return ['127.0.0.1', 'localhost', '::1', '[::1]'].includes(String(host).toLowerCase());
+}
 
 function parseTrustProxy(v) {
   if (!v) return 'loopback';
@@ -65,7 +71,11 @@ export function configProblems(c = config, env = process.env) {
   if (env.GP_BACKUP_KEY && env.GP_BACKUP_KEY.length < 32) problems.push('GP_BACKUP_KEY must be at least 32 characters');
   if (env.GP_BACKUP_S3_ENDPOINT && !(env.GP_BACKUP_S3_BUCKET && env.GP_BACKUP_S3_ACCESS_KEY_ID && env.GP_BACKUP_S3_SECRET_ACCESS_KEY)) problems.push('GP_BACKUP_S3_ENDPOINT needs GP_BACKUP_S3_BUCKET, GP_BACKUP_S3_ACCESS_KEY_ID and GP_BACKUP_S3_SECRET_ACCESS_KEY');
   if (!(c.workerConcurrency >= 1 && c.workerConcurrency <= 20)) problems.push('GP_WORKER_CONCURRENCY must be 1-20');
-  if (!(c.sessionTtlHours > 0)) problems.push('GP_SESSION_TTL_HOURS must be a positive number');
+  if (!(c.sessionTtlHours > 0 && c.sessionTtlHours <= 24 * 30)) problems.push('GP_SESSION_TTL_HOURS must be between 0 and 720');
+  // Connector base URLs carry API keys: outside tests they must use HTTPS.
+  if (!c.isTest && !c.allowPrivateFetch) {
+    for (const [k, v] of Object.entries(c.apiBase || {})) if (!/^https:\/\//.test(v)) problems.push(`The ${k} API base URL must use https:// (${v})`);
+  }
   return problems;
 }
 

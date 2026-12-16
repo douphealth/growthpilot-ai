@@ -137,7 +137,8 @@ export function expectedValue(o, factors, model, automated) {
   const relevanceRatio = (factors.relevance ?? 0.6) / 0.6;
   const KIND_REF = 0.5; // traffic factor of a typical opportunity, see score.js
   const reachRatio = (factors.traffic ?? KIND_REF) / KIND_REF;
-  const multiplier = Math.min(3, Math.max(0.1, relevanceRatio * reachRatio));
+  // No reach at all (an own account with no followers) means no visits, not a floor of 10%.
+  const multiplier = factors.traffic === 0 ? 0 : Math.min(3, Math.max(0.1, relevanceRatio * reachRatio));
 
   const st = model.channels[o.channel];
   // Two-level shrinkage. The channel's record across the owner's other sites (niche-weighted)
@@ -186,7 +187,7 @@ export function expectedValue(o, factors, model, automated) {
   };
 }
 
-/** Value-per-hour mapped to 0..100 against the site's median (50 = median opportunity). */
+/** Value-per-hour mapped to 0..100 against a reference (the owner's value bar; 50 = exactly at the bar). */
 export function valueScore(perHour, median) {
   if (!(median > 0)) return perHour > 0 ? 100 : 0;
   return 100 * (perHour / (perHour + median));

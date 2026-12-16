@@ -22,6 +22,7 @@ const { wilson, visibilitySummary } = await import('../server/engine/visibility.
 const { fetchPinned } = await import('../server/lib/http.js');
 const { createApp } = await import('../server/index.js');
 openDb(':memory:');
+await (await import('./legacy-limits.js')).legacyWorkspace(q);
 loadMasterKey();
 
 const iso = (daysAgo = 0) => new Date(Date.now() - daysAgo * 86400_000).toISOString();

@@ -27,6 +27,7 @@ const demand = await import('../server/engine/demand.js');
 const { targetPageFor } = await import('../server/engine/content.js');
 const { CONNECTORS } = await import('../server/connectors/index.js');
 openDb(':memory:');
+await (await import('./legacy-limits.js')).legacyWorkspace(q);
 
 const ts = () => new Date().toISOString();
 const daysAgo = (n) => new Date(Date.now() - n * 86400_000).toISOString();
@@ -35,12 +36,14 @@ let siteId;
 
 before(() => {
   siteId = Number(q.run(`INSERT INTO sites (url, domain, name, created_at, updated_at) VALUES ('https://pixel.test/', 'pixel.test', 'PixelPress', ?, ?)`, ts(), ts()).lastInsertRowid);
+  // Relevance is a gate (no prior can stand in for it): the site has topics, the threads match them.
+  q.run(`INSERT INTO analyses (site_id, method, data, page, created_at) VALUES (?, 'heuristic', ?, '{}', ?)`, siteId, JSON.stringify({ keywords: ['pixel art'], niche: 'pixel art' }), ts());
 });
 after(() => mock.close());
 
 const addOpp = (o) => Number(q.run(
   `INSERT INTO opportunities (site_id, channel, kind, title, source, dedupe_key, status, details, signals, compliance, discovered_at, updated_at) VALUES (?, ?, ?, ?, 'test', ?, ?, ?, ?, ?, ?, ?)`,
-  siteId, o.channel, o.kind || 'discussion', o.title || 'thread', `k${++seq}`, o.status || 'new', JSON.stringify(o.details || {}), JSON.stringify(o.signals || { relevancePrior: 0.8, audiencePrior: 0.5 }), JSON.stringify({ risk: 0.3 }), ts(), ts(),
+  siteId, o.channel, o.kind || 'discussion', o.title || 'pixel art thread', `k${++seq}`, o.status || 'new', JSON.stringify(o.details || {}), JSON.stringify(o.signals || { relevancePrior: 0.8, audiencePrior: 0.5 }), JSON.stringify({ risk: 0.3 }), ts(), ts(),
 ).lastInsertRowid);
 const addAction = (channel, oppId, finishedDaysAgo, predicted) => Number(q.run(
   `INSERT INTO actions (site_id, opportunity_id, connector, channel, type, mode, status, idempotency_key, created_by, created_at, updated_at, finished_at, predicted)

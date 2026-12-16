@@ -6,6 +6,7 @@ import os from 'node:os';
 import path from 'node:path';
 import crypto from 'node:crypto';
 import { startMockServer } from './mock-server.js';
+import { useLegacyLimits, allChannels } from './legacy-limits.js';
 
 const mock = await startMockServer();
 const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'gp-e2e-'));
@@ -56,6 +57,7 @@ const runDueJobs = async () => {
 
 before(async () => {
   openDb(path.join(dataDir, 'test.db'));
+  await useLegacyLimits();
   server = createApp().listen(0, '127.0.0.1');
   await new Promise((r) => server.once('listening', r));
   api = `http://127.0.0.1:${server.address().port}/api`;
@@ -83,9 +85,16 @@ test('auth: setup, CSRF and session enforcement', async () => {
 });
 
 test('integrations: secrets encrypted at rest, connection tests', async () => {
-  const m = await call('POST', '/integrations', { connector: 'mastodon', values: { instanceUrl: `${mock.base}/masto`, accessToken: 'masto-secret-token' } });
+  // A service URL that receives credentials must be HTTPS unless marked as a private, self-hosted server.
+  const plain = await call('POST', '/integrations', { connector: 'mastodon', values: { instanceUrl: `${mock.base}/masto`, accessToken: 'masto-secret-token' } });
+  assert.equal(plain.status, 400);
+  assert.match(plain.body.error, /https/);
+  const m = await call('POST', '/integrations', { connector: 'mastodon', values: { instanceUrl: `${mock.base}/masto`, accessToken: 'masto-secret-token', allowPrivate: true } });
   assert.equal(m.status, 200);
-  const d = await call('POST', '/integrations', { connector: 'devto', values: { apiKey: 'dev-key' } });
+  // DEV posts are drafts unless the owner opts in to live publishing; this suite opts in to test verification.
+  const { CONNECTORS } = await import('../server/connectors/index.js');
+  assert.equal(CONNECTORS.devto.fields.find((f) => f.key === 'publishAsDraft').default, true);
+  const d = await call('POST', '/integrations', { connector: 'devto', values: { apiKey: 'dev-key', publishAsDraft: false } });
   await call('POST', '/integrations', { connector: 'indexnow', values: { key: mock.state.indexnowKey } });
   const row = q.get('SELECT secret, public FROM integrations WHERE id = ?', m.body.id);
   assert.ok(row.secret.startsWith('v1:'));
@@ -106,6 +115,7 @@ test('bulk add + analysis (LLM structured output, unverifiable competitor droppe
   assert.equal(r.body.filter((x) => x.created).length, 1, 'duplicates are de-duplicated');
   assert.ok(r.body.find((x) => x.error), 'invalid URLs are reported, not fatal');
   siteId = r.body[0].id;
+  await allChannels(q, siteId);
   await runDueJobs();
   const s = await call('GET', `/sites/${siteId}`);
   assert.equal(s.body.site.status, 'ready');
@@ -182,6 +192,10 @@ test('dev.to: a republication carries the original page as canonical; verify lin
 });
 
 test('indexnow: auto mode executes without approval; acceptance is not "published"', async () => {
+  // Nothing is unattended by default; the owner switches IndexNow to auto explicitly.
+  const { getSettings, updateSettings } = await import('../server/settings.js');
+  assert.equal(getSettings().approval.indexnow, 'approval');
+  updateSettings({ approval: { indexnow: 'auto' } });
   const o = opp('indexnow', 'indexing');
   await call('POST', `/opportunities/${o.id}/generate`);
   await runDueJobs();
@@ -359,7 +373,12 @@ test('emergency stop halts execution; rate limits defer instead of failing', asy
   await runDueJobs();
   const content = q.get(`SELECT * FROM contents WHERE opportunity_id = ? AND status = 'draft'`, o.id);
   assert.ok(content, 'second distinct draft generated');
-  await call('PUT', '/settings', { approval: { mastodon: 'auto' } });
+  // Switching a channel to unattended publishing needs the password again.
+  const noPw = await call('PUT', '/settings', { approval: { mastodon: 'auto' } });
+  assert.equal(noPw.status, 403);
+  assert.equal(noPw.body.needs_password, true);
+  assert.equal((await call('PUT', '/settings', { approval: { mastodon: 'auto' }, confirm_password: 'wrong password!' })).status, 403);
+  assert.equal((await call('PUT', '/settings', { approval: { mastodon: 'auto' }, confirm_password: 'correct horse battery' })).status, 200);
   await call('POST', '/kill-switch', { on: true });
   const action = (await call('POST', `/contents/${content.id}/action`)).body;
   assert.equal(action.status, 'approved');
@@ -474,7 +493,8 @@ async function mastodonDraft(body) {
 }
 
 test('P0: approval validates and freezes the final payload; publishing sends only that', async () => {
-  await call('PUT', '/settings', { approval: { mastodon: 'approval' }, rate_limits: { mastodon: { per_hour: 100, per_day: 100 } } });
+  const set = await call('PUT', '/settings', { approval: { mastodon: 'approval' }, rate_limits: { mastodon: { per_hour: 60, per_day: 100 } }, confirm_password: 'correct horse battery' });
+  assert.equal(set.status, 200, JSON.stringify(set.body));
   const content = await mastodonDraft('I built PixelPress because hero images kept blowing our page weight budget. It recompresses PNG and JPEG files without visible loss and runs as a GitHub Action. What do you use for this? #WebPerf');
   const action = (await call('POST', `/contents/${content.id}/action`)).body;
   assert.equal(action.status, 'pending_approval');
@@ -607,7 +627,8 @@ test('opportunities expire when their thread is old or discovery stops confirmin
 });
 
 test('Autopilot never pushes waiting work past its caps, even when it starts just below them', async () => {
-  const { MAX_PENDING_MANUAL } = await import('../server/engine/autopilot.js');
+  const { getSettings } = await import('../server/settings.js');
+  const MAX_PENDING_MANUAL = getSettings().autopilot.max_pending_manual;
   const manualNow = () => q.get(`SELECT COUNT(*) AS n FROM actions WHERE site_id = ? AND status = 'manual_todo'`, siteId).n;
   const filler = [];
   while (manualNow() < MAX_PENDING_MANUAL - 1) filler.push(insertAction({ status: 'manual_todo' }));

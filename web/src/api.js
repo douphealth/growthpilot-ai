@@ -10,7 +10,7 @@ export async function api(path, { method = 'GET', body, signal } = {}) {
   });
   if (res.status === 401 && !path.startsWith('/auth')) window.dispatchEvent(new Event('gp:unauthorized'));
   const data = await res.json().catch(() => null);
-  if (!res.ok) throw new Error(data?.error || `Request failed (${res.status})`);
+  if (!res.ok) throw Object.assign(new Error(data?.error || `Request failed (${res.status})`), { status: res.status, data });
   return data;
 }
 

@@ -1,7 +1,8 @@
 import express from 'express';
 import { q, now, parseJson } from '../db.js';
 import { config } from '../config.js';
-import { getSettings, updateSettings, isKilled } from '../settings.js';
+import { getSettings, updateSettings, isKilled, riskyChanges } from '../settings.js';
+import { channelFit, setChannelFit, ALL_CHANNELS, defaultFit } from '../engine/fit.js';
 import { randomToken } from '../lib/crypto.js';
 import { bus, logger, emit } from '../lib/log.js';
 import { enqueue, queueStats, retryJob, cancelJob } from '../jobs/queue.js';
@@ -10,7 +11,7 @@ import { listIntegrations, saveIntegration, deleteIntegration, loadIntegration, 
 import { addSites, latestAnalysis } from '../engine/analyze.js';
 import { recheckContent, specFor, createManualContent } from '../engine/content.js';
 import { draftableWithoutAi } from '../engine/drafts.js';
-import { createAction, approveAction, rejectAction, completeManual, getAction } from '../engine/actions.js';
+import { createAction, approveAction, rejectAction, completeManual, getAction, paceRoom, paceDelay } from '../engine/actions.js';
 import { setAutopilot } from '../engine/autopilot.js';
 import { visibilitySummary, aeoGaps } from '../engine/visibility.js';
 import { spentTodayUsd, llmAvailable } from '../llm/index.js';
@@ -23,7 +24,7 @@ import { exportSnapshot } from '../engine/backup.js';
 import { backupStatus } from '../engine/offsite.js';
 import { liftReport } from '../engine/experiment.js';
 import { campaignOut, saveCampaign } from '../engine/campaigns.js';
-import { adminExists, setupAdmin, setupTokenRequired, login, logout, isAuthenticated, requireAuth, changePassword } from './auth.js';
+import { adminExists, setupAdmin, setupTokenRequired, login, logout, isAuthenticated, requireAuth, changePassword, confirmPassword } from './auth.js';
 
 const h = (fn) => async (req, res) => {
   try {
@@ -32,7 +33,7 @@ const h = (fn) => async (req, res) => {
   } catch (err) {
     const status = err.status || (err.permanent ? 400 : 500);
     if (status >= 500) logger('api').error(`${req.method} ${req.path}: ${err.message}`);
-    if (!res.headersSent) res.status(status).json({ error: err.message });
+    if (!res.headersSent) res.status(status).json({ error: err.message, ...(err.needs_password ? { needs_password: true, changes: err.changes } : {}) });
   }
 };
 const bad = (msg, status = 400) => Object.assign(new Error(msg), { status });
@@ -205,10 +206,24 @@ export function apiRouter() {
     };
   }));
 
+  // Which channels fit this site's audience (owner's list, or the default derived from its analysis).
+  r.get('/sites/:id/channels', h((req) => {
+    const site = mustSite(id(req));
+    const fit = channelFit(site);
+    const pd = paceDelay(site.id);
+    const pace = getSettings().pacing;
+    return {
+      channels: [...fit.channels], source: fit.source, all: ALL_CHANNELS, default: defaultFit(latestAnalysis(site.id)?.data),
+      // This week's pace: touches that can still be prepared, and when the next send may go out.
+      pace: { room: paceRoom(site.id), per_week: pace.per_site_per_week, next_send_at: pd.ms ? new Date(Date.now() + pd.ms).toISOString() : null, reason: pd.reason || null },
+    };
+  }));
+
   r.patch('/sites/:id', h((req) => {
     const site = mustSite(id(req));
     const b = req.body || {};
     if ('autopilot' in b) setAutopilot(site.id, Boolean(b.autopilot));
+    if ('channel_fit' in b) setChannelFit(site.id, b.channel_fit);
     const fields = {};
     if ('name' in b) fields.name = String(b.name).slice(0, 200);
     if ('gsc_property' in b) fields.gsc_property = b.gsc_property || null;
@@ -542,6 +557,20 @@ export function apiRouter() {
     if (!def) throw bad('Unknown connector');
     const values = { ...(b.values || {}) };
     for (const f of def.fields) if (f.generate === 'hex32' && !values[f.key] && !b.id) values[f.key] = randomToken(24).replace(/[^a-zA-Z0-9]/g, '').slice(0, 32);
+    // Service URLs receive this integration's credentials: HTTPS only, unless the owner marks the
+    // integration as self-hosted on a private network.
+    const prev = b.id ? loadIntegration(b.connector, Number(b.id))?.config || {} : {};
+    const allowPrivate = (values.allowPrivate ?? prev.allowPrivate) === true;
+    for (const f of def.fields) {
+      if (f.type !== 'url' || !values[f.key]) continue;
+      let u;
+      try {
+        u = new URL(values[f.key]);
+      } catch {
+        throw bad(`${f.label} is not a valid URL`);
+      }
+      if (u.protocol !== 'https:' && !(allowPrivate && u.protocol === 'http:')) throw bad(`${f.label} must start with https:// (tick "self-hosted on a private network" for a local server)`);
+    }
     const iid = saveIntegration({ id: b.id, connector: b.connector, label: b.label, values });
     logger('integrations').info(`${def.name} integration ${b.id ? 'updated' : 'added'}`);
     return { id: iid };
@@ -554,6 +583,17 @@ export function apiRouter() {
     try {
       const detail = await CONNECTORS[row.connector].test(integ.config, integ);
       setIntegrationStatus(integ.id, 'ok');
+      // Own social accounts: record the real follower count, which discovery uses as reach.
+      if (CONNECTORS[row.connector].followers) {
+        try {
+          const n = await CONNECTORS[row.connector].followers(integ.config);
+          const cur = q.get('SELECT public FROM integrations WHERE id = ?', integ.id);
+          q.run('UPDATE integrations SET public = ? WHERE id = ?', JSON.stringify({ ...parseJson(cur?.public, {}), followers: n, followers_at: now() }), integ.id);
+          return { ok: true, detail: `${detail} · ${n} followers` };
+        } catch (err) {
+          return { ok: true, detail: `${detail} (follower count unavailable: ${err.message})` };
+        }
+      }
       return { ok: true, detail };
     } catch (err) {
       setIntegrationStatus(integ.id, 'error', err.message);
@@ -577,8 +617,22 @@ export function apiRouter() {
   // ---------- settings & controls
   r.get('/settings', h(() => getSettings()));
   r.put('/settings', h((req) => {
-    const patch = req.body || {};
+    const patch = { ...(req.body || {}) };
     delete patch.kill_switch;
+    const password = patch.confirm_password;
+    delete patch.confirm_password;
+    // Loosening a safety limit needs the admin password again, not only a live session.
+    let risky;
+    try {
+      risky = riskyChanges(patch);
+    } catch (err) {
+      if (!err.status) err.status = 400;
+      throw err;
+    }
+    if (risky.length) {
+      if (!password) throw Object.assign(new Error(`Confirm with your password: ${risky.join('; ')}`), { status: 403, needs_password: true, changes: risky });
+      confirmPassword(req, password);
+    }
     let out;
     try {
       out = updateSettings(patch);
@@ -587,7 +641,7 @@ export function apiRouter() {
       if (!err.status) err.status = 400;
       throw err;
     }
-    logger('settings').info(`Settings updated: ${Object.keys(patch).join(', ')}`);
+    logger('settings').info(`Settings updated: ${Object.keys(patch).join(', ')}${risky.length ? ` (confirmed: ${risky.join('; ')})` : ''}`);
     return out;
   }));
   r.post('/kill-switch', h((req) => {

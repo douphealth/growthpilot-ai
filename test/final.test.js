@@ -42,6 +42,7 @@ const { siteTopCtr, DEFAULT_TOP3_CTR } = await import('../server/engine/demand.j
 const { cachedJson } = await import('../server/lib/cache.js');
 const { checkQuality } = await import('../server/engine/quality.js');
 openDb(':memory:');
+await (await import('./legacy-limits.js')).legacyWorkspace(q);
 loadMasterKey();
 
 const iso = (daysAgo = 0) => new Date(Date.now() - daysAgo * 86400_000).toISOString();

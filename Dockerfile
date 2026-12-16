@@ -8,7 +8,8 @@ COPY . .
 RUN npm run build && npm prune --omit=dev
 
 FROM node:24-slim
-ENV NODE_ENV=production HOST=0.0.0.0 PORT=8787 GP_DATA_DIR=/data GP_TRUST_PROXY=1
+# Listening on 0.0.0.0, so first-time setup needs GP_SETUP_TOKEN (pass it with -e at run time).
+ENV NODE_ENV=production HOST=0.0.0.0 PORT=8787 GP_DATA_DIR=/data GP_TRUST_PROXY=1 GP_REQUIRE_SETUP_TOKEN=1
 WORKDIR /app
 COPY --from=build --chown=node:node /app/package.json ./
 COPY --from=build --chown=node:node /app/node_modules ./node_modules

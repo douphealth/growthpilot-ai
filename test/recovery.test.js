@@ -17,6 +17,7 @@ const { optimizeSite } = await import('../server/engine/optimize.js');
 const { isPrivateIp } = await import('../server/lib/http.js');
 const { CONNECTORS } = await import('../server/connectors/index.js');
 openDb(':memory:');
+await (await import('./legacy-limits.js')).legacyWorkspace(q);
 loadMasterKey();
 
 const ts = () => new Date().toISOString();
@@ -47,8 +48,8 @@ before(() => {
   siteB = addSite('b.test');
 });
 
-test('an action and its execution job are written in one transaction', () => {
-  q.run(`INSERT INTO settings (key, value, updated_at) VALUES ('approval', '{"mastodon":"auto"}', ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value`, ts());
+test('an action and its execution job are written in one transaction', async () => {
+  (await import('../server/settings.js')).updateSettings({ approval: { mastodon: 'auto' } });
   q.run(`INSERT INTO integrations (connector, label, secret, public, status, created_at, updated_at) VALUES ('mastodon', 'm', ?, '{}', 'ok', ?, ?)`, encrypt({ instance: 'https://m.test', token: 'x' }), ts(), ts());
   const opp = addOpp(siteA, { channel: 'directory', kind: 'listing' });
   const content = addContent(siteA, opp);
@@ -110,15 +111,15 @@ test('fair scheduling: a site with jobs already running does not starve another 
   q.run(`UPDATE jobs SET status = 'done' WHERE status = 'running'`);
 });
 
-test('portfolio cooldown is enforced where the action is created, across sites', () => {
-  q.run(`UPDATE settings SET value = '{"directory":"manual"}' WHERE key = 'approval'`);
+test('portfolio cooldown is enforced where the action is created, across sites, for people too', async () => {
+  (await import('../server/settings.js')).updateSettings({ approval: { directory: 'manual' } });
   const c1 = addContent(siteA, addOpp(siteA, { channel: 'directory', kind: 'listing', target: 'producthunt' }));
   const c2 = addContent(siteB, addOpp(siteB, { channel: 'directory', kind: 'listing', target: 'producthunt' }));
   actions.createAction(c1, { createdBy: 'autopilot', cooldownDays: 30 });
   assert.throws(() => actions.createAction(c2, { createdBy: 'autopilot', cooldownDays: 30 }), actions.CooldownError);
   assert.equal(q.get(`SELECT COUNT(*) AS n FROM actions a JOIN opportunities o ON o.id = a.opportunity_id WHERE o.target = 'producthunt'`).n, 1);
-  // A person acting by hand is not held by Autopilot's cooldown.
-  actions.createAction(c2, { createdBy: 'user' });
+  // The same pacing rules hold for actions a person prepares by hand.
+  assert.throws(() => actions.createAction(c2, { createdBy: 'user' }), actions.CooldownError);
 });
 
 test('monitoring: a failing step is retried on its own; the others are not rerun', async () => {

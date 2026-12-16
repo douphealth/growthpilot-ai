@@ -375,6 +375,14 @@ const MIGRATIONS = [
   ALTER TABLE actions ADD COLUMN campaign_id INTEGER;
   ALTER TABLE llm_usage ADD COLUMN campaign_id INTEGER;
   `,
+  // v9 — failed sign-ins kept across restarts; sessions stored hashed (old raw ones dropped);
+  // per-site channel list (which channels fit this site's audience)
+  `
+  CREATE TABLE IF NOT EXISTS login_failures (ip TEXT NOT NULL, at TEXT NOT NULL);
+  CREATE INDEX IF NOT EXISTS idx_login_failures_at ON login_failures(at);
+  DELETE FROM sessions;
+  ALTER TABLE sites ADD COLUMN channel_fit TEXT;
+  `,
 ];
 
 let db;
