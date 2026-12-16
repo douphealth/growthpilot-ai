@@ -132,6 +132,16 @@ export default function Settings() {
         </div>
       </Card>
 
+      <Card title="Measurement and coordination">
+        <div className="grid gap-4 sm:grid-cols-3">
+          <NumberField label="Holdout share" step={0.05} max={0.5} value={s.experiments.holdout_share} onChange={(v) => set('experiments.holdout_share', v)} help="Share of pages Autopilot leaves alone so promotion's effect on search clicks can be measured. 0 turns the test off. Needs Search Console." />
+          <NumberField label="Test window (days)" min={14} max={90} value={s.experiments.window_days} onChange={(v) => set('experiments.window_days', v)} help="Clicks compared over this many days before and after promotion." />
+          <Field label="Publish IndexNow claims" help="Serves /coord/<domain>.json in the shared portfolio-coord/1 format so sibling engines can skip URLs GrowthPilot already sent. Public: lists the URLs and days only.">
+            <label className="flex items-center gap-2 pt-2 text-sm"><input type="checkbox" className="size-4 accent-accent" checked={!!s.siblings.publish} onChange={(e) => set('siblings.publish', e.target.checked)} />Publish</label>
+          </Field>
+        </div>
+      </Card>
+
       <Card title="AI visibility measurement">
         <div className="grid gap-4 sm:grid-cols-2">
           <NumberField label="Samples per prompt and provider" min={1} max={5} value={s.visibility.samples} onChange={(v) => set('visibility.samples', v)} help="AI answers vary; more samples give steadier rates at higher cost." />

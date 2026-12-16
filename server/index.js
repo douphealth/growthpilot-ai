@@ -9,6 +9,8 @@ import { logger } from './lib/log.js';
 import { apiRouter } from './api/routes.js';
 import { startWorker, stopWorker } from './jobs/worker.js';
 import { readiness, versionInfo } from './engine/health.js';
+import { getSettings } from './settings.js';
+import { ownCoordDoc } from './engine/siblings.js';
 
 const log = logger('server');
 
@@ -36,13 +38,22 @@ export function createApp({ serveStatic = true } = {}) {
     const r = readiness();
     res.status(r.ready ? 200 : 503).json(r);
   });
+  // Public, read-only: this workspace's IndexNow claims for sibling engines (off unless enabled).
+  app.get('/coord/:file', (req, res) => {
+    const m = /^([a-z0-9.-]+)\.json$/i.exec(req.params.file);
+    const doc = m && getSettings().siblings?.publish === true ? ownCoordDoc(q, m[1]) : null;
+    if (!doc) return res.status(404).json({ error: 'Not published' });
+    res.setHeader('cache-control', 'public, max-age=300');
+    return res.json(doc);
+  });
   app.use('/api', apiRouter());
   const dist = path.join(config.root, 'web', 'dist');
   if (!serveStatic) {
     // Static files are served by the host (Cloudflare assets).
   } else if (fs.existsSync(dist)) {
     app.use(express.static(dist, { index: false, maxAge: '1h' }));
-    app.get(/^\/(?!api\/).*/, (req, res) => res.sendFile(path.join(dist, 'index.html')));
+    // root option: sendFile refuses absolute paths through a dot-folder (e.g. ~/.apps/growthpilot).
+    app.get(/^\/(?!api\/).*/, (req, res) => res.sendFile('index.html', { root: dist }));
   } else {
     app.get('/', (req, res) => res.type('text').send('Dashboard not built. Run: npm run build'));
   }

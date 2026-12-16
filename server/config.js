@@ -62,6 +62,8 @@ export function configProblems(c = config, env = process.env) {
   }
   if (env.GP_MASTER_KEY && Buffer.from(env.GP_MASTER_KEY, 'base64').length !== 32) problems.push('GP_MASTER_KEY must be 32 bytes, base64-encoded');
   if (c.setupToken && c.setupToken.length < 16) problems.push('GP_SETUP_TOKEN must be at least 16 characters');
+  if (env.GP_BACKUP_KEY && env.GP_BACKUP_KEY.length < 32) problems.push('GP_BACKUP_KEY must be at least 32 characters');
+  if (env.GP_BACKUP_S3_ENDPOINT && !(env.GP_BACKUP_S3_BUCKET && env.GP_BACKUP_S3_ACCESS_KEY_ID && env.GP_BACKUP_S3_SECRET_ACCESS_KEY)) problems.push('GP_BACKUP_S3_ENDPOINT needs GP_BACKUP_S3_BUCKET, GP_BACKUP_S3_ACCESS_KEY_ID and GP_BACKUP_S3_SECRET_ACCESS_KEY');
   if (!(c.workerConcurrency >= 1 && c.workerConcurrency <= 20)) problems.push('GP_WORKER_CONCURRENCY must be 1-20');
   if (!(c.sessionTtlHours > 0)) problems.push('GP_SESSION_TTL_HOURS must be a positive number');
   return problems;

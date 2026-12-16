@@ -625,3 +625,9 @@ test('Autopilot never pushes waiting work past its caps, even when it starts jus
   for (const id of filler) q.run(`UPDATE actions SET status = 'cancelled' WHERE id = ?`, id);
   q.run(`UPDATE opportunities SET status = 'dismissed' WHERE dedupe_key LIKE 'cap:%'`);
 });
+
+test('invalid settings are rejected as bad input (400), not a server error', async () => {
+  const res = await call('PUT', '/settings', { experiments: { holdout_share: 0.9, window_days: 28, min_pages_per_arm: 8 } });
+  assert.equal(res.status, 400);
+  assert.match(res.body.error, /holdout_share/);
+});

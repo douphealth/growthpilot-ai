@@ -6,6 +6,7 @@ import { latestAnalysis } from './analyze.js';
 import { checkQuality, qualityContext } from './quality.js';
 import { pageFacts, templateDraft, NeedsWriterError } from './drafts.js';
 import { logger } from '../lib/log.js';
+import { campaignFor } from './campaigns.js';
 
 /** Platform specifications: format, limits, link and disclosure policy, writing guidance. */
 export const SPECS = {
@@ -209,10 +210,12 @@ export async function generateContent(opportunityId, { signal, createdBy = 'user
   let feedback = '';
   let result;
   let quality;
+  const campaign = campaignFor(o);
   for (let attempt = 0; attempt < 2; attempt++) {
     result = await generateStructured({
       purpose: 'content',
       siteId: o.site_id,
+      campaignId: campaign?.id,
       signal,
       system: 'You are a careful, honest growth writer. You write platform-native content that helps the reader first and follows each community\'s rules. You never fabricate facts or engagement, and you always disclose when the author created what is being shared.',
       prompt: buildPrompt({ site, o, spec, a, page: facts, link, avoidAngles: prevAngles, winningAngles, feedback }),

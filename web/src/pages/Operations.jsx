@@ -183,8 +183,42 @@ function HealthCard() {
           ))}
         </ul>
       )}
-      <p className="mt-3 text-[11px] text-zinc-500">Backups contain every table; saved credentials stay encrypted and need the same GP_MASTER_KEY to be read after a restore. Login sessions and the stored key are left out.</p>
+      <BackupPanel b={data.backups} />
     </Card>
+  );
+}
+
+/** Scheduled encrypted backups: where they go, when the last one was verified, and a run button. */
+function BackupPanel({ b }) {
+  const [busy, run] = useAction();
+  if (!b) return null;
+  const last = b.last;
+  return (
+    <div className="mt-4 rounded-lg border border-zinc-200 p-3 text-sm">
+      <div className="flex flex-wrap items-center gap-2">
+        <span className="font-medium text-zinc-900">Scheduled backups</span>
+        <Badge tone={!b.configured ? 'gray' : b.overdue ? 'amber' : 'green'}>{!b.configured ? 'off' : b.overdue ? 'overdue' : 'on'}</Badge>
+        {b.configured && <span className="text-xs text-zinc-500">every {b.interval_hours} h · keeps {b.keep} · {b.off_host ? 'off this host' : 'this host only'}</span>}
+        <span className="ml-auto" />
+        {b.configured && <Button size="sm" loading={busy === 'b'} onClick={() => run('b', () => api('/ops/backups/run', { method: 'POST' }), 'Backup queued')}>Back up now</Button>}
+      </div>
+      {b.configured ? (
+        <div className="mt-2 space-y-1 text-xs text-zinc-600">
+          <div>Destinations: {b.stores.map((s) => s.label).join(', ')}</div>
+          {last ? (
+            <>
+              <div>Last run {timeAgo(last.at)} · {(last.bytes / 1024).toFixed(1)} KB · {last.verified_at ? `last verified restore check ${timeAgo(last.verified_at)}` : 'never verified'}</div>
+              {last.destinations?.filter((d) => !d.ok).map((d) => <div key={d.label} className="text-danger-strong">{d.label}: {d.error}</div>)}
+            </>
+          ) : <div>No backup has run yet.</div>}
+        </div>
+      ) : (
+        <p className="mt-2 text-xs text-zinc-600">
+          {b.key_set ? (b.store_error || 'Add a destination') : 'Set a GP_BACKUP_KEY secret (32+ random characters, kept outside this app)'} and a destination: an R2 bucket bound as <code>BACKUPS</code> on Cloudflare, or <code>GP_BACKUP_S3_*</code> settings for any S3-compatible storage. Each backup is encrypted, then read back and decrypted to prove it can be restored.
+        </p>
+      )}
+      <p className="mt-2 text-[11px] text-zinc-500">The download link gives a plain snapshot: saved credentials stay encrypted and need the same GP_MASTER_KEY. Scheduled backups also carry the app-generated master key when no GP_MASTER_KEY is set, protected by the backup key.</p>
+    </div>
   );
 }
 

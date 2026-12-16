@@ -155,7 +155,17 @@ npm test
 npm run dev:web
 ```
 
-CI (`.github/workflows/ci.yml`) runs on every push: `npm ci` with npm 10 (as Cloudflare's build does), the tests, the dashboard build, bundling the Worker for production and staging, and `scripts/smoke.mjs` against the app running in the Workers runtime (`wrangler dev`).
+Browser end-to-end tests (Playwright, Chromium) drive the built dashboard against a real server:
+
+```powershell
+npm run build
+npx playwright install chromium   # once
+npm run e2e
+```
+
+`playwright.config.js` starts `server/index.js` itself on a free port with a fresh temporary `GP_DATA_DIR` (no setup token), so every run begins at first-time setup. A setup step creates the admin through the UI and saves the session; the `desktop` (1280×800) and `mobile` (Pixel 7) projects then cover sign-in/sign-out and a wrong password, the five workspaces and the Growth Engine tabs, old `#/integrations`, `#/settings` and `#/ops` links, the Ctrl+K command palette, the theme toggle, the mobile menu drawer and horizontal overflow, and the emergency stop and resume. No test adds a site, so nothing reaches the network. Tests run one at a time because they share one workspace. `npx playwright test --project=desktop` runs one project; `--headed` or `--ui` shows the browser.
+
+CI (`.github/workflows/ci.yml`) runs on every push: `npm ci` with npm 10 (as Cloudflare's build does), the tests, the dashboard build, bundling the Worker for production and staging, and `scripts/smoke.mjs` against the app running in the Workers runtime (`wrangler dev`). Two more jobs run alongside it: `e2e` (the Playwright suite above; the HTML report and traces are uploaded as the `playwright-report` artifact when it fails) and `docker` (builds the `Dockerfile`, runs it with a temporary volume at `/data` and waits for `/healthz` on port 8787).
 
 `scripts/smoke.mjs <url>` checks any deployment read-only (health, dashboard, security headers, auth). With `--setup --token <setup token>` on a fresh instance it also creates the admin with a random password (saved with `--password-file`, never printed) and runs secrets, the emergency stop, a background analysis and a read of the sibling coordination files. With `--password-file` on an instance it set up earlier, it signs in and runs the same flow (use it on staging, not production).
 

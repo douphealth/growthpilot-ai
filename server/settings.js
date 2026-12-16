@@ -51,11 +51,17 @@ export const DEFAULT_SETTINGS = {
   // Coordination with sibling engines that publish portfolio-coord/1 files (see README).
   siblings: {
     enabled: true,
+    // Serve /coord/<domain>.json (portfolio-coord/1) so sibling engines can see IndexNow sends.
+    publish: false,
     owner: 'douphealth',
     branch: 'main',
     repos: ['index-engine', 'aeo-optimization', 'backlink-command-center', 'amazon-optimization'],
     indexnow_owner: 'amazon-optimization',
   },
+  // Holdout test: a share of the site's pages (never the home page) is kept out of Autopilot
+  // so promotion's effect on their Search Console clicks can be measured against them.
+  // Active only for sites with a Search Console property; 0 turns it off.
+  experiments: { holdout_share: 0.1, window_days: 28, min_pages_per_arm: 8 },
   scoring: {
     weights: {
       relevance: 0.24,
@@ -115,6 +121,10 @@ export function updateSettings(patch) {
     if (!(p && p.input >= 0 && p.output >= 0 && (p.per_request ?? 0) >= 0)) throw new Error(`llm.pricing.${model} needs non-negative input and output prices (USD per million tokens)`);
   }
   if (!(next.budgets.max_actions_per_day >= 0)) throw new Error('budgets.max_actions_per_day must be >= 0');
+  const ex = next.experiments || {};
+  if (!(ex.holdout_share >= 0 && ex.holdout_share <= 0.5)) throw new Error('experiments.holdout_share must be between 0 and 0.5');
+  if (!(Number.isInteger(ex.window_days) && ex.window_days >= 14 && ex.window_days <= 90)) throw new Error('experiments.window_days must be a whole number from 14 to 90');
+  if (typeof next.siblings?.publish !== 'boolean') throw new Error('siblings.publish must be true or false');
   for (const [k, v] of Object.entries(next.rate_limits || {})) {
     if (!(v.per_hour >= 0 && v.per_day >= 0)) throw new Error(`rate_limits.${k} must have non-negative per_hour/per_day`);
   }

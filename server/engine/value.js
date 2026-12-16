@@ -71,7 +71,46 @@ export function loadValueModel(siteId) {
   const vpk = site.value_per_key_event > 0 ? site.value_per_key_event : 0;
   const unit = revPerSession > 0 || vpk > 0 ? 'money' : ga4 && conv > 0 ? 'key_events' : 'sessions';
   const channels = Object.fromEntries(q.all('SELECT * FROM channel_stats WHERE site_id = ?', siteId).map((r) => [r.channel, r]));
-  return { ga4, ga4_status: gs.status, conv, revPerSession, vpk, unit, channels };
+  return { ga4, ga4_status: gs.status, conv, revPerSession, vpk, unit, channels, portfolio: portfolioChannels(siteId) };
+}
+
+const nicheOf = (siteId) => {
+  const row = q.get('SELECT data FROM analyses WHERE site_id = ? ORDER BY id DESC LIMIT 1', siteId);
+  return String(parseJson(row?.data, {})?.niche || '').toLowerCase().trim();
+};
+// How much another site's evidence counts: fully in the same niche, partly otherwise.
+export const SAME_NICHE_WEIGHT = 1;
+export const OTHER_NICHE_WEIGHT = 0.35;
+
+/**
+ * What each channel did on the owner's other sites, weighted by niche similarity. Sessions
+ * count only from sites whose GA4 data is current; publish success counts from every site.
+ * Used as the starting point for a channel this site has little evidence for.
+ */
+export function portfolioChannels(siteId) {
+  const niche = nicheOf(siteId);
+  const out = {};
+  const rows = q.all('SELECT * FROM channel_stats WHERE site_id != ?', siteId);
+  const ga4ok = new Map();
+  const nicheW = new Map();
+  for (const r of rows) {
+    if (!ga4ok.has(r.site_id)) {
+      ga4ok.set(r.site_id, ga4Status(r.site_id).usable);
+      const n = nicheOf(r.site_id);
+      nicheW.set(r.site_id, niche && n === niche ? SAME_NICHE_WEIGHT : OTHER_NICHE_WEIGHT);
+    }
+    const w = nicheW.get(r.site_id);
+    const c = (out[r.channel] ||= { sites: 0, attempts: 0, published: 0, sessions: 0, prior_sessions: 0, exposure: 0 });
+    c.sites++;
+    c.attempts += w * (r.attempts || 0);
+    c.published += w * (r.published || 0);
+    if (ga4ok.get(r.site_id)) {
+      c.sessions += w * (r.sessions || 0);
+      c.prior_sessions += w * (r.prior_sessions || 0);
+      c.exposure += w * (r.exposure || 0);
+    }
+  }
+  return out;
 }
 
 /**
@@ -101,12 +140,18 @@ export function expectedValue(o, factors, model, automated) {
   const multiplier = Math.min(3, Math.max(0.1, relevanceRatio * reachRatio));
 
   const st = model.channels[o.channel];
-  // Calibration: measured sessions vs what the priors predicted for the same matured posts.
+  // Two-level shrinkage. The channel's record across the owner's other sites (niche-weighted)
+  // moves the prior; this site's own matured posts then move it further, and take over as
+  // they accumulate.
+  const pf = model.portfolio?.[o.channel];
+  const pfCal = pf && pf.prior_sessions > 0 ? (SESSION_PSEUDO + pf.sessions) / (SESSION_PSEUDO + pf.prior_sessions) : 1;
   const expected = st?.prior_sessions || 0;
   const observed = model.ga4 ? st?.sessions || 0 : 0;
-  const calibration = model.ga4 && expected > 0 ? (SESSION_PSEUDO + observed) / (SESSION_PSEUDO + expected) : 1;
+  const calibration = model.ga4 && expected > 0 ? (SESSION_PSEUDO * pfCal + observed) / (SESSION_PSEUDO + expected) : pfCal;
   const exposure = model.ga4 ? st?.exposure || 0 : 0;
-  const confidence = Math.round(100 * (exposure / (exposure + 5))) / 100;
+  const pfExposure = pf?.exposure || 0;
+  // Evidence from other sites is worth less than this site's own.
+  const confidence = Math.round(100 * ((exposure + 0.5 * pfExposure) / (exposure + 0.5 * pfExposure + 5))) / 100;
 
   const sessions = base * multiplier * calibration;
   const chSessions = model.ga4 ? st?.sessions || 0 : 0;
@@ -114,7 +159,8 @@ export function expectedValue(o, factors, model, automated) {
   const revPer = (((model.ga4 ? st?.revenue || 0 : 0) + CONVERSION_PSEUDO * model.revPerSession) / (chSessions + CONVERSION_PSEUDO));
   const keyEvents = sessions * conv;
   const revenue = sessions * revPer;
-  const pSuccess = st && st.attempts ? (1 + st.published) / (2 + st.attempts) : automated ? 0.85 : 0.7;
+  const pPrior = pf && pf.attempts > 0 ? (1 + pf.published) / (2 + pf.attempts) : automated ? 0.85 : 0.7;
+  const pSuccess = st && st.attempts ? (2 * pPrior + st.published) / (2 + st.attempts) : pPrior;
   // Where GA4 records revenue, purchases are usually key events too: adding a value per key
   // event on top would count the same sale twice, so the set value applies only without revenue.
   const value = model.unit === 'money' ? revenue + (model.revPerSession > 0 ? 0 : keyEvents * model.vpk) : model.unit === 'key_events' ? keyEvents : sessions;
@@ -132,10 +178,11 @@ export function expectedValue(o, factors, model, automated) {
     p_success: r(pSuccess),
     cost_minutes: costMinutes,
     confidence,
-    basis: exposure > 0 ? 'measured' : 'prior',
+    basis: exposure > 0 ? 'measured' : pfExposure > 0 ? 'portfolio' : 'prior',
     evidence: exposure > 0
       ? `${o.channel}: ${observed} sessions measured vs ${r(expected, 0)} predicted (×${r(calibration)}) over ${r(exposure, 1)} matured posts`
-      : model.ga4 ? `No matured ${o.channel} posts yet — prior of ${base} sessions per ${kind}` : `GA4 not connected — prior of ${base} sessions per ${kind}`,
+      : pfExposure > 0 ? `${o.channel} on your other sites: ${r(pf.sessions, 0)} sessions vs ${r(pf.prior_sessions, 0)} predicted (×${r(pfCal)}, niche-weighted) — no matured posts on this site yet`
+        : model.ga4 ? `No matured ${o.channel} posts yet — prior of ${base} sessions per ${kind}` : `GA4 not connected — prior of ${base} sessions per ${kind}`,
   };
 }
 

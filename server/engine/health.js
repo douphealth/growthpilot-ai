@@ -5,6 +5,7 @@ import { oldestDueAgeMs } from '../jobs/queue.js';
 import { runtime } from '../lib/runtime.js';
 import { spentTodayUsd } from '../llm/index.js';
 import pkg from '../../package.json' with { type: 'json' };
+import { backupStatus } from './offsite.js';
 
 // Thresholds. The scheduler runs every 30 s on Node and at least every 5 min on Cloudflare.
 export const HEARTBEAT_STALE_MS = 15 * 60_000;
@@ -87,6 +88,14 @@ export async function operationalStatus() {
     if (f.ga4_property && ageMs(f.ga4_at) > ANALYTICS_STALE_DAYS * 86400_000) add('warning', 'stale_ga4', `GA4 data for ${f.domain} is ${f.ga4_at ? `${Math.floor(ageMs(f.ga4_at) / 86400_000)} days old` : 'missing'}.`, 'Run Sync now on the site\'s Performance tab and check the Google integration.');
   }
   if (alarmAt === null && config.workerEnabled && !killed) add('critical', 'no_alarm', 'No Durable Object alarm is set, so background work will not run.', 'Open any page of the dashboard (the object re-arms on start) and check the logs.');
+  const bk = backupStatus();
+  if (!bk.key_set) add('info', 'backups_off', 'Scheduled backups are off.', 'Set a GP_BACKUP_KEY secret (32+ random characters, stored somewhere other than this app) and a destination: an R2 binding named BACKUPS on Cloudflare, or GP_BACKUP_S3_* settings.');
+  else if (!bk.stores.length) add('warning', 'backups_no_destination', 'GP_BACKUP_KEY is set but no backup destination is configured.', 'Bind an R2 bucket as BACKUPS, or set GP_BACKUP_S3_ENDPOINT, _BUCKET, _ACCESS_KEY_ID and _SECRET_ACCESS_KEY.');
+  else {
+    if (bk.overdue) add('warning', 'backup_overdue', `No verified backup for ${bk.last?.verified_at ? `${Math.round(ageMs(bk.last.verified_at) / 3600_000)} h` : 'ever'}.`, bk.last?.destinations?.find((d) => !d.ok)?.error || 'Run a backup from Operations and check its result.');
+    else if (bk.last?.destinations?.some((d) => !d.ok)) add('warning', 'backup_partial', 'The last backup failed at a destination.', bk.last.destinations.filter((d) => !d.ok).map((d) => `${d.label}: ${d.error}`).join('; '));
+    if (!bk.off_host) add('info', 'backup_on_host', 'Backups are only kept on this machine.', 'Add an off-host destination (GP_BACKUP_S3_*) so a disk failure does not take the backups with it.');
+  }
   if (settings.budgets.llm_daily_usd > 0 && spent >= 0.9 * settings.budgets.llm_daily_usd) add('info', 'ai_budget', `AI spend today is ${spent.toFixed(2)} of ${settings.budgets.llm_daily_usd} USD.`, 'Raise the daily budget in Settings if drafts are being held.');
 
   return {
@@ -94,6 +103,7 @@ export async function operationalStatus() {
     scheduler: { heartbeat_at: hb, age_ms: Number.isFinite(ageMs(hb)) ? ageMs(hb) : null, alarm_at: alarmAt == null ? alarmAt ?? null : new Date(alarmAt).toISOString() },
     queue: { ...queue, oldest_due_age_ms: dueAge },
     analytics: freshness.map((f) => ({ site_id: f.id, domain: f.domain, gsc_synced_at: f.gsc_at, ga4_synced_at: f.ga4_at })),
+    backups: bk,
     alerts,
   };
 }

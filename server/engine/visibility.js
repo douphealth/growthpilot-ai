@@ -187,3 +187,39 @@ export function visibilitySummary(siteId) {
     latest: rows.slice(0, 60).map((r) => ({ ...r, competitor_hits: parseJson(r.competitor_hits, {}) })),
   };
 }
+
+/**
+ * Hand-off for douphealth/aeo-optimization, which improves the pages themselves: per tracked
+ * question, how often sampled AI answers mentioned or cited the site, which competitors and
+ * sources they cited instead, and the page GrowthPilot would point to. Built from stored
+ * samples (last 30 days); API samples, not consumer AI-search rankings.
+ */
+export function aeoGaps(siteId) {
+  const site = q.get('SELECT id, domain, url FROM sites WHERE id = ?', siteId);
+  const since = new Date(Date.now() - 30 * 86400_000).toISOString();
+  const byPrompt = new Map();
+  for (const r of q.all('SELECT prompt, samples, mentioned, cited, competitor_hits, responses FROM visibility_runs WHERE site_id = ? AND created_at >= ? AND error IS NULL', siteId, since)) {
+    const e = byPrompt.get(r.prompt) || { prompt: r.prompt, samples: 0, mentioned: 0, cited: 0, competitors: {}, sources: {} };
+    e.samples += r.samples;
+    e.mentioned += r.mentioned;
+    e.cited += r.cited;
+    for (const [d, h] of Object.entries(parseJson(r.competitor_hits, {}))) if (h.cited) e.competitors[d] = (e.competitors[d] || 0) + 1;
+    for (const ans of parseJson(r.responses, [])) {
+      if (ans.cited) continue;
+      for (const u of ans.citations || []) e.sources[u] = (e.sources[u] || 0) + 1;
+    }
+    byPrompt.set(r.prompt, e);
+  }
+  const top = (o, n) => Object.entries(o).sort((a, b) => b[1] - a[1]).slice(0, n).map(([k, v]) => ({ key: k, count: v }));
+  const prompts = [...byPrompt.values()].map((e) => ({
+    prompt: e.prompt, samples: e.samples,
+    mentioned_rate: e.samples ? Math.round((100 * e.mentioned) / e.samples) / 100 : null,
+    cited_rate: e.samples ? Math.round((100 * e.cited) / e.samples) / 100 : null,
+    competitors_cited: top(e.competitors, 5).map((x) => ({ domain: x.key, answers: x.count })),
+    sources_cited_instead: top(e.sources, 8).map((x) => ({ url: x.key, answers: x.count })),
+  })).sort((a, b) => (a.cited_rate ?? 1) - (b.cited_rate ?? 1) || b.samples - a.samples);
+  return {
+    schema: 'growthpilot-aeo-gaps/1', domain: site?.domain, page: site?.url, generated: new Date().toISOString(), window_days: 30,
+    note: 'Sampled through AI provider APIs; not a ranking in consumer AI search.', prompts,
+  };
+}
