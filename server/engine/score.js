@@ -23,10 +23,14 @@ export const CHANNEL_PRIORS = {
   mastodon: { ai: 0.15, credibility: 0.5, ease: 1 },
   directory: { ai: 0.45, credibility: 0.6, ease: 0.6 },
   web: { ai: 0.5, credibility: 0.55, ease: 0.3 },
+  pinterest: { ai: 0.15, credibility: 0.6, ease: 0.8 },
+  shorts: { ai: 0.1, credibility: 0.5, ease: 0.35 },
+  facebook: { ai: 0.1, credibility: 0.55, ease: 0.6 },
+  quora: { ai: 0.6, credibility: 0.6, ease: 0.5 },
 };
 
-const KIND_TRAFFIC = { discussion: 0.6, community: 0.7, launch: 0.9, link_submission: 0.7, listing: 0.55, publish: 0.6, social: 0.35, indexing: 0.25, resource_page: 0.5, newsletter: 0.6, directory: 0.4, editorial: 0.55, podcast: 0.5 };
-const INTENT_CONVERSION = { recommendation: 0.9, question: 0.65, launch: 0.6, listing: 0.6, community: 0.5, publish: 0.5, discussion: 0.45, social: 0.4, newsletter: 0.55, resource_page: 0.5, editorial: 0.45, podcast: 0.45, directory: 0.5, indexing: 0.3 };
+const KIND_TRAFFIC = { pin: 0.6, short: 0.45, group_post: 0.55, answer: 0.55, discussion: 0.6, community: 0.7, launch: 0.9, link_submission: 0.7, listing: 0.55, publish: 0.6, social: 0.35, indexing: 0.25, resource_page: 0.5, newsletter: 0.6, directory: 0.4, editorial: 0.55, podcast: 0.5 };
+const INTENT_CONVERSION = { pin: 0.5, short: 0.35, group_post: 0.45, answer: 0.6, recommendation: 0.9, question: 0.65, launch: 0.6, listing: 0.6, community: 0.5, publish: 0.5, discussion: 0.45, social: 0.4, newsletter: 0.55, resource_page: 0.5, editorial: 0.45, podcast: 0.45, directory: 0.5, indexing: 0.3 };
 const COMMERCIAL_TYPES = new Set(['saas', 'tool', 'app', 'ecommerce', 'service']);
 
 // Factors that count toward the score. Audience is already inside traffic; ease (cheap is not

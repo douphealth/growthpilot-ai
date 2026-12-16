@@ -3,6 +3,8 @@ import { q, now, parseJson } from '../db.js';
 import { config } from '../config.js';
 import { getSettings, updateSettings, isKilled, riskyChanges } from '../settings.js';
 import { channelFit, setChannelFit, ALL_CHANNELS, defaultFit } from '../engine/fit.js';
+import { allChannelSettings, saveChannelSettings, NATIVE_CHANNELS } from '../engine/channels.js';
+import { pinsCsv } from '../engine/pins.js';
 import { randomToken } from '../lib/crypto.js';
 import { bus, logger, emit } from '../lib/log.js';
 import { enqueue, queueStats, retryJob, cancelJob } from '../jobs/queue.js';
@@ -216,6 +218,24 @@ export function apiRouter() {
       pace: { room: paceRoom(site.id), per_week: pace.per_site_per_week, next_send_at: pd.ms ? new Date(Date.now() + pd.ms).toISOString() : null, reason: pd.reason || null },
     };
   }));
+
+  // Native channels (Pinterest boards, short video, Facebook groups, Quora): GrowthPilot prepares
+  // the work, you post it. Sizes are your own numbers; 0 means no audience yet.
+  r.get('/sites/:id/native', h((req) => allChannelSettings(mustSite(id(req)).id)));
+  r.put('/sites/:id/native/:channel', h((req) => {
+    const site = mustSite(id(req));
+    if (!NATIVE_CHANNELS.includes(req.params.channel)) throw bad('Unknown channel');
+    return saveChannelSettings(site.id, req.params.channel, req.body || {});
+  }));
+  // Pins waiting to be posted, in Pinterest's bulk-upload CSV layout (also read by Publer and Metricool).
+  r.get('/sites/:id/pins.csv', (req, res, next) => {
+    try {
+      const site = mustSite(id(req));
+      res.set('Content-Type', 'text/csv; charset=utf-8');
+      res.set('Content-Disposition', `attachment; filename="pins-${site.domain}.csv"`);
+      res.send(pinsCsv(site.id));
+    } catch (e) { next(e); }
+  });
 
   r.patch('/sites/:id', h((req) => {
     const site = mustSite(id(req));

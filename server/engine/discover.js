@@ -8,7 +8,10 @@ import { PLATFORMS } from './catalog.js';
 import { latestAnalysis } from './analyze.js';
 import { logger } from '../lib/log.js';
 import { channelFit } from './fit.js';
-import { searchDemand } from './demand.js';
+import { searchDemand, strikingDistance } from './demand.js';
+import { getChannelSettings } from './channels.js';
+import { tokenize } from '../lib/text.js';
+import crypto from 'node:crypto';
 import { loadPageIndex, pickTargetPage, pageInfo } from './pages.js';
 import { cachedJson, cachedText, dayStart, pruneCache, recentlyRefused, markRefused } from '../lib/cache.js';
 
@@ -297,6 +300,121 @@ async function webSearch(ctx) {
   return out;
 }
 
+// ---------------------------------------------------------------- native formats
+// Pinterest, short video, Facebook groups and Quora reach the audiences of content sites.
+// GrowthPilot never posts there: it prepares the work (manual tasks, a pin export).
+
+const overlap = (a, b) => {
+  let n = 0;
+  for (const t of a) if (b.has(t)) n++;
+  return n;
+};
+const shortHash = (s) => crypto.createHash('sha256').update(String(s)).digest('hex').slice(0, 12);
+
+/** Pages worth sharing natively, best earners first, then the most clicked. */
+const rankedPages = (ctx) => [...(ctx.pageIndex?.pages || [])].sort((x, y) => (y.value || 0) - (x.value || 0) || (y.gsc_clicks || 0) - (x.gsc_clicks || 0) || (y.amazon_clicks || 0) - (x.amazon_clicks || 0));
+
+export const NATIVE_PER_RUN = { pinterest: 3, shorts: 2, quora: 4 };
+
+async function native(ctx) {
+  const { site, a, signal, fit } = ctx;
+  const out = [];
+  const pages = rankedPages(ctx);
+  if (fit.has('pinterest')) {
+    const cfg = getChannelSettings(site.id, 'pinterest');
+    const boards = cfg.boards.map((b) => ({ ...b, tokens: new Set(tokenize(`${b.name} ${b.keywords}`)) }));
+    const boardFor = (text) => {
+      const t = new Set(tokenize(text));
+      let best = null;
+      for (const b of boards) {
+        const n = overlap(b.tokens, t);
+        if (n && (!best || n > best.n)) best = { name: b.name, n };
+      }
+      return best?.name || boards[0]?.name || '';
+    };
+    const pin = (url, title, phrase, why) => ({
+      channel: 'pinterest', kind: 'pin', source: 'own-channel',
+      title: `Pin "${truncate(phrase || title || url, 90)}"`, url: null, target: 'pinterest',
+      dedupe_key: `pin:${site.id}:${shortHash(`${url}|${phrase || ''}`)}:${bucket(90)}`,
+      details: { target_page: url, board: boardFor(`${title} ${phrase || ''}`), search_phrase: phrase || null, why },
+      signals: { audience: cfg.followers, audienceRef: 10000, audienceKind: 'followers', relevancePrior: 0.85, intent: 'pin' },
+      compliance: { risk: 0.05, notes: ['Your own Pinterest account. One pin per page per board; describe the page honestly and say when it has affiliate links.'] },
+    });
+    // Search Console queries the page almost ranks for are the words people search on
+    // Pinterest too: pin the ranking page with that wording.
+    let n = 0;
+    for (const sq of site.gsc_property ? strikingDistance(site.id, { limit: 10 }) : []) {
+      if (n >= NATIVE_PER_RUN.pinterest) break;
+      out.push(pin(sq.page, sq.query, sq.query, `Ranks #${sq.position} for "${sq.query}" (${sq.impressions} impressions)`));
+      n++;
+    }
+    for (const p of pages) {
+      if (n >= NATIVE_PER_RUN.pinterest) break;
+      out.push(pin(p.url, p.title, null, p.value ? 'One of your best-earning pages' : 'One of your most-visited pages'));
+      n++;
+    }
+  }
+  if (fit.has('shorts')) {
+    const cfg = getChannelSettings(site.id, 'shorts');
+    for (const p of pages.slice(0, NATIVE_PER_RUN.shorts)) {
+      out.push({
+        channel: 'shorts', kind: 'short', source: 'own-channel',
+        title: `Short video: "${truncate(p.title || p.url, 80)}"`, url: null, target: 'shorts',
+        dedupe_key: `short:${site.id}:${shortHash(p.url_key)}:${bucket(30)}`,
+        details: { target_page: p.url, platforms: cfg.platforms },
+        signals: { audience: cfg.followers, audienceRef: 5000, audienceKind: 'followers', relevancePrior: 0.8, intent: 'short' },
+        compliance: { risk: 0.05, notes: ['Your own accounts. A dilemma hook from the page\'s topic, facts from the page only; the link goes in your profile.'] },
+      });
+    }
+  }
+  if (fit.has('facebook')) {
+    for (const g of getChannelSettings(site.id, 'facebook').groups) {
+      const pick = pickTargetPage(ctx.pageIndex, `${g.name} ${g.rules}`) || (pages[0] ? { page: pages[0] } : null);
+      const rulesStatus = g.self_promo === 'prohibited' ? 'prohibits' : g.self_promo === 'unknown' ? 'unknown' : null;
+      out.push({
+        channel: 'facebook', kind: 'group_post', source: 'own-channel',
+        title: `Post in "${truncate(g.name, 80)}"`, url: g.url, target: `facebook:${g.url}`,
+        dedupe_key: `fb:${site.id}:${shortHash(g.url)}:${bucket(g.every_days)}`,
+        details: { group: g.name, target_page: pick?.page.url || site.url, links_allowed: g.links_allowed, rules_text: g.rules },
+        signals: { audience: g.members, audienceRef: 50000, relevancePrior: 0.75, intent: 'group_post' },
+        compliance: {
+          risk: g.self_promo === 'limited' ? 0.4 : 0.25,
+          rules: g.rules ? g.rules.split(/\n+/).map((r) => r.trim()).filter(Boolean).slice(0, 15) : [],
+          ...(rulesStatus ? { rules_status: rulesStatus } : {}),
+          notes: [`Engagement first: a question members care about. ${g.links_allowed ? 'Link in the first comment, with an ownership line.' : 'This group does not allow links: no link.'} At most once every ${g.every_days} days.`],
+        },
+      });
+    }
+  }
+  if (fit.has('quora')) {
+    const integ = loadIntegration('brave');
+    if (integ) {
+      const cfg = getChannelSettings(site.id, 'quora');
+      const phrases = [...(site.gsc_property ? strikingDistance(site.id, { limit: 3 }).map((s) => s.query) : []), ...(a.keywords || []).slice(0, 2)].slice(0, 3);
+      let n = 0;
+      for (const ph of phrases) {
+        const results = await CONNECTORS.brave.search(integ.config, `site:quora.com ${ph}`, { count: 10, signal });
+        for (const r of results) {
+          if (n >= NATIVE_PER_RUN.quora) break;
+          if (domainOf(r.url) !== 'quora.com' || !/quora\.com\/[^/?#]+$/i.test(r.url.replace(/\/$/, '')) || /\/(profile|topic|spaces?)\//i.test(r.url)) continue;
+          out.push({
+            channel: 'quora', kind: 'answer', source: 'quora-search',
+            title: r.title.replace(/\s*-\s*Quora$/i, ''), url: r.url, target: 'quora.com',
+            dedupe_key: `quora:${r.url.toLowerCase()}`,
+            details: { description: truncate(r.description?.replace(/<[^>]+>/g, '') || '', 400), query: ph },
+            signals: { audience: cfg.followers || null, audienceRef: 2000, audienceKind: cfg.followers ? 'followers' : undefined, intent: 'question' },
+            compliance: { risk: 0.35, notes: ['Answer the question fully on its own; link your page at most once and say it is yours.'] },
+          });
+          n++;
+        }
+      }
+    } else if (!fit.has('pinterest') && !fit.has('shorts') && !fit.has('facebook')) {
+      return { unavailable: 'Quora questions are found through web search: connect Brave Search' };
+    }
+  }
+  return out;
+}
+
 function catalog(ctx) {
   const { a } = ctx;
   return PLATFORMS.filter((p) => p.types.includes(a.site_type) && (!p.aiOnly || a.is_ai_product) && (!p.technicalOnly || a.technical)).map((p) => ({
@@ -355,6 +473,7 @@ const SOURCE_CHANNELS = {
   hackernews: ['hackernews'], reddit: ['reddit'], github: ['github'], stackexchange: ['stackexchange'], web: ['web'],
   catalog: ['directory'], 'own-channels': ['devto', 'hashnode', 'bluesky', 'mastodon'],
   search: ['hackernews', 'stackexchange', 'reddit'],
+  native: ['pinterest', 'shorts', 'facebook', 'quora'],
 };
 
 export const SOURCES = [
@@ -365,6 +484,7 @@ export const SOURCES = [
   { id: 'web', fn: webSearch },
   { id: 'catalog', fn: catalog },
   { id: 'own-channels', fn: ownChannels },
+  { id: 'native', fn: native },
   // Last, so its Search Console context is what is kept when a thread was also found by keyword.
   { id: 'search', fn: searchDemand },
 ];

@@ -46,7 +46,7 @@ export function startMockServer() {
         'Shipping image-heavy pages? PixelPress is an open-source CLI I run that compresses PNG and JPEG files losslessly, with a watch mode for local work and a GitHub Action for CI. AI-assisted. #WebPerf #OpenSource',
         'Tired of bloated hero images? I built PixelPress, a lossless image compressor you can drop into a build pipeline from npm. Feedback from frontend folks welcome. AI-assisted. #WebDev',
       ];
-      return { title: '', body: bodies[variant % 2], tags: ['webperf'], angle: `social intro ${variant}`, value_summary: 'Explains a tool for lighter pages', extras: { tagline: '', short_description: '', categories: '', pr_body: '' } };
+      return { title: '', body: bodies[variant % 2], tags: ['webperf'], angle: `social intro ${variant}`, value_summary: 'Explains a tool for lighter pages', extras: { overlay: '', image_brief: '', board: '', caption: '', on_screen: '', first_comment: '', tagline: '', short_description: '', categories: '', pr_body: '' } };
     }
     if (/Format: DEV article/.test(prompt)) {
       const para = (i) => `Step ${['one', 'two', 'three', 'four', 'five', 'six', 'seven', 'eight'][i]}: when you audit an image-heavy page you usually find assets exported at the wrong size or with editor metadata still attached. Measuring before changing anything keeps the work honest, so start by listing every image request in the network panel and noting its transfer size and format choice for paragraph ${['alpha', 'beta', 'gamma', 'delta', 'epsilon', 'zeta', 'eta', 'theta'][i]}.`;
@@ -55,7 +55,7 @@ export function startMockServer() {
       const body = /Mode: republish/.test(prompt)
         ? `${[excerpt, excerpt, excerpt, excerpt, excerpt, excerpt].join('\n\n')}\n\nI built [PixelPress](${link}). AI-assisted.`
         : `## Why images dominate page weight\n\n${[0, 1, 2, 3].map(para).join('\n\n')}\n\nA tool I built, [PixelPress](${link}), automates lossless recompression in a build step.\n\n${[4, 5, 6, 7].map(para).join('\n\n')}\n\n## Wrapping up\n\nCompress in CI so regressions never reach production. AI-assisted.`;
-      return { title: 'A practical workflow for lossless image compression in CI', body, tags: ['webperf', 'images', 'javascript', 'devops'], angle: 'tutorial: CI image workflow', value_summary: 'Teaches an image audit workflow', extras: { tagline: '', short_description: '', categories: '', pr_body: '' } };
+      return { title: 'A practical workflow for lossless image compression in CI', body, tags: ['webperf', 'images', 'javascript', 'devops'], angle: 'tutorial: CI image workflow', value_summary: 'Teaches an image audit workflow', extras: { overlay: '', image_brief: '', board: '', caption: '', on_screen: '', first_comment: '', tagline: '', short_description: '', categories: '', pr_body: '' } };
     }
     if (/Format: Directory listing/.test(prompt)) {
       // Distinct wording per directory, as a real draft would be (near-duplicates are blocked).
@@ -69,9 +69,9 @@ export function startMockServer() {
         'Documentation teams embed diagrams that start as huge exports from drawing tools. Running the compressor in the docs build trims those files losslessly, keeping the published manual quick to browse even offline.',
         'Campaign landing pages often reuse the same hero banner in several sizes. The tool deduplicates identical frames, recompresses the rest, and leaves a manifest so marketers can confirm nothing changed visually.',
       ];
-      return { title: `PixelPress listing ${n + 1}`, body: `${bodies[n % bodies.length]} Submitted by the site's owner; AI-assisted.`, tags: [], angle: `listing ${n}`, value_summary: 'Describes the tool for this audience', extras: { tagline: 'Lossless image compression for builds', short_description: 'Open-source lossless PNG/JPEG compressor', categories: 'Developer tools', pr_body: '' } };
+      return { title: `PixelPress listing ${n + 1}`, body: `${bodies[n % bodies.length]} Submitted by the site's owner; AI-assisted.`, tags: [], angle: `listing ${n}`, value_summary: 'Describes the tool for this audience', extras: { overlay: '', image_brief: '', board: '', caption: '', on_screen: '', first_comment: '', tagline: 'Lossless image compression for builds', short_description: 'Open-source lossless PNG/JPEG compressor', categories: 'Developer tools', pr_body: '' } };
     }
-    return { title: 'Add PixelPress', body: `- [PixelPress](${link}) - Open-source CLI for lossless PNG and JPEG compression.`, tags: [], angle: 'list entry', value_summary: 'Adds a relevant tool', extras: { tagline: '', short_description: '', categories: '', pr_body: 'Adds PixelPress. I built it; AI-assisted.' } };
+    return { title: 'Add PixelPress', body: `- [PixelPress](${link}) - Open-source CLI for lossless PNG and JPEG compression.`, tags: [], angle: 'list entry', value_summary: 'Adds a relevant tool', extras: { overlay: '', image_brief: '', board: '', caption: '', on_screen: '', first_comment: '', tagline: '', short_description: '', categories: '', pr_body: 'Adds PixelPress. I built it; AI-assisted.' } };
   };
 
   const json = (res, code, obj) => {

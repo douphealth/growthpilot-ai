@@ -32,7 +32,7 @@ const llmCalls = [];
 let llmMode = 'ok';
 const llmReply = {
   title: 'Cutting widget latency with batching', tags: ['performance'], angle: 'how-to: batching', value_summary: 'Shows how to batch widget calls.',
-  extras: { tagline: '', short_description: '', categories: '', pr_body: '' },
+  extras: { overlay: '', image_brief: '', board: '', caption: '', on_screen: '', first_comment: '', tagline: '', short_description: '', categories: '', pr_body: '' },
   body: `${'Batch widget calls that render on the same screen, and cache their results for a short time. '.repeat(30)}`,
 };
 const pages = {

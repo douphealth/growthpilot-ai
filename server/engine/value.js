@@ -21,10 +21,12 @@ export const MATURITY_DAYS = 14;
 export const PRIOR_SESSIONS = {
   discussion: 6, community: 12, launch: 40, link_submission: 15, listing: 8, publish: 15, social: 3,
   resource_page: 10, newsletter: 25, directory: 5, editorial: 30, podcast: 15,
+  pin: 8, short: 5, group_post: 10, answer: 6,
 };
 /** Prior: minutes of human work per opportunity kind (writing, reading rules, submitting). */
 export const COST_MINUTES = {
   discussion: 15, community: 25, launch: 60, link_submission: 10, listing: 20, publish: 30, social: 5,
+  pin: 8, short: 30, group_post: 10, answer: 20,
   resource_page: 25, newsletter: 25, directory: 15, editorial: 60, podcast: 45,
 };
 export const REVIEW_MINUTES = 3; // automated channels: reading and approving a draft
