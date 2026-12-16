@@ -25,6 +25,7 @@ const { templateDraft } = await import('../server/engine/drafts.js');
 const { vetHtml } = await import('../server/engine/vet.js');
 const { nextWakeAt, IDLE_WAKE_MS } = await import('../server/jobs/worker.js');
 const { ALL_CHANNELS, defaultFit } = await import('../server/engine/fit.js');
+const { plainText } = await import('../server/lib/text.js');
 
 const ts = () => new Date().toISOString();
 let siteId;
@@ -141,4 +142,10 @@ test('an idle Durable Object wakes every 30 minutes, not every 5', () => {
   q.run('DELETE FROM jobs');
   const t = nextWakeAt();
   assert.ok(t >= Date.now() + 29 * 60_000 && t <= Date.now() + 31 * 60_000);
+});
+
+test('search snippets become plain text: no tag can survive or reassemble', () => {
+  assert.equal(plainText('Best <strong>monstera</strong> tips'), 'Best monstera tips');
+  assert.equal(plainText('<scr<b>ipt>alert(1)</scr</b>ipt>'), 'iptalert(1)ipt');
+  assert.ok(!/[<>]/.test(plainText('a <<script>> b < c > d')));
 });

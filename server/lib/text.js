@@ -216,3 +216,10 @@ export function daysSince(iso) {
   const t = typeof iso === 'number' ? iso : Date.parse(iso);
   return Number.isNaN(t) ? Infinity : (Date.now() - t) / 86400000;
 }
+
+/**
+ * Plain text from a search snippet that may contain HTML (Brave marks matches with <strong>).
+ * Tags are removed, then any stray angle bracket, so a broken or nested tag ("<scr<b>ipt>")
+ * can never reassemble into markup.
+ */
+export const plainText = (s) => String(s || '').replace(/<[^>]*>/g, '').replace(/[<>]/g, '').replace(/\s+/g, ' ').trim();

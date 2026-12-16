@@ -1,7 +1,7 @@
 import { q, now, parseJson, tx } from '../db.js';
 import { config } from '../config.js';
 import { http, getJson } from '../lib/http.js';
-import { domainOf, truncate, daysSince } from '../lib/text.js';
+import { domainOf, truncate, daysSince, plainText } from '../lib/text.js';
 import { loadIntegration } from '../integrations.js';
 import { CONNECTORS } from '../connectors/index.js';
 import { PLATFORMS } from './catalog.js';
@@ -323,7 +323,7 @@ async function webSearch(ctx) {
         channel: 'web', kind: wq.kind, source: 'brave-search',
         title: r.title, url: r.url, target: d,
         dedupe_key: `web:${wq.kind}:${d}`,
-        details: { description: truncate(r.description?.replace(/<[^>]+>/g, '') || '', 400), query: wq.q(a), age: r.age, contact: vet.contact, outbound_sites: vet.outbound },
+        details: { description: truncate(plainText(r.description), 400), query: wq.q(a), age: r.age, contact: vet.contact, outbound_sites: vet.outbound },
         signals: { audiencePrior: 0.4, intent: wq.kind },
         compliance: { risk: wq.risk, notes: ['Personal, relevant outreach only; one follow-up at most; honour opt-outs.'] },
       });
@@ -437,7 +437,7 @@ async function native(ctx) {
             channel: 'quora', kind: 'answer', source: 'quora-search',
             title: r.title.replace(/\s*-\s*Quora$/i, ''), url: r.url, target: 'quora.com',
             dedupe_key: `quora:${r.url.toLowerCase()}`,
-            details: { description: truncate(r.description?.replace(/<[^>]+>/g, '') || '', 400), query: ph },
+            details: { description: truncate(plainText(r.description), 400), query: ph },
             signals: { audience: cfg.followers || null, audienceRef: 2000, audienceKind: cfg.followers ? 'followers' : undefined, intent: 'question' },
             compliance: { risk: 0.35, notes: ['Answer the question fully on its own; link your page at most once and say it is yours.'] },
           });
