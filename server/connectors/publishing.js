@@ -15,7 +15,7 @@ export const devto = {
   docsUrl: 'https://developers.forem.com/api/v1',
   fields: [
     { key: 'apiKey', label: 'API key', type: 'password', secret: true, required: true, help: 'dev.to → Settings → Extensions → DEV Community API Keys' },
-    { key: 'publishAsDraft', label: 'Create as draft (publish manually on dev.to)', type: 'boolean', default: false },
+    { key: 'publishAsDraft', label: 'Create as draft (publish manually on dev.to)', type: 'boolean', default: true },
   ],
   async test(cfg) {
     const me = (await http(`${config.apiBase.devto}/users/me`, { headers: devtoHeaders(cfg) })).json();
@@ -123,13 +123,20 @@ export const bluesky = {
     { key: 'handle', label: 'Handle', type: 'text', required: true, placeholder: 'you.bsky.social' },
     { key: 'appPassword', label: 'App password', type: 'password', secret: true, required: true, help: 'Settings → Privacy and security → App passwords' },
     { key: 'service', label: 'PDS service URL', type: 'url', default: 'https://bsky.social' },
+    { key: 'allowPrivate', label: 'Self-hosted on a private network (allow http and private addresses)', type: 'boolean', default: false },
   ],
   async session(cfg, signal) {
-    return (await http(`${cfg.service}/xrpc/com.atproto.server.createSession`, { method: 'POST', json: { identifier: cfg.handle, password: cfg.appPassword }, signal, retries: 1 })).json();
+    return (await http(`${cfg.service}/xrpc/com.atproto.server.createSession`, { allowPrivate: cfg.allowPrivate === true, credentialed: true, method: 'POST', json: { identifier: cfg.handle, password: cfg.appPassword }, signal, retries: 1 })).json();
   },
   async test(cfg) {
     const s = await this.session(cfg);
     return `Authenticated as @${s.handle}`;
+  },
+  /** Real reach of the account, recorded on each connection test and used as its audience. */
+  async followers(cfg) {
+    const s = await this.session(cfg);
+    const p = (await http(`${cfg.service}/xrpc/app.bsky.actor.getProfile?actor=${encodeURIComponent(s.did)}`, { allowPrivate: cfg.allowPrivate === true, headers: { authorization: `Bearer ${s.accessJwt}` } })).json();
+    return Number(p.followersCount) || 0;
   },
   async publish(cfg, c, { signal }) {
     const s = await this.session(cfg, signal);
@@ -143,7 +150,7 @@ export const bluesky = {
       langs: ['en'],
       embed: { $type: 'app.bsky.embed.external', external: { uri: c.link, title: (c.title || '').slice(0, 300), description: (c.description || '').slice(0, 1000) } },
     };
-    const res = (await http(`${cfg.service}/xrpc/com.atproto.repo.createRecord`, {
+    const res = (await http(`${cfg.service}/xrpc/com.atproto.repo.createRecord`, { allowPrivate: cfg.allowPrivate === true,
       method: 'POST', headers: { authorization: `Bearer ${s.accessJwt}` }, json: { repo: s.did, collection: 'app.bsky.feed.post', record }, signal,
     })).json();
     const rkey = res.uri.split('/').pop();
@@ -151,7 +158,7 @@ export const bluesky = {
   },
   async verify(cfg, action, { domain, targets = [] }) {
     const s = await this.session(cfg);
-    const res = (await http(`${cfg.service}/xrpc/app.bsky.feed.getPosts?uris=${encodeURIComponent(action.external_id)}`, { headers: { authorization: `Bearer ${s.accessJwt}` } })).json();
+    const res = (await http(`${cfg.service}/xrpc/app.bsky.feed.getPosts?uris=${encodeURIComponent(action.external_id)}`, { allowPrivate: cfg.allowPrivate === true, headers: { authorization: `Bearer ${s.accessJwt}` } })).json();
     const post = res.posts?.[0];
     if (!post) return { exists: false, live: false };
     const uris = [
@@ -164,7 +171,7 @@ export const bluesky = {
   },
   async findPublished(cfg, c, { since, signal }) {
     const s = await this.session(cfg, signal);
-    const feed = (await http(`${cfg.service}/xrpc/app.bsky.feed.getAuthorFeed?actor=${encodeURIComponent(s.did)}&limit=50&filter=posts_no_replies`, { headers: { authorization: `Bearer ${s.accessJwt}` }, signal })).json().feed || [];
+    const feed = (await http(`${cfg.service}/xrpc/app.bsky.feed.getAuthorFeed?actor=${encodeURIComponent(s.did)}&limit=50&filter=posts_no_replies`, { allowPrivate: cfg.allowPrivate === true, headers: { authorization: `Bearer ${s.accessJwt}` }, signal })).json().feed || [];
     const body = c.body.trim().slice(0, 200);
     const hit = feed.map((f) => f.post).find((p) => p?.author?.did === s.did && Date.parse(p.record?.createdAt || 0) >= since
       && (String(p.record?.text || '').startsWith(body) || p.record?.embed?.external?.uri === c.link));
@@ -172,7 +179,7 @@ export const bluesky = {
   },
   async searchPosts(cfg, query, signal) {
     const s = await this.session(cfg, signal);
-    return (await http(`${cfg.service}/xrpc/app.bsky.feed.searchPosts?q=${encodeURIComponent(query)}&limit=25&sort=latest`, { headers: { authorization: `Bearer ${s.accessJwt}` }, signal })).json().posts || [];
+    return (await http(`${cfg.service}/xrpc/app.bsky.feed.searchPosts?q=${encodeURIComponent(query)}&limit=25&sort=latest`, { allowPrivate: cfg.allowPrivate === true, headers: { authorization: `Bearer ${s.accessJwt}` }, signal })).json().posts || [];
   },
 };
 
@@ -186,16 +193,21 @@ export const mastodon = {
   fields: [
     { key: 'instanceUrl', label: 'Instance URL', type: 'url', required: true, placeholder: 'https://mastodon.social' },
     { key: 'accessToken', label: 'Access token', type: 'password', secret: true, required: true, help: 'Preferences → Development → New application (scopes: read, write:statuses)' },
+    { key: 'allowPrivate', label: 'Self-hosted on a private network (allow http and private addresses)', type: 'boolean', default: false },
   ],
   base: (cfg) => cfg.instanceUrl.replace(/\/$/, ''),
   async test(cfg) {
-    const me = (await http(`${this.base(cfg)}/api/v1/accounts/verify_credentials`, { headers: { authorization: `Bearer ${cfg.accessToken}` } })).json();
+    const me = (await http(`${this.base(cfg)}/api/v1/accounts/verify_credentials`, { allowPrivate: cfg.allowPrivate === true, headers: { authorization: `Bearer ${cfg.accessToken}` } })).json();
     return `Authenticated as @${me.acct}`;
+  },
+  async followers(cfg) {
+    const me = (await http(`${this.base(cfg)}/api/v1/accounts/verify_credentials`, { allowPrivate: cfg.allowPrivate === true, headers: { authorization: `Bearer ${cfg.accessToken}` } })).json();
+    return Number(me.followers_count) || 0;
   },
   async publish(cfg, c, { signal, idempotencyKey }) {
     const status = c.body.includes(c.link) ? c.body : `${c.body}\n\n${c.link}`;
     // Mastodon honours Idempotency-Key, so retrying after a network error cannot double-post.
-    const res = (await http(`${this.base(cfg)}/api/v1/statuses`, {
+    const res = (await http(`${this.base(cfg)}/api/v1/statuses`, { allowPrivate: cfg.allowPrivate === true,
       method: 'POST',
       headers: { authorization: `Bearer ${cfg.accessToken}`, 'idempotency-key': idempotencyKey || crypto.randomUUID() },
       json: { status, visibility: 'public', language: 'en' },
@@ -206,7 +218,7 @@ export const mastodon = {
   },
   async verify(cfg, action, { domain, targets = [] }) {
     try {
-      const st = (await http(`${this.base(cfg)}/api/v1/statuses/${action.external_id}`, { headers: { authorization: `Bearer ${cfg.accessToken}` } })).json();
+      const st = (await http(`${this.base(cfg)}/api/v1/statuses/${action.external_id}`, { allowPrivate: cfg.allowPrivate === true, headers: { authorization: `Bearer ${cfg.accessToken}` } })).json();
       const hrefs = [...String(st.content).matchAll(/href="([^"]+)"/g)].map((m) => m[1].replace(/&amp;/g, '&'));
       const link = hrefs.find((h) => matchesTarget(h, targets)) || hrefs.find((h) => domainOf(h) === domain);
       const exact = Boolean(link) && matchesTarget(link, targets);
@@ -218,13 +230,13 @@ export const mastodon = {
   },
   async findPublished(cfg, c, { since, signal }) {
     const auth = { authorization: `Bearer ${cfg.accessToken}` };
-    const me = (await http(`${this.base(cfg)}/api/v1/accounts/verify_credentials`, { headers: auth, signal })).json();
-    const list = (await http(`${this.base(cfg)}/api/v1/accounts/${me.id}/statuses?limit=40&exclude_replies=true&exclude_reblogs=true`, { headers: auth, signal })).json();
+    const me = (await http(`${this.base(cfg)}/api/v1/accounts/verify_credentials`, { allowPrivate: cfg.allowPrivate === true, headers: auth, signal })).json();
+    const list = (await http(`${this.base(cfg)}/api/v1/accounts/${me.id}/statuses?limit=40&exclude_replies=true&exclude_reblogs=true`, { allowPrivate: cfg.allowPrivate === true, headers: auth, signal })).json();
     const hit = list.find((st) => Date.parse(st.created_at) >= since && String(st.content).includes(c.link.replace(/&/g, '&amp;')));
     return hit ? { externalId: hit.id, url: hit.url, state: 'submitted' } : null;
   },
   async searchStatuses(cfg, query, signal) {
-    const res = (await http(`${this.base(cfg)}/api/v2/search?q=${encodeURIComponent(query)}&type=statuses&limit=20`, { headers: { authorization: `Bearer ${cfg.accessToken}` }, signal })).json();
+    const res = (await http(`${this.base(cfg)}/api/v2/search?q=${encodeURIComponent(query)}&type=statuses&limit=20`, { allowPrivate: cfg.allowPrivate === true, headers: { authorization: `Bearer ${cfg.accessToken}` }, signal })).json();
     return res.statuses || [];
   },
 };

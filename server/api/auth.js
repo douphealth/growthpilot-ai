@@ -4,7 +4,12 @@ import { config } from '../config.js';
 import { hashPassword, verifyPassword, randomToken } from '../lib/crypto.js';
 
 const COOKIE = 'gp_session';
-const attempts = new Map();
+// Sessions are stored as SHA-256 hashes: a copy of the database (or a backup) holds no usable cookie.
+const sid = (id) => crypto.createHash('sha256').update(String(id)).digest('hex');
+const WINDOW_MS = 15 * 60_000;
+const PER_IP = 10;
+// Across all addresses, so spreading guesses over many IPs does not get around the limit.
+const GLOBAL = 50;
 
 export function parseCookies(header = '') {
   const out = {};
@@ -40,24 +45,40 @@ export function changePassword(current, next) {
   q.run('DELETE FROM sessions');
 }
 
+// Failed sign-ins are kept in the database, so a restart (or a Durable Object eviction) does not reset the count.
 function rateLimited(ip) {
-  const t = Date.now();
-  const list = (attempts.get(ip) || []).filter((x) => t - x < 15 * 60_000);
-  attempts.set(ip, list);
-  return list.length >= 10;
+  const since = new Date(Date.now() - WINDOW_MS).toISOString();
+  q.run('DELETE FROM login_failures WHERE at < ?', since);
+  const mine = q.get('SELECT COUNT(*) AS n FROM login_failures WHERE ip = ? AND at >= ?', ip, since).n;
+  const all = q.get('SELECT COUNT(*) AS n FROM login_failures WHERE at >= ?', since).n;
+  return mine >= PER_IP || all >= GLOBAL;
+}
+
+const passwordOk = (password) => {
+  const row = q.get('SELECT password_hash FROM admin WHERE id = 1');
+  return Boolean(row && typeof password === 'string' && verifyPassword(password, row.password_hash));
+};
+
+/** Re-entry of the admin password for changes that loosen a safety limit. Counts as a sign-in attempt. */
+export function confirmPassword(req, password) {
+  const ip = req.ip || req.socket?.remoteAddress || 'unknown';
+  if (rateLimited(ip)) throw Object.assign(new Error('Too many attempts — try again in 15 minutes'), { status: 429 });
+  if (!passwordOk(password)) {
+    q.run('INSERT INTO login_failures (ip, at) VALUES (?, ?)', ip, now());
+    throw Object.assign(new Error('Password is incorrect'), { status: 403 });
+  }
 }
 
 export function login(req, res, password) {
-  const ip = req.ip || req.socket.remoteAddress;
+  const ip = req.ip || req.socket?.remoteAddress || 'unknown';
   if (rateLimited(ip)) throw Object.assign(new Error('Too many attempts — try again in 15 minutes'), { status: 429 });
-  const row = q.get('SELECT password_hash FROM admin WHERE id = 1');
-  if (!row || typeof password !== 'string' || !verifyPassword(password, row.password_hash)) {
-    attempts.get(ip).push(Date.now());
+  if (!passwordOk(password)) {
+    q.run('INSERT INTO login_failures (ip, at) VALUES (?, ?)', ip, now());
     throw Object.assign(new Error('Invalid password'), { status: 401 });
   }
   const id = randomToken();
   const exp = new Date(Date.now() + config.sessionTtlHours * 3600_000);
-  q.run('INSERT INTO sessions (id, created_at, expires_at, ip, ua) VALUES (?, ?, ?, ?, ?)', id, now(), exp.toISOString(), ip, String(req.headers['user-agent'] || '').slice(0, 200));
+  q.run('INSERT INTO sessions (id, created_at, expires_at, ip, ua) VALUES (?, ?, ?, ?, ?)', sid(id), now(), exp.toISOString(), ip, String(req.headers['user-agent'] || '').slice(0, 200));
   q.run('DELETE FROM sessions WHERE expires_at < ?', now());
   const secure = config.publicUrl.startsWith('https://') ? '; Secure' : '';
   res.setHeader('Set-Cookie', `${COOKIE}=${id}; HttpOnly; SameSite=Strict; Path=/; Expires=${exp.toUTCString()}${secure}`);
@@ -65,14 +86,14 @@ export function login(req, res, password) {
 
 export function logout(req, res) {
   const id = parseCookies(req.headers.cookie)[COOKIE];
-  if (id) q.run('DELETE FROM sessions WHERE id = ?', id);
+  if (id) q.run('DELETE FROM sessions WHERE id = ?', sid(id));
   res.setHeader('Set-Cookie', `${COOKIE}=; HttpOnly; SameSite=Strict; Path=/; Max-Age=0`);
 }
 
 export function isAuthenticated(req) {
   const id = parseCookies(req.headers.cookie)[COOKIE];
   if (!id) return false;
-  const s = q.get('SELECT expires_at FROM sessions WHERE id = ?', id);
+  const s = q.get('SELECT expires_at FROM sessions WHERE id = ?', sid(id));
   return Boolean(s && s.expires_at > now());
 }
 
