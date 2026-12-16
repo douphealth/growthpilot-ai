@@ -354,15 +354,17 @@ async function native(ctx) {
   const pages = rankedPages(ctx);
   if (fit.has('pinterest')) {
     const cfg = getChannelSettings(site.id, 'pinterest');
-    const boards = cfg.boards.map((b) => ({ ...b, tokens: new Set(tokenize(`${b.name} ${b.keywords}`)) }));
+    const stem = (w) => w.replace(/(ies)$/, 'y').replace(/(?<=[^s])s$/, '');
+    const boards = cfg.boards.map((b) => ({ ...b, tokens: new Set(tokenize(`${b.name} ${b.keywords}`).map(stem)) }));
+    // A pin goes on the board that shares the most words with it; none matching, you choose.
     const boardFor = (text) => {
-      const t = new Set(tokenize(text));
+      const t = new Set(tokenize(text).map(stem));
       let best = null;
       for (const b of boards) {
         const n = overlap(b.tokens, t);
         if (n && (!best || n > best.n)) best = { name: b.name, n };
       }
-      return best?.name || boards[0]?.name || '';
+      return best?.name || '';
     };
     const pin = (url, title, phrase, why) => ({
       channel: 'pinterest', kind: 'pin', source: 'own-channel',

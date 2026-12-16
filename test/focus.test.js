@@ -94,6 +94,10 @@ test('pins: page-fact template has an ownership line, ≤6-word overlay; CSV esc
   assert.ok(t);
   assert.match(t.body, /From my own site \(it has affiliate links\)/);
   assert.ok(t.extras.overlay.split(/\s+/).length <= 6);
+  assert.equal(t.extras.overlay, 'How to care for a monstera', 'main phrase, no dangling word');
+  const t2 = templateDraft(spec, { title: 'Best Environment for Philodendrons: Light, Temperature, Humidity & Soil', description: 'The best environment for philodendrons: light by window direction, temperature and draft limits.', headings: [], text: '' }, { name: 'Plants', link: 'x' });
+  assert.equal(t2.extras.overlay, 'Best Environment for Philodendrons');
+  assert.ok(!t2.body.startsWith('Best Environment for Philodendrons: Light'), 'a description that restates the title is not prefixed with it');
   assert.equal(csvCell('=HYPERLINK("x")'), `"'=HYPERLINK(""x"")"`);
   const ins = (title) => {
     const c = Number(q.run(`INSERT INTO contents (site_id, channel, format, title, body, link_url, meta, quality, status, model, created_at, updated_at) VALUES (?, 'pinterest', 'pin', ?, 'Body text', 'https://plants.example/a?utm_source=pinterest', ?, '{}', 'draft', 'template', ?, ?)`, siteId, title, JSON.stringify({ extras: { board: 'Monstera' }, source: { image: 'https://plants.example/a.jpg' } }), ts(), ts()).lastInsertRowid);

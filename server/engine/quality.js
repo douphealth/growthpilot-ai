@@ -217,7 +217,8 @@ export function mismatchedUnits(text, source) {
 
 // Health, safety, money and legal topics (Google's "your money or your life").
 const YMYL = [
-  ['health', /\b(?:symptoms?|disease|diagnos\w*|medication|dosage|supplements?|vitamins?|injur\w+|pain relief|therapy|allerg\w+)\b/i],
+  // Human health only: "symptoms" and "disease" are everyday words on plant and pet pages.
+  ['health', /\b(?:diagnos\w*|medication|medicines?|dosage|prescri\w+|supplements?|vitamins?|injur\w+|pain relief|physiotherap\w+|blood pressure|pregnan\w+)\b/i],
   ['pet health', /\b(?:vet|veterinar\w+|toxic to (?:dogs|cats|pets)|poison\w*|brachycephalic)\b/i],
   ['pest control chemicals', /\b(?:rodenticide|bait station|poison bait|pesticide|insecticide)\b/i],
   ['money', /\b(?:invest\w*|loan|mortgage|credit card|tax(?:es)?|retirement|crypto\w*)\b/i],

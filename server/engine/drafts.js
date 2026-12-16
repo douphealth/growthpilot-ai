@@ -106,13 +106,20 @@ export function templateDraft(spec, facts, opts = {}) {
   if (spec.format === 'pin') {
     if (!headline) return null;
     const own = ` From my own site${aff ? ' (it has affiliate links)' : ''}.`;
-    const lead = desc.toLowerCase().startsWith(headline.toLowerCase().slice(0, 20)) ? desc : `${headline}: ${desc}`;
-    const words = headline.split(/\s+/);
+    // The description often restates the title: then it leads on its own.
+    const hw = new Set(headline.toLowerCase().match(/\p{L}{3,}/gu) || []);
+    const dw = (desc.toLowerCase().match(/\p{L}{3,}/gu) || []).slice(0, 12).map((w) => w.replace(/s$/, ''));
+    const restated = hw.size && [...hw].filter((w) => dw.includes(w.replace(/s$/, ''))).length / hw.size >= 0.5;
+    const lead = restated ? desc : `${headline}: ${desc}`;
+    // Image text: the headline's main phrase (before a colon, dash or bracket), at most 6 words.
+    const main = headline.split(/\s*(?::|\s[-–—|]\s|\(|\[)\s*/)[0] || headline;
+    const words = main.split(/\s+/).slice(0, 6);
+    while (words.length > 1 && /^(and|or|of|for|the|a|an|to|in|on|at|by|from|into|with|your|my|&)$/i.test(words[words.length - 1].replace(/[,;:.]+$/, ''))) words.pop();
     return {
       ...base,
       title: fit(headline, spec.titleMax || 100),
       body: `${fit(lead, spec.maxChars - own.length - 2)}${own}`,
-      extras: { ...base.extras, overlay: words.slice(0, 6).join(' '), image_brief: `Vertical 2:3 image about "${fit(headline, 80)}"${facts.image ? `; the page's own image: ${facts.image}` : ''}`, board: opts.board || '' },
+      extras: { ...base.extras, overlay: words.join(' ').replace(/[,;:.&\s]+$/, ''), image_brief: `Vertical 2:3 image about "${fit(headline, 80)}"${facts.image ? `; the page's own image: ${facts.image}` : ''}`, board: opts.board || '' },
     };
   }
   if (spec.format === 'list_entry') {
