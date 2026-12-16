@@ -12,6 +12,8 @@ const TABLES = [
   'metrics', 'search_queries', 'channel_stats', 'visibility_prompts', 'visibility_runs', 'llm_usage', 'integrations', 'jobs',
   // The publish-attempt ledger: daily limits and duplicate protection depend on it.
   'action_attempts',
+  // Campaign limits and the holdout split (a restore must keep held-out pages held out).
+  'campaigns', 'page_cohorts', 'page_clicks',
 ];
 const META_KEYS_EXCLUDED = new Set(['master_key', 'scheduler_heartbeat', 'schema_version']);
 

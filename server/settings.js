@@ -19,15 +19,26 @@ export const DEFAULT_SETTINGS = {
   },
   budgets: {
     llm_daily_usd: 5,
-    max_actions_per_day: 20,
+    // Automated sends across the whole workspace per UTC day.
+    max_actions_per_day: 3,
   },
+  // Pacing governor: how often each site may touch the outside world (automated sends plus
+  // manual tasks you completed), enforced when actions are prepared and again when they run.
+  pacing: {
+    per_site_per_week: 2,
+    min_hours_between: 48,
+    portfolio_per_day: 3,
+  },
+  // Value bar: Autopilot only prepares work whose expected value per hour of your time reaches
+  // this, in the site's value unit. An empty queue is an acceptable answer.
+  value_bar: { money: 5, key_events: 0.3, sessions: 15 },
   // Per-connector execution limits (applied on top of each platform's own limits).
   rate_limits: {
-    devto: { per_hour: 1, per_day: 3 },
-    hashnode: { per_hour: 1, per_day: 3 },
-    bluesky: { per_hour: 2, per_day: 8 },
-    mastodon: { per_hour: 2, per_day: 8 },
-    indexnow: { per_hour: 10, per_day: 50 },
+    devto: { per_hour: 1, per_day: 1 },
+    hashnode: { per_hour: 1, per_day: 1 },
+    bluesky: { per_hour: 1, per_day: 1 },
+    mastodon: { per_hour: 1, per_day: 1 },
+    indexnow: { per_hour: 10, per_day: 10 },
   },
   // auto = execute without review; approval = queue for a human; manual = never executed by the system.
   approval: {
@@ -35,18 +46,24 @@ export const DEFAULT_SETTINGS = {
     hashnode: 'approval',
     bluesky: 'approval',
     mastodon: 'approval',
-    indexnow: 'auto',
+    // Nothing is sent unattended by default. index-engine owns IndexNow for the portfolio.
+    indexnow: 'approval',
   },
   autopilot: {
-    base_interval_hours: 24,
+    base_interval_hours: 72,
     max_interval_hours: 168,
     min_score: 55,
-    max_actions_per_cycle: 3,
-    max_manual_tasks_per_cycle: 5,
+    max_actions_per_cycle: 1,
+    max_manual_tasks_per_cycle: 2,
+    // Work waiting for you, per site. A cycle never pushes past these (or runs discovery when
+    // it could not add anything).
+    max_pending_approvals: 3,
+    max_pending_manual: 5,
     pause_after_empty_cycles: 4,
     pause_after_consecutive_failures: 5,
     reanalyze_after_days: 14,
-    visibility_every_days: 7,
+    // 0 = off. AI-visibility sampling belongs to aeo-optimization; here it is opt-in.
+    visibility_every_days: 0,
   },
   // Coordination with sibling engines that publish portfolio-coord/1 files (see README).
   siblings: {
@@ -63,15 +80,14 @@ export const DEFAULT_SETTINGS = {
   // Active only for sites with a Search Console property; 0 turns it off.
   experiments: { holdout_share: 0.1, window_days: 28, min_pages_per_arm: 8 },
   scoring: {
+    // Audience is part of traffic, so it is not weighted again; ease and AI-citation priors are
+    // not scored (cheap is not valuable, and citation samples are too small to rank on).
     weights: {
-      relevance: 0.24,
-      audience: 0.12,
-      traffic: 0.12,
-      credibility: 0.08,
-      ai_citation: 0.1,
-      conversion: 0.12,
-      ease: 0.08,
-      historical: 0.14,
+      relevance: 0.3,
+      traffic: 0.25,
+      credibility: 0.1,
+      conversion: 0.15,
+      historical: 0.2,
     },
     risk_penalty: 0.4,
     block_risk: 0.85,
@@ -116,17 +132,30 @@ export function updateSettings(patch) {
   for (const [k, v] of Object.entries(next.approval || {})) {
     if (!VALID_MODES.has(v)) throw new Error(`approval.${k} must be auto, approval or manual`);
   }
-  if (!(next.budgets.llm_daily_usd >= 0)) throw new Error('budgets.llm_daily_usd must be >= 0');
+  const within = (v, lo, hi) => typeof v === 'number' && Number.isFinite(v) && v >= lo && v <= hi;
+  if (!within(next.budgets.llm_daily_usd, 0, 500)) throw new Error('budgets.llm_daily_usd must be between 0 and 500');
   for (const [model, p] of Object.entries(next.llm?.pricing || {})) {
-    if (!(p && p.input >= 0 && p.output >= 0 && (p.per_request ?? 0) >= 0)) throw new Error(`llm.pricing.${model} needs non-negative input and output prices (USD per million tokens)`);
+    // A zero price would reserve $0 and let spending run past the budget unseen.
+    if (!(p && p.input > 0 && p.output > 0 && (p.per_request ?? 0) >= 0)) throw new Error(`llm.pricing.${model} needs input and output prices above 0 (USD per million tokens)`);
   }
-  if (!(next.budgets.max_actions_per_day >= 0)) throw new Error('budgets.max_actions_per_day must be >= 0');
+  if (!within(next.budgets.max_actions_per_day, 0, 50)) throw new Error('budgets.max_actions_per_day must be between 0 and 50');
+  const pc = next.pacing || {};
+  if (!(Number.isInteger(pc.per_site_per_week) && within(pc.per_site_per_week, 0, 14))) throw new Error('pacing.per_site_per_week must be a whole number from 0 to 14');
+  if (!within(pc.min_hours_between, 0, 336)) throw new Error('pacing.min_hours_between must be between 0 and 336');
+  if (!(Number.isInteger(pc.portfolio_per_day) && within(pc.portfolio_per_day, 0, 50))) throw new Error('pacing.portfolio_per_day must be a whole number from 0 to 50');
+  for (const [k, v] of Object.entries(next.value_bar || {})) if (!within(v, 0, 1e6)) throw new Error(`value_bar.${k} must be 0 or more`);
+  const ap = next.autopilot || {};
+  if (!within(ap.base_interval_hours, 6, 720)) throw new Error('autopilot.base_interval_hours must be between 6 and 720');
+  for (const k of ['max_actions_per_cycle', 'max_manual_tasks_per_cycle']) if (!(Number.isInteger(ap[k]) && within(ap[k], 0, 10))) throw new Error(`autopilot.${k} must be a whole number from 0 to 10`);
+  for (const k of ['max_pending_approvals', 'max_pending_manual']) if (!(Number.isInteger(ap[k]) && within(ap[k], 0, 50))) throw new Error(`autopilot.${k} must be a whole number from 0 to 50`);
+  if (!within(ap.visibility_every_days, 0, 365)) throw new Error('autopilot.visibility_every_days must be between 0 (off) and 365');
+  if (!within(next.visibility?.samples, 1, 20)) throw new Error('visibility.samples must be between 1 and 20');
   const ex = next.experiments || {};
   if (!(ex.holdout_share >= 0 && ex.holdout_share <= 0.5)) throw new Error('experiments.holdout_share must be between 0 and 0.5');
   if (!(Number.isInteger(ex.window_days) && ex.window_days >= 14 && ex.window_days <= 90)) throw new Error('experiments.window_days must be a whole number from 14 to 90');
   if (typeof next.siblings?.publish !== 'boolean') throw new Error('siblings.publish must be true or false');
   for (const [k, v] of Object.entries(next.rate_limits || {})) {
-    if (!(v.per_hour >= 0 && v.per_day >= 0)) throw new Error(`rate_limits.${k} must have non-negative per_hour/per_day`);
+    if (!(within(v.per_hour, 0, 60) && within(v.per_day, 0, 500))) throw new Error(`rate_limits.${k} needs per_hour from 0 to 60 and per_day from 0 to 500`);
   }
   for (const [k, v] of Object.entries(next.scoring.weights)) {
     if (!(v >= 0 && v <= 1)) throw new Error(`scoring.weights.${k} must be between 0 and 1`);
@@ -145,6 +174,30 @@ export function updateSettings(patch) {
   }
   cached = undefined;
   return getSettings();
+}
+
+/**
+ * Changes that loosen a safety limit: sending unattended, switching off sibling coordination,
+ * raising a budget, rate or pace. The API asks for the admin password again before saving them.
+ */
+export function riskyChanges(patch, current = getSettings()) {
+  const next = merge(current, patch);
+  const out = [];
+  for (const [k, v] of Object.entries(next.approval || {})) if (v === 'auto' && current.approval?.[k] !== 'auto') out.push(`${k} set to publish without approval`);
+  if (current.siblings?.enabled && next.siblings?.enabled === false) out.push('sibling coordination switched off');
+  if (next.budgets.llm_daily_usd > current.budgets.llm_daily_usd) out.push('AI budget raised');
+  if (next.budgets.max_actions_per_day > current.budgets.max_actions_per_day) out.push('daily action limit raised');
+  const a = current.pacing || {};
+  const b = next.pacing || {};
+  if (b.per_site_per_week > a.per_site_per_week || b.portfolio_per_day > a.portfolio_per_day || b.min_hours_between < a.min_hours_between) out.push('pacing loosened');
+  for (const [k, v] of Object.entries(next.rate_limits || {})) {
+    const was = current.rate_limits?.[k];
+    if (!was || v.per_day > was.per_day || v.per_hour > was.per_hour) out.push(`${k} rate limit raised`);
+  }
+  const ap = current.autopilot || {};
+  const nap = next.autopilot || {};
+  if (nap.max_pending_approvals > ap.max_pending_approvals || nap.max_pending_manual > ap.max_pending_manual || nap.max_actions_per_cycle > ap.max_actions_per_cycle || nap.max_manual_tasks_per_cycle > ap.max_manual_tasks_per_cycle) out.push('Autopilot volume raised');
+  return out;
 }
 
 export const isKilled = () => getSettings().kill_switch === true;

@@ -13,6 +13,7 @@ import { bindingFor, bindingMismatch, rulesHold } from './policy.js';
 import { logger, emit } from '../lib/log.js';
 import { markTreated } from './experiment.js';
 import { campaignFor, assertActionRoom } from './campaigns.js';
+import { fits } from './fit.js';
 
 /** Which opportunity types can be executed by which connector. Everything else is a manual task. */
 export const EXECUTABLE = {
@@ -98,6 +99,15 @@ export class CooldownError extends Error {
   }
 }
 
+/** Refused because the site's weekly pace (sent plus waiting) is used up. */
+export class PacingError extends Error {
+  constructor(message) {
+    super(message);
+    this.name = 'PacingError';
+    this.permanent = true;
+  }
+}
+
 /**
  * @param cooldownDays when set (Autopilot), refuses a target that any site of this workspace
  *   targeted within that many days. Checked inside the same transaction that creates the
@@ -112,6 +122,10 @@ export function createAction(contentId, { createdBy = 'user', cooldownDays = nul
   const hold = rulesHold(o);
   if (hold && /prohibit/.test(hold)) throw permanent(`Not prepared: ${hold}`);
   const settings = getSettings();
+  const siteRow = q.get('SELECT * FROM sites WHERE id = ?', c.site_id);
+  if (!fits(siteRow, o.channel)) throw permanent(`${o.channel} is not one of this site's channels (add it under the site's Channels tab if its audience fits)`);
+  // Same rule for every action, prepared by Autopilot or by hand.
+  if (cooldownDays == null && o.source !== 'own-channel') cooldownDays = settings.same_target_cooldown_days;
   let connector = EXECUTABLE[`${o.channel}:${o.kind}`];
   const integ = connector ? loadIntegration(connector) : null;
   let mode = connector && integ ? settings.approval[connector] || 'approval' : 'manual';
@@ -122,7 +136,7 @@ export function createAction(contentId, { createdBy = 'user', cooldownDays = nul
   const status = mode === 'manual' ? 'manual_todo' : mode === 'approval' ? 'pending_approval' : 'approved';
   const type = connector === 'manual' ? (o.channel === 'web' ? 'outreach' : 'manual') : connector === 'indexnow' ? 'ping' : 'publish';
   const ts = now();
-  const site = q.get('SELECT * FROM sites WHERE id = ?', c.site_id);
+  const site = siteRow;
   const payload = buildPayload(c, site);
   if (status === 'approved') {
     const quality = qualityOf(c, payload);
@@ -144,7 +158,33 @@ export function createAction(contentId, { createdBy = 'user', cooldownDays = nul
     );
     if (live) throw permanent(`This opportunity already has action #${live.id} (${live.status}); cancel or reject it before preparing another`);
     // An existing action for this content is reused below, so only a new one counts against the campaign.
-    if (!q.get('SELECT 1 FROM actions WHERE idempotency_key = ?', `content:${c.id}`)) assertActionRoom(campaign);
+    const isNew = !q.get('SELECT 1 FROM actions WHERE idempotency_key = ?', `content:${c.id}`);
+    if (isNew) {
+      assertActionRoom(campaign);
+      // Pacing governor, for work prepared by hand as well as by Autopilot: this week's touches
+      // plus work already waiting may not exceed the site's weekly pace.
+      if (!UNPACED.has(connector) && paceRoom(c.site_id) <= 0) {
+        throw new PacingError(`This site's pace is used up for this week (${settings.pacing.per_site_per_week} touches, counting work already waiting). Clear or finish waiting items, or raise the pace in Settings.`);
+      }
+      // Caps on work waiting for a person, per site, however it was prepared.
+      const ap = settings.autopilot;
+      if (status !== 'approved') {
+        const col = status === 'pending_approval' ? 'pending_approval' : 'manual_todo';
+        const cap = status === 'pending_approval' ? ap.max_pending_approvals : ap.max_pending_manual;
+        const n = q.get('SELECT COUNT(*) AS n FROM actions WHERE site_id = ? AND status = ?', c.site_id, col).n;
+        if (n >= cap) throw permanent(`This site already has ${n} item(s) waiting (${status === 'pending_approval' ? 'approvals' : 'manual tasks'}; limit ${cap}). Clear some first.`);
+      }
+      // One page goes to one developer blog platform per 90 days, not to both.
+      if (['devto', 'hashnode'].includes(o.channel)) {
+        const page = stripQuery(payload.link);
+        const other = q.all(
+          `SELECT id, channel, target_url FROM actions WHERE site_id = ? AND channel IN ('devto', 'hashnode') AND channel != ?
+             AND created_at > ? AND status NOT IN ('cancelled', 'failed', 'rejected')`,
+          c.site_id, o.channel, new Date(Date.now() - 90 * DAY).toISOString(),
+        ).find((x) => stripQuery(x.target_url) === page);
+        if (other) throw permanent(`This page already went to ${other.channel} (action #${other.id}) in the last 90 days; one developer platform per page`);
+      }
+    }
     if (cooldownDays && o.target) {
       const since = new Date(Date.now() - cooldownDays * 86400_000).toISOString();
       const clash = q.get(
@@ -276,6 +316,70 @@ export function completeManual(id, url) {
   enqueue('verify_action', { actionId: id }, { dedupeKey: `verify:${id}`, siteId: a.site_id, runAt: Date.now() + 5000 });
 }
 
+const DAY = 86400_000;
+// Channels that are not a public touch (a search engine notification) do not count toward pacing.
+const UNPACED = new Set(['indexnow']);
+
+/** When each touch of the outside world happened: first send of an automated action, or completion of a manual task. */
+function touchTimes({ siteId = null, since, exceptId = 0 }) {
+  const siteSql = siteId == null ? '' : 'AND a.site_id = ?';
+  const siteArg = siteId == null ? [] : [siteId];
+  const auto = q.all(
+    `SELECT MIN(t.started_at) AS at FROM actions a JOIN action_attempts t ON t.action_id = a.id
+     WHERE a.connector NOT IN ('manual', 'indexnow') AND a.id != ? ${siteSql} GROUP BY a.id HAVING at > ?`,
+    exceptId, ...siteArg, since,
+  );
+  const manual = q.all(
+    `SELECT a.finished_at AS at FROM actions a
+     WHERE a.connector = 'manual' AND a.status IN ('submitted', 'published', 'verified') AND a.finished_at > ? AND a.id != ? ${siteSql}`,
+    since, exceptId, ...siteArg,
+  );
+  return [...auto, ...manual].map((r) => Date.parse(r.at)).filter(Number.isFinite).sort((x, y) => x - y);
+}
+
+/**
+ * Pacing governor: per site at most N touches a week and at least H hours apart, and at most
+ * M across the whole workspace per day. Returns { ms, reason } (ms = 0: go).
+ */
+export function paceDelay(siteId, actionId = 0, connector = null) {
+  if (UNPACED.has(connector)) return { ms: 0 };
+  const p = getSettings().pacing;
+  const t = Date.now();
+  const iso = (ms) => new Date(t - ms).toISOString();
+  const week = touchTimes({ siteId, since: iso(7 * DAY), exceptId: actionId });
+  let wait = 0;
+  let reason = null;
+  const later = (ms, why) => {
+    if (ms > wait) {
+      wait = ms;
+      reason = why;
+    }
+  };
+  if (week.length >= p.per_site_per_week) {
+    const k = week.length - p.per_site_per_week;
+    later((week[k] ?? t) + 7 * DAY - t + 1000, `this site already had ${week.length} of its ${p.per_site_per_week} touches this week`);
+  }
+  const last = week[week.length - 1];
+  if (last && last + p.min_hours_between * 3600_000 > t) later(last + p.min_hours_between * 3600_000 - t + 1000, `less than ${p.min_hours_between} h since this site's last touch`);
+  const day = touchTimes({ since: iso(DAY), exceptId: actionId });
+  if (day.length >= p.portfolio_per_day) {
+    const k = day.length - p.portfolio_per_day;
+    later((day[k] ?? t) + DAY - t + 1000, `the workspace already had ${day.length} of its ${p.portfolio_per_day} touches today`);
+  }
+  return { ms: wait, reason };
+}
+
+/** Touches this site can still take this week, counting work already waiting (approvals, tasks, queued sends). */
+export function paceRoom(siteId) {
+  const p = getSettings().pacing;
+  const used = touchTimes({ siteId, since: new Date(Date.now() - 7 * DAY).toISOString() }).length;
+  const waiting = q.get(
+    `SELECT COUNT(*) AS n FROM actions WHERE site_id = ? AND connector != 'indexnow' AND status IN ('pending_approval', 'manual_todo', 'approved', 'running')`,
+    siteId,
+  ).n;
+  return Math.max(0, p.per_site_per_week - used - waiting);
+}
+
 /** Milliseconds to wait before this connector may act again under the configured limits (0 = go). */
 export function rateLimitDelay(connector) {
   const s = getSettings();
@@ -335,6 +439,8 @@ async function runAction(actionId, { signal } = {}) {
   if (isKilled()) throw new HaltedError();
   const wait = rateLimitDelay(a.connector);
   if (wait > 0) throw new DeferError(Date.now() + wait, `Rate limit for ${a.connector}; retry in ${Math.ceil(wait / 60000)} min`);
+  const pace = paceDelay(a.site_id, a.id, a.connector);
+  if (pace.ms > 0) throw new DeferError(Date.now() + pace.ms, `Paced: ${pace.reason}; retry in ${Math.ceil(pace.ms / 3600_000)} h`);
 
   const c = q.get('SELECT * FROM contents WHERE id = ?', a.content_id);
   const site = q.get('SELECT * FROM sites WHERE id = ?', a.site_id);
@@ -409,13 +515,15 @@ async function runAction(actionId, { signal } = {}) {
     if (isKilled()) return { halted: true };
     const w = rateLimitDelay(a.connector);
     if (w > 0) return { wait: w };
+    const pc = paceDelay(a.site_id, a.id, a.connector);
+    if (pc.ms > 0) return { wait: pc.ms, paced: pc.reason };
     const claimed = q.run(`UPDATE actions SET status = 'running', started_at = ?, attempts = attempts + 1, last_error = NULL, updated_at = ? WHERE id = ? AND status = ?`, ts, ts, actionId, a.status);
     if (!claimed.changes) return { lost: true };
     const r = q.run('INSERT INTO action_attempts (action_id, connector, integration_id, started_at) VALUES (?, ?, ?, ?)', actionId, a.connector, integ.id ?? null, ts);
     return { id: Number(r.lastInsertRowid) };
   });
   if (attempt.halted) throw new HaltedError();
-  if (attempt.wait) throw new DeferError(Date.now() + attempt.wait, `Rate limit for ${a.connector}; retry in ${Math.ceil(attempt.wait / 60000)} min`);
+  if (attempt.wait) throw new DeferError(Date.now() + attempt.wait, attempt.paced ? `Paced: ${attempt.paced}` : `Rate limit for ${a.connector}; retry in ${Math.ceil(attempt.wait / 60000)} min`);
   if (attempt.lost) return { skipped: 'another worker took this action' };
   const settle = (outcome, detail = null) => q.run('UPDATE action_attempts SET outcome = ?, detail = ?, finished_at = ? WHERE id = ?', outcome, detail, now(), attempt.id);
   emit('action', { id: actionId, status: 'running' });
@@ -621,3 +729,12 @@ export async function verifyAction(actionId, { signal } = {}) {
 }
 
 export const actionDomain = (a) => domainOf(a.external_url || '');
+
+function stripQuery(u) {
+  try {
+    const x = new URL(u);
+    return `${x.origin}${x.pathname.replace(/\/$/, '')}`;
+  } catch {
+    return String(u || '');
+  }
+}
