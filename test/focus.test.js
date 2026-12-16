@@ -146,6 +146,7 @@ test('an idle Durable Object wakes every 30 minutes, not every 5', () => {
 
 test('search snippets become plain text: no tag can survive or reassemble', () => {
   assert.equal(plainText('Best <strong>monstera</strong> tips'), 'Best monstera tips');
-  assert.equal(plainText('<scr<b>ipt>alert(1)</scr</b>ipt>'), 'iptalert(1)ipt');
+  assert.ok(!/[<>]/.test(plainText('<scr<b>ipt>alert(1)</scr</b>ipt>')));
+  assert.ok(!/[<>]/.test(plainText('&lt;script&gt;alert(1)&lt;/script&gt;')), 'encoded tags are not decoded into markup');
   assert.ok(!/[<>]/.test(plainText('a <<script>> b < c > d')));
 });

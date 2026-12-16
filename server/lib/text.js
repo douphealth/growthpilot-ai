@@ -1,3 +1,4 @@
+import * as cheerio from 'cheerio';
 const STOP = new Set(`a about above after again against all also am an and any are aren't as at be because been before being below between both but by can can't cannot could did do does doing don't down during each even every few for from further get gets got had has have having he her here hers herself him himself his how however i if in into is isn't it its itself just let like make makes made many may me might more most much must my myself new no nor not now of off on once one only or other our ours ourselves out over own per really same see she should so some such than that the their theirs them themselves then there these they this those through to too under until up upon us use used uses using very via want was we well were what when where which while who whom why will with within without would yes yet you your yours yourself yourselves
 www http https com org net html amp nbsp quot click read learn more home page site website menu search login sign subscribe cookie cookies privacy policy terms copyright rights reserved contact email share twitter facebook linkedin instagram youtube skip content main navigation toggle close open free best top`.split(/\s+/));
 
@@ -219,7 +220,7 @@ export function daysSince(iso) {
 
 /**
  * Plain text from a search snippet that may contain HTML (Brave marks matches with <strong>).
- * Tags are removed, then any stray angle bracket, so a broken or nested tag ("<scr<b>ipt>")
- * can never reassemble into markup.
+ * An HTML parser reads the text (decoding entities), then every angle bracket is removed, so
+ * nothing in the result can be read as markup.
  */
-export const plainText = (s) => String(s || '').replace(/<[^>]*>/g, '').replace(/[<>]/g, '').replace(/\s+/g, ' ').trim();
+export const plainText = (s) => cheerio.load(String(s || ''), null, false).text().replace(/[<>]/g, '').replace(/\s+/g, ' ').trim();
