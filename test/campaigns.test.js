@@ -13,6 +13,7 @@ const llm = await import('../server/llm/index.js');
 const { clusterQueries } = await import('../server/engine/demand.js');
 const { citationGaps } = await import('../server/engine/discover.js');
 openDb(':memory:');
+await (await import('./legacy-limits.js')).legacyWorkspace(q);
 loadMasterKey();
 
 const ts = (ms = 0) => new Date(Date.now() + ms).toISOString();

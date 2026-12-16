@@ -3,6 +3,7 @@
 // publish outcomes, atomic publish attempts and fail-closed sibling coordination.
 import { test, before, beforeEach } from 'node:test';
 import assert from 'node:assert/strict';
+import { useLegacyLimits } from './legacy-limits.js';
 import crypto from 'node:crypto';
 import http from 'node:http';
 
@@ -19,6 +20,7 @@ const { NeedsWriterError } = await import('../server/engine/drafts.js');
 const { rulesHold } = await import('../server/engine/policy.js');
 const { CONNECTORS } = await import('../server/connectors/index.js');
 openDb(':memory:');
+await (await import('./legacy-limits.js')).legacyWorkspace(q);
 loadMasterKey();
 
 const ts = () => new Date().toISOString();
@@ -71,13 +73,16 @@ before(async () => {
   }
 });
 
-beforeEach(() => {
+beforeEach(async () => {
   sent.length = 0;
   q.run('DELETE FROM jobs');
   q.run('DELETE FROM action_attempts');
   q.run('DELETE FROM integrations');
   q.run('DELETE FROM settings');
+  // Originality is checked across all earlier drafts (35% limit); each test starts from its own.
+  q.run(`UPDATE contents SET status = 'rejected'`);
   invalidateSettings();
+  await useLegacyLimits();
 });
 
 const addOpp = (fields = {}) => Number(q.run(
@@ -151,7 +156,8 @@ const unique = () => Array.from({ length: 6 }, (_, i) => WORDS[(seq * 7 + i * 5)
 /** A human-written draft for a channel, ready for an action. */
 async function draftFor(channel, kind, body) {
   const o = addOpp({ channel, kind });
-  body = channel === 'devto' ? `${unique()}. ${body}` : `${body.slice(0, 200)} (${unique()})`;
+  // Every format now has to disclose ownership.
+  body = channel === 'devto' ? `${unique()}. ${body} I run Widget Lab.` : `${body.slice(0, 200)} (${unique()}) I run Widget Lab.`;
   return content.createManualContent(o, { title: channel === 'devto' ? 'Cutting widget latency with batching' : null, body });
 }
 const LONG = `${'Batching widget calls and caching their results is the simplest way to cut latency. '.repeat(40)}`;
@@ -195,7 +201,8 @@ test('changed credentials on the approved account, or a channel switched to appr
 
 test('template drafts are never published unattended, even when the channel is on auto', async () => {
   // Earlier tests drafted the same page-fact post; a repeat would rightly be blocked as a duplicate.
-  q.run(`UPDATE contents SET status = 'rejected' WHERE model = 'template'`);
+  // Earlier human drafts describe the same page too, and originality is checked across all of them.
+  q.run(`UPDATE contents SET status = 'rejected'`);
   updateSettings({ approval: { mastodon: 'auto' } });
   connect('mastodon', { instanceUrl: 'https://m.test', accessToken: 't', handle: 'h' });
   const cid = await content.generateContent(addOpp({ channel: 'mastodon', kind: 'social' }));
@@ -350,7 +357,8 @@ test('value: with GA4 revenue recorded, a value per key event is not added on to
 });
 
 test('page-fact listings keep their line breaks, skip navigation headings, and a repeat waits for a writer', async () => {
-  q.run(`UPDATE contents SET status = 'rejected' WHERE model = 'template'`);
+  // Earlier human drafts describe the same page too, and originality is checked across all of them.
+  q.run(`UPDATE contents SET status = 'rejected'`);
   const first = row('contents', await content.generateContent(addOpp({ channel: 'directory', kind: 'listing' })));
   assert.match(first.body, /\n\nOn the page:\n- Latency timeline per widget call\n/);
   assert.ok(!/^- Widget Lab$/m.test(first.body));
@@ -364,7 +372,7 @@ test('a listing can use a short tagline when the page lists at least three featu
   const { templateDraft } = await import('../server/engine/drafts.js');
   const facts = { title: 'Lit', description: 'Simple. Fast. Web Components.', headings: ['Lit', 'Skip the boilerplate', 'Tiny footprint, instant updates', 'Interoperable and future-ready', 'Docs'], text: '' };
   const listing = templateDraft(content.specFor('directory', 'listing'), facts, { name: 'Lit', link: 'https://lit.dev/' });
-  assert.match(listing.body, /^Simple\. Fast\. Web Components\.\n\nOn the page:\n- Skip the boilerplate\n- Tiny footprint, instant updates\n- Interoperable and future-ready$/);
+  assert.match(listing.body, /^Simple\. Fast\. Web Components\.\n\nOn the page:\n- Skip the boilerplate\n- Tiny footprint, instant updates\n- Interoperable and future-ready\n\nSubmitted by the site's owner\.$/);
   assert.equal(templateDraft(content.specFor('mastodon', 'social'), facts, { name: 'Lit', link: 'https://lit.dev/' }), null);
   assert.equal(templateDraft(content.specFor('directory', 'listing'), { ...facts, headings: ['Lit', 'Docs'] }, { name: 'Lit', link: 'https://lit.dev/' }), null);
 });
