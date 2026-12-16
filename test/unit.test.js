@@ -14,7 +14,6 @@ const { checkQuality } = await import('../server/engine/quality.js');
 const { SPECS } = await import('../server/engine/content.js');
 const { openDb, q } = await import('../server/db.js');
 const queue = await import('../server/jobs/queue.js');
-const { analyseAnswer } = await import('../server/engine/visibility.js');
 const { assertPublicUrl } = await import('../server/lib/http.js');
 const { findLinksTo } = await import('../server/lib/page.js');
 
@@ -97,19 +96,6 @@ test('queue: dedupe, claim, exponential backoff, dead-lettering, defer', () => {
   job = queue.claim('w');
   assert.equal(queue.fail(job, new Error('boom again')), true);
   assert.equal(q.get('SELECT status FROM jobs WHERE id = ?', a.id).status, 'dead');
-});
-
-test('visibility answer analysis: brand mention vs domain citation vs competitors', () => {
-  const r = analyseAnswer(
-    { text: 'Try PixelPress or Squoosh.', citations: ['https://www.pixelpress.dev/docs', 'https://reddit.com/r/x'] },
-    { domain: 'pixelpress.dev', brandTerms: ['PixelPress'], competitors: [{ domain: 'squoosh.app', name: 'Squoosh' }] },
-  );
-  assert.equal(r.mentioned, true);
-  assert.equal(r.cited, true);
-  assert.deepEqual(r.competitorHits['squoosh.app'], { mentioned: true, cited: false });
-  assert.equal(r.citedDomains['reddit.com'], 1);
-  const none = analyseAnswer({ text: 'Use ImageOptim.', citations: [] }, { domain: 'pixelpress.dev', brandTerms: ['PixelPress'], competitors: [] });
-  assert.equal(none.mentioned, false);
 });
 
 test('SSRF guard rejects private addresses', async () => {

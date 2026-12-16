@@ -12,7 +12,7 @@ import { latestAnalysis } from './analyze.js';
  * never on by default: syndication needs an explicit choice per site, and IndexNow belongs to
  * index-engine for the portfolio.
  */
-export const ALL_CHANNELS = ['reddit', 'hackernews', 'stackexchange', 'github', 'devto', 'hashnode', 'bluesky', 'mastodon', 'directory', 'web', 'indexnow'];
+export const ALL_CHANNELS = ['reddit', 'hackernews', 'stackexchange', 'github', 'devto', 'hashnode', 'bluesky', 'mastodon', 'directory', 'web'];
 
 const TECHNICAL_TYPES = new Set(['saas', 'tool', 'app', 'open_source', 'docs']);
 const GENERAL = ['reddit', 'web', 'bluesky', 'mastodon'];

@@ -216,26 +216,6 @@ export function optimizeSite(siteId) {
     insights.push({ type: 'search', subject: 'gsc_clicks', direction: recent >= prior ? 'up' : 'down', text: `Search clicks: ${recent} (${recentRange}) vs ${prior} (${priorRange})`, evidence: gscTrend });
   }
 
-  // AI visibility trend
-  // Compared only across the prompt × provider × model cells measured on both days, so a
-  // change in which prompts or providers answered is not reported as a change in visibility.
-  const days = q.all(`SELECT DISTINCT substr(created_at, 1, 10) AS d FROM visibility_runs WHERE site_id = ? AND samples > 0 ORDER BY d DESC LIMIT 2`, siteId).map((r) => r.d);
-  const vis = [];
-  if (days.length === 2) {
-    const cells = (d) => Object.fromEntries(q.all(
-      `SELECT prompt_id || '|' || provider || '|' || model AS k, SUM(samples) AS s, SUM(mentioned) AS m, SUM(cited) AS c FROM visibility_runs WHERE site_id = ? AND substr(created_at, 1, 10) = ? AND samples > 0 GROUP BY k`, siteId, d,
-    ).map((r) => [r.k, r]));
-    const [now0, prev] = [cells(days[0]), cells(days[1])];
-    const shared = Object.keys(now0).filter((k) => prev[k]);
-    const sum = (m, d) => shared.reduce((acc, k) => ({ d, s: acc.s + m[k].s, m: acc.m + m[k].m, c: acc.c + m[k].c, cells: shared.length }), { d, s: 0, m: 0, c: 0 });
-    if (shared.length) vis.push(sum(now0, days[0]), sum(prev, days[1]));
-  }
-  if (vis.length === 2 && vis[0].s && vis[1].s) {
-    const a = vis[0].m / vis[0].s;
-    const b = vis[1].m / vis[1].s;
-    insights.push({ type: 'visibility', subject: 'mention_rate', direction: a >= b ? 'up' : 'down', text: `AI mention rate ${(a * 100).toFixed(0)}% (${vis[0].m}/${vis[0].s}) on ${vis[0].d} vs ${(b * 100).toFixed(0)}% (${vis[1].m}/${vis[1].s}) on ${vis[1].d}`, evidence: { latest: vis[0], previous: vis[1] } });
-  }
-
   q.run('UPDATE sites SET insights = ?, updated_at = ? WHERE id = ?', insights, now(), siteId);
   scoreSite(siteId);
   log.info(`Optimization pass: ${Object.keys(stats).length} channels evaluated, ${insights.length} insights`);

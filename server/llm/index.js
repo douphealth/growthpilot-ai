@@ -269,63 +269,6 @@ async function generateCompatible({ cfg, system, prompt, schema, purpose, siteId
   return { data: parsed, model: res.model || cfg.model };
 }
 
-/**
- * Asks Claude with the web search server tool, for AI-visibility measurement.
- * Returns the answer text plus every URL cited or retrieved.
- */
-export async function askWithWebSearch({ prompt, siteId, signal, model }) {
-  const s = getSettings().llm;
-  const useModel = model || s.model;
-  const searchUsd = (s.web_search_usd_per_1k ?? 10) / 1000;
-  const MAX_SEARCHES = 5;
-  const api = client();
-  const messages = [{ role: 'user', content: prompt }];
-  let res;
-  const blocks = [];
-  for (let turn = 0; turn < 4; turn++) {
-    ({ res } = await withBudget(
-      {
-        model: useModel, purpose: 'visibility', siteId, maxOutputTokens: 8000,
-        // search results are returned as input: allow ~15k tokens per search
-        inputTokens: estimateTokens(JSON.stringify(messages)) + MAX_SEARCHES * 15000,
-        extraUsd: MAX_SEARCHES * searchUsd,
-        settle: (r) => {
-          const t = usageTokens(r.usage);
-          return { model: r.model, inputTokens: t.input, outputTokens: t.output, extraUsd: (r.usage?.server_tool_use?.web_search_requests || 0) * searchUsd };
-        },
-      },
-      () => api.beta.messages.create(
-        {
-          model: useModel,
-          max_tokens: 8000,
-          messages,
-          tools: [{ type: 'web_search_20260318', name: 'web_search', max_uses: MAX_SEARCHES }],
-          output_config: { effort: 'low' },
-          betas: [FALLBACK_BETA],
-          fallbacks: 'default',
-        },
-        { signal },
-      ),
-    ));
-    blocks.push(...res.content);
-    if (res.stop_reason !== 'pause_turn') break;
-    messages.push({ role: 'assistant', content: res.content });
-  }
-  assertUsable(res);
-  let text = '';
-  const cited = new Set();
-  const retrieved = new Set();
-  for (const b of blocks) {
-    if (b.type === 'text') {
-      text += b.text;
-      for (const c of b.citations || []) if (c.url) cited.add(c.url);
-    } else if (b.type === 'web_search_tool_result' && Array.isArray(b.content)) {
-      for (const r of b.content) if (r.url) retrieved.add(r.url);
-    }
-  }
-  return { text, citations: [...cited], retrieved: [...retrieved], model: res.model };
-}
-
 export async function testAnthropic(apiKey, model) {
   const c = new Anthropic({ apiKey, maxRetries: 1, timeout: 20000 });
   const m = await c.models.retrieve(model || getSettings().llm.model);

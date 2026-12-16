@@ -13,9 +13,7 @@ import { recheckContent, specFor, createManualContent } from '../engine/content.
 import { draftableWithoutAi } from '../engine/drafts.js';
 import { createAction, approveAction, rejectAction, completeManual, getAction, paceRoom, paceDelay } from '../engine/actions.js';
 import { setAutopilot } from '../engine/autopilot.js';
-import { visibilitySummary, aeoGaps } from '../engine/visibility.js';
 import { spentTodayUsd, llmAvailable } from '../llm/index.js';
-import { siblingReport } from '../engine/siblings.js';
 import { strikingDistance, siteTopCtr } from '../engine/demand.js';
 import { scoreSite } from '../engine/score.js';
 import { loadValueModel, ga4Status } from '../engine/value.js';
@@ -195,7 +193,6 @@ export function apiRouter() {
     };
   }));
 
-  r.get('/sites/:id/siblings', h(async (req) => siblingReport(mustSite(id(req)).domain)));
   r.get('/sites/:id/search-demand', h((req) => {
     const site = mustSite(id(req));
     const synced = q.get('SELECT COUNT(*) AS n, MAX(synced_at) AS at, MAX(end_date) AS end_date FROM search_queries WHERE site_id = ?', site.id);
@@ -263,7 +260,6 @@ export function apiRouter() {
     return enqueue('autopilot_cycle', { siteId: site.id }, { dedupeKey: `cycle:${site.id}`, siteId: site.id, priority: 10, maxAttempts: 3 });
   }));
   r.post('/sites/:id/monitor', siteJob('monitor_site', { key: 'monitor' }));
-  r.post('/sites/:id/visibility', siteJob('visibility_run', { key: 'visibility', maxAttempts: 2 }));
   r.post('/sites/:id/optimize', siteJob('optimize'));
 
   // ---------- competitors
@@ -515,34 +511,6 @@ export function apiRouter() {
   }));
   r.get('/sites/:id/backlinks', h((req) => q.all('SELECT * FROM backlinks WHERE site_id = ? ORDER BY last_checked DESC', mustSite(id(req)).id)));
   r.get('/sites/:id/mentions', h((req) => q.all('SELECT * FROM mentions WHERE site_id = ? ORDER BY COALESCE(published_at, found_at) DESC LIMIT 300', mustSite(id(req)).id).map((m) => ({ ...m, engagement: parseJson(m.engagement, {}) }))));
-
-  // ---------- AI visibility
-  r.get('/sites/:id/visibility', h((req) => {
-    const site = mustSite(id(req));
-    return { prompts: q.all('SELECT * FROM visibility_prompts WHERE site_id = ? ORDER BY id', site.id), ...visibilitySummary(site.id) };
-  }));
-  r.get('/sites/:id/aeo-gaps', (req, res, next) => {
-    try {
-      const site = mustSite(id(req));
-      res.setHeader('content-disposition', `attachment; filename="aeo-gaps-${site.domain}.json"`);
-      res.json(aeoGaps(site.id));
-    } catch (err) {
-      next(err);
-    }
-  });
-  r.post('/sites/:id/visibility/prompts', h((req) => {
-    const site = mustSite(id(req));
-    const p = String(req.body?.prompt || '').trim();
-    if (p.length < 8 || p.length > 500) throw bad('Prompt must be 8–500 characters');
-    q.run('INSERT INTO visibility_prompts (site_id, prompt, created_at) VALUES (?, ?, ?) ON CONFLICT(site_id, prompt) DO UPDATE SET active = 1', site.id, p, now());
-  }));
-  r.patch('/visibility/prompts/:id', h((req) => q.run('UPDATE visibility_prompts SET active = ? WHERE id = ?', req.body?.active ? 1 : 0, id(req)) && undefined));
-  r.delete('/visibility/prompts/:id', h((req) => q.run('DELETE FROM visibility_prompts WHERE id = ?', id(req)) && undefined));
-  r.get('/visibility/runs/:id', h((req) => {
-    const run = q.get('SELECT * FROM visibility_runs WHERE id = ?', id(req));
-    if (!run) throw bad('Run not found', 404);
-    return { ...run, params: parseJson(run.params, {}), responses: parseJson(run.responses, []), competitor_hits: parseJson(run.competitor_hits, {}), cited_domains: parseJson(run.cited_domains, {}) };
-  }));
 
   // ---------- integrations
   r.get('/integrations', h(() => ({

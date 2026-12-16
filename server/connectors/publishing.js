@@ -240,39 +240,3 @@ export const mastodon = {
     return res.statuses || [];
   },
 };
-
-export const indexnow = {
-  id: 'indexnow',
-  name: 'IndexNow',
-  category: 'indexing',
-  channel: 'indexnow',
-  description: 'Notify participating search engines (Bing, Yandex, Seznam, Naver…) that a URL changed. Acceptance is not indexing.',
-  docsUrl: 'https://www.indexnow.org/documentation',
-  fields: [
-    { key: 'key', label: 'IndexNow key', type: 'text', required: true, help: 'Host this key as https://your-domain/<key>.txt containing only the key.', generate: 'hex32' },
-  ],
-  async test(cfg) {
-    if (!/^[a-zA-Z0-9-]{8,128}$/.test(cfg.key)) throw new Error('Key must be 8–128 characters of a-z, A-Z, 0-9 or "-"');
-    return 'Key format valid. Each site must host the key file before submissions are accepted.';
-  },
-  async publish(cfg, c, { signal }) {
-    const u = new URL(c.canonical);
-    // Verify key file ownership first: submitting without it is rejected by the protocol.
-    const keyUrl = `${u.origin}/${cfg.key}.txt`;
-    let hosted = '';
-    try {
-      hosted = (await http(keyUrl, { publicOnly: true, signal, retries: 1 })).text.trim();
-    } catch {
-      hosted = '';
-    }
-    if (hosted !== cfg.key) {
-      const err = new Error(`Key file not found at ${keyUrl}. Upload a text file containing only the key, then retry.`);
-      err.permanent = true;
-      throw err;
-    }
-    const res = await http(`${config.apiBase.indexnow}/indexnow`, {
-      method: 'POST', json: { host: u.host, key: cfg.key, keyLocation: keyUrl, urlList: [c.canonical] }, signal, retries: 2,
-    });
-    return { externalId: `indexnow:${u.host}:${Date.now()}`, url: null, state: 'submitted', terminal: true, note: `Accepted by IndexNow (HTTP ${res.status}). Acceptance does not guarantee crawling or indexing.` };
-  },
-};

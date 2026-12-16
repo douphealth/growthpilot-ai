@@ -10,15 +10,14 @@ import { generateContent } from '../engine/content.js';
 import { executeAction, verifyAction, reconcileActions, reconcileUnknown, canReconcile, getAction, DeferError, HaltedError } from '../engine/actions.js';
 import { runBackup, backupStatus } from '../engine/offsite.js';
 import { meta } from '../db.js';
-import { syncGsc, syncGa4, scanMentions, recheckBacklinks } from '../engine/monitor.js';
-import { runVisibility } from '../engine/visibility.js';
+import { syncGsc, syncGa4, recheckBacklinks } from '../engine/monitor.js';
 import { optimizeSite } from '../engine/optimize.js';
 import { runCycle, scheduleMonitors } from '../engine/autopilot.js';
 import { BudgetExceededError } from '../llm/index.js';
 
 const log = logger('worker');
 
-export const MONITOR_STEPS = { mentions: scanMentions, backlinks: recheckBacklinks, gsc: syncGsc, ga4: syncGa4 };
+export const MONITOR_STEPS = { backlinks: recheckBacklinks, gsc: syncGsc, ga4: syncGa4 };
 
 export const HANDLERS = {
   analyze_site: ({ siteId }, ctx) => analyzeSite(siteId, ctx),
@@ -58,7 +57,6 @@ export const HANDLERS = {
     return r;
   },
   sync_analytics: async ({ siteId }, { signal } = {}) => ({ gsc: await syncGsc(siteId, { signal }), ga4: await syncGa4(siteId, { signal }), optimize: optimizeSite(siteId) }),
-  visibility_run: ({ siteId, promptIds }, ctx) => runVisibility(siteId, { ...ctx, promptIds }),
   optimize: ({ siteId }) => optimizeSite(siteId),
   autopilot_cycle: ({ siteId }, ctx) => runCycle(siteId, ctx),
   backup: () => runBackup(),
@@ -81,7 +79,6 @@ export const JOB_DEADLINE_MS = {
   execute_action: 3 * 60_000,
   verify_action: 2 * 60_000,
   analyze_site: 5 * 60_000,
-  visibility_run: 12 * 60_000,
 };
 
 class DeadlineError extends Error {

@@ -269,22 +269,6 @@ test('the same approved action run by two workers at once is sent once', async (
   assert.ok(results.some((r) => r.skipped));
 });
 
-test('IndexNow is held (and retried later) when a sibling engine\'s ownership cannot be read', async () => {
-  const siblings = await import('../server/engine/siblings.js');
-  updateSettings({ siblings: { enabled: true, owner: 'nobody', repos: ['missing'], indexnow_owner: 'missing' } });
-  siblings.clearSiblingCache();
-  const orig = globalThis.fetch;
-  globalThis.fetch = async () => { throw new TypeError('fetch failed'); };
-  try {
-    const d = await siblings.indexnowDecision('127.0.0.1', `${base}/`);
-    assert.equal(d.go, false);
-    assert.equal(d.defer, true);
-  } finally {
-    globalThis.fetch = orig;
-    siblings.clearSiblingCache();
-  }
-});
-
 test('bring your own key: an OpenAI-compatible endpoint writes drafts, metered against the budget', async () => {
   const { PricingUnknownError } = await import('../server/llm/index.js');
   connect('openai_compatible', { baseUrl: `${base}/v1`, model: 'local-model' });

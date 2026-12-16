@@ -383,6 +383,51 @@ const MIGRATIONS = [
   DELETE FROM sessions;
   ALTER TABLE sites ADD COLUMN channel_fit TEXT;
   `,
+  // v10 — page inventory (every page of a site with its index state and earnings, imported from
+  // the sibling engines' reports or the site's sitemap); per-site channel settings (Pinterest
+  // boards, Facebook groups and their rules); IndexNow handed to index-engine: open IndexNow
+  // work is closed with the reason (rows are kept, nothing is deleted).
+  `
+  CREATE TABLE IF NOT EXISTS pages (
+    id INTEGER PRIMARY KEY,
+    site_id INTEGER NOT NULL REFERENCES sites(id) ON DELETE CASCADE,
+    url TEXT NOT NULL,
+    url_key TEXT NOT NULL,
+    title TEXT,
+    words INTEGER,
+    in_sitemap INTEGER,
+    http_status INTEGER,
+    index_state TEXT NOT NULL DEFAULT 'unknown',
+    index_reason TEXT,
+    index_checked_at TEXT,
+    commercial INTEGER,
+    amazon_links INTEGER,
+    amazon_clicks INTEGER,
+    gsc_clicks INTEGER,
+    gsc_impressions INTEGER,
+    gsc_position REAL,
+    ga_sessions INTEGER,
+    image_url TEXT,
+    sources TEXT NOT NULL DEFAULT '{}',
+    updated_at TEXT NOT NULL,
+    UNIQUE(site_id, url_key)
+  );
+  CREATE INDEX IF NOT EXISTS idx_pages_site_state ON pages(site_id, index_state);
+  CREATE TABLE IF NOT EXISTS channel_settings (
+    site_id INTEGER NOT NULL REFERENCES sites(id) ON DELETE CASCADE,
+    channel TEXT NOT NULL,
+    config TEXT NOT NULL DEFAULT '{}',
+    updated_at TEXT NOT NULL,
+    PRIMARY KEY (site_id, channel)
+  );
+  ALTER TABLE sites ADD COLUMN epc REAL;
+  ALTER TABLE sites ADD COLUMN epc_currency TEXT;
+  ALTER TABLE sites ADD COLUMN pages_synced_at TEXT;
+  UPDATE opportunities SET status = 'dismissed', status_reason = 'IndexNow is handled by index-engine for the portfolio'
+   WHERE channel = 'indexnow' AND status IN ('new', 'drafted');
+  UPDATE actions SET status = 'cancelled', last_error = 'IndexNow is handled by index-engine for the portfolio'
+   WHERE connector = 'indexnow' AND status IN ('pending_approval', 'approved', 'queued', 'manual_todo');
+  `,
 ];
 
 let db;

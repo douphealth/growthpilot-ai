@@ -2,13 +2,11 @@ import { q, now, parseJson, tx } from '../db.js';
 import { config } from '../config.js';
 import { http, getJson } from '../lib/http.js';
 import { domainOf, truncate, daysSince } from '../lib/text.js';
-import { sha256 } from '../lib/crypto.js';
 import { loadIntegration } from '../integrations.js';
 import { CONNECTORS } from '../connectors/index.js';
 import { PLATFORMS } from './catalog.js';
 import { latestAnalysis } from './analyze.js';
 import { logger } from '../lib/log.js';
-import { indexnowOwner } from './siblings.js';
 import { channelFit } from './fit.js';
 import { searchDemand } from './demand.js';
 import { cachedJson, cachedText, dayStart, pruneCache, recentlyRefused, markRefused } from '../lib/cache.js';
@@ -178,10 +176,7 @@ async function github(ctx) {
         continue;
       }
       const lower = readme.toLowerCase();
-      if (lower.includes(site.domain)) {
-        ctx.existingListings.push({ url: r.html_url, name: r.full_name });
-        continue;
-      }
+      if (lower.includes(site.domain)) continue; // already listed there
       const listed = competitors.filter((c) => lower.includes(c.domain));
       const sample = readme.split('\n').find((l) => /^\s*[-*]\s+\[[^\]]+\]\(https?:/.test(l)) || '';
       out.push({
@@ -257,42 +252,6 @@ async function webSearch(ctx) {
   return out;
 }
 
-/**
- * AI citation gaps: pages that AI answers cite for the site's tracked questions in samples
- * where the site itself was not cited. Each becomes a manual opportunity to earn a mention
- * on that page (a correction, a genuinely better resource), never automated outreach.
- * Reads only stored visibility samples: no new AI or web requests.
- */
-export function citationGaps(ctx) {
-  const { site, competitors } = ctx;
-  const since = new Date(Date.now() - 30 * 86400_000).toISOString();
-  const runs = q.all(`SELECT prompt, responses FROM visibility_runs WHERE site_id = ? AND created_at >= ? AND error IS NULL`, site.id, since);
-  if (!runs.length) return { unavailable: 'No AI visibility samples in the last 30 days (connect an AI provider and run Visibility)' };
-  const skip = new Set([site.domain, ...competitors.map((c) => c.domain)]);
-  const byUrl = new Map();
-  for (const r of runs) {
-    for (const ans of parseJson(r.responses, [])) {
-      if (ans.cited) continue; // the site was cited in this answer: no gap here
-      for (const url of ans.citations || []) {
-        const d = domainOf(url);
-        if (!d || [...skip].some((s) => d === s || d.endsWith(`.${s}`)) || /(^|\.)(wikipedia|wikidata)\.org$/.test(d)) continue;
-        const e = byUrl.get(url) || { url, domain: d, prompts: new Set(), hits: 0 };
-        e.prompts.add(r.prompt);
-        e.hits++;
-        byUrl.set(url, e);
-      }
-    }
-  }
-  return [...byUrl.values()].sort((a, b) => b.prompts.size - a.prompts.size || b.hits - a.hits).slice(0, 15).map((e) => ({
-    channel: 'web', kind: 'resource_page', source: 'ai-citations',
-    title: `Cited by AI answers for "${truncate([...e.prompts][0], 90)}"${e.prompts.size > 1 ? ` (+${e.prompts.size - 1} more questions)` : ''}`,
-    url: e.url, target: e.domain, dedupe_key: `cite:${e.url}`,
-    details: { prompts: [...e.prompts].slice(0, 10), citations: e.hits, target_page: site.url },
-    signals: { audience: e.hits, audienceRef: 6, relevancePrior: Math.min(1, 0.5 + 0.1 * e.prompts.size), intent: 'resource_page', aiCitation: 1 },
-    compliance: { risk: 0.3, notes: ['AI answers use this page as a source. Contact its owner only if your page genuinely improves or corrects it: one personal message, no bulk outreach, honour any reply.'] },
-  }));
-}
-
 function catalog(ctx) {
   const { a } = ctx;
   return PLATFORMS.filter((p) => p.types.includes(a.site_type) && (!p.aiOnly || a.is_ai_product) && (!p.technicalOnly || a.technical)).map((p) => ({
@@ -303,15 +262,6 @@ function catalog(ctx) {
     signals: { audiencePrior: p.prior.audience, credibilityPrior: p.prior.credibility, aiPrior: p.prior.ai, intent: 'listing', relevancePrior: 0.7 },
     compliance: { risk: p.risk, notes: p.rules },
   }));
-}
-
-function normalizeCanon(u, base) {
-  try {
-    const x = new URL(u, base);
-    return `${x.host.replace(/^www\./, '')}${x.pathname.replace(/\/$/, '')}`;
-  } catch {
-    return null;
-  }
 }
 
 function ownChannels(ctx) {
@@ -349,29 +299,13 @@ function ownChannels(ctx) {
       compliance: { risk: 0.05, notes: ['Your own account; at most one share per page per 30 days.'] },
     });
   }
-  // IndexNow belongs to index-engine for the portfolio; here only when the owner adds it to the
-  // site's channels. A ping is offered only for an indexable page whose words changed: dates,
-  // prices and counters (digits) are ignored, so a rotating date does not count as a change.
-  const robots = page.robots;
-  const canonical = page.canonical ? normalizeCanon(page.canonical, site.url) : null;
-  const indexable = robots !== undefined && !/noindex/.test(robots) && (!canonical || canonical === normalizeCanon(site.url, site.url));
-  if (ctx.fit.has('indexnow') && indexable && loadIntegration('indexnow') && !ctx.indexnowOwner) {
-    out.push({
-      channel: 'indexnow', kind: 'indexing', source: 'own-channel',
-      title: 'Notify search engines via IndexNow', url: null, target: site.domain,
-      dedupe_key: `indexnow:${site.id}:${sha256((page.text || '').replace(/[0-9]+/g, '').replace(/\s+/g, ' ')).slice(0, 16)}`,
-      details: { note: 'Submitted when page content changes.' },
-      signals: { audiencePrior: 0.2, relevancePrior: 1, intent: 'indexing' },
-      compliance: { risk: 0, notes: ['Requires the key file hosted on your domain.'] },
-    });
-  }
   return out;
 }
 
 // Channels each source can produce: a source none of whose channels fit the site is not run.
 const SOURCE_CHANNELS = {
   hackernews: ['hackernews'], reddit: ['reddit'], github: ['github'], stackexchange: ['stackexchange'], web: ['web'],
-  catalog: ['directory'], 'own-channels': ['devto', 'hashnode', 'bluesky', 'mastodon', 'indexnow'], 'ai-citations': ['web'],
+  catalog: ['directory'], 'own-channels': ['devto', 'hashnode', 'bluesky', 'mastodon'],
   search: ['hackernews', 'stackexchange', 'reddit'],
 };
 
@@ -383,7 +317,6 @@ export const SOURCES = [
   { id: 'web', fn: webSearch },
   { id: 'catalog', fn: catalog },
   { id: 'own-channels', fn: ownChannels },
-  { id: 'ai-citations', fn: citationGaps },
   // Last, so its Search Console context is what is kept when a thread was also found by keyword.
   { id: 'search', fn: searchDemand },
 ];
@@ -425,12 +358,10 @@ export async function discover(siteId, { signal, only, concurrency = DISCOVERY_C
   const analysis = latestAnalysis(siteId);
   if (!site || !analysis) throw Object.assign(new Error('Analyze the site before discovery'), { permanent: true });
   const ctx = {
-    site, a: analysis.data, page: analysis.page, signal, log, existingListings: [],
+    site, a: analysis.data, page: analysis.page, signal, log,
     competitors: q.all('SELECT domain, name FROM competitors WHERE site_id = ?', siteId),
     fit: channelFit(site).channels,
   };
-  ctx.indexnowOwner = ctx.fit.has('indexnow') && loadIntegration('indexnow') ? (await indexnowOwner(site.domain))?.repo || null : null;
-  if (ctx.indexnowOwner) log.info(`IndexNow skipped: handled by ${ctx.indexnowOwner}`);
   const report = {};
   let inserted = 0;
   const store = (src, items) => {
@@ -495,9 +426,6 @@ export async function discover(siteId, { signal, only, concurrency = DISCOVERY_C
   for (const src of chosen) {
     if (results.has(src.id)) store(src, results.get(src.id));
     if (timings[src.id] != null) report[src.id].ms = timings[src.id];
-  }
-  for (const l of ctx.existingListings) {
-    q.run(`INSERT INTO backlinks (site_id, source_url, status, origin, first_seen, last_checked) VALUES (?, ?, 'live', 'discovered', ?, ?) ON CONFLICT(site_id, source_url) DO NOTHING`, siteId, l.url, now(), now());
   }
   pruneCache();
   const expired = expireOpportunities(siteId);

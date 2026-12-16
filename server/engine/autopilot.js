@@ -42,11 +42,6 @@ export function scheduleMonitors(siteId) {
     jobs.push(enqueue('monitor_site', { siteId }, { dedupeKey: `monitor:${siteId}`, siteId }));
     state.last_monitor_date = today();
   }
-  const lastVis = q.get('SELECT MAX(created_at) AS t FROM visibility_runs WHERE site_id = ?', siteId).t;
-  // 0 = off (the default: aeo-optimization owns AI-visibility measurement).
-  if (s.autopilot.visibility_every_days > 0 && (!lastVis || daysSince(lastVis) >= s.autopilot.visibility_every_days)) {
-    jobs.push(enqueue('visibility_run', { siteId }, { dedupeKey: `visibility:${siteId}`, siteId, maxAttempts: 2 }));
-  }
   saveState(siteId, state);
   return jobs.length;
 }

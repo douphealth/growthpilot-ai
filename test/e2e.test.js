@@ -95,7 +95,6 @@ test('integrations: secrets encrypted at rest, connection tests', async () => {
   const { CONNECTORS } = await import('../server/connectors/index.js');
   assert.equal(CONNECTORS.devto.fields.find((f) => f.key === 'publishAsDraft').default, true);
   const d = await call('POST', '/integrations', { connector: 'devto', values: { apiKey: 'dev-key', publishAsDraft: false } });
-  await call('POST', '/integrations', { connector: 'indexnow', values: { key: mock.state.indexnowKey } });
   const row = q.get('SELECT secret, public FROM integrations WHERE id = ?', m.body.id);
   assert.ok(row.secret.startsWith('v1:'));
   assert.ok(!row.secret.includes('masto-secret-token'));
@@ -122,7 +121,6 @@ test('bulk add + analysis (LLM structured output, unverifiable competitor droppe
   assert.equal(s.body.analysis.method, 'llm');
   assert.equal(s.body.analysis.data.name, 'PixelPress');
   assert.equal(s.body.competitors.length, 0, 'competitor whose domain does not resolve is dropped');
-  assert.ok(q.get('SELECT COUNT(*) AS n FROM visibility_prompts WHERE site_id = ?', siteId).n >= 2);
   assert.ok(q.get(`SELECT SUM(cost_usd) AS c FROM llm_usage`).c > 0, 'LLM spend is metered');
 });
 
@@ -131,7 +129,8 @@ test('discovery + scoring across sources', async () => {
   await runDueJobs();
   const opps = (await call('GET', `/sites/${siteId}/opportunities`)).body;
   const channels = new Set(opps.map((o) => o.channel));
-  for (const c of ['hackernews', 'github', 'directory', 'devto', 'mastodon', 'indexnow']) assert.ok(channels.has(c), `has ${c}`);
+  for (const c of ['hackernews', 'github', 'directory', 'devto', 'mastodon']) assert.ok(channels.has(c), `has ${c}`);
+  assert.ok(!channels.has('indexnow'), 'IndexNow is index-engine\'s job');
   assert.ok(opp('hackernews', 'launch'), 'Show HN suggested for an open-source tool never submitted');
   for (const o of opps) {
     assert.ok(o.score >= 0 && o.score <= 100);
@@ -191,30 +190,10 @@ test('dev.to: a republication carries the original page as canonical; verify lin
   assert.equal(q.get('SELECT rel FROM backlinks WHERE action_id = ?', action.id).rel, 'noopener noreferrer');
 });
 
-test('indexnow: auto mode executes without approval; acceptance is not "published"', async () => {
-  // Nothing is unattended by default; the owner switches IndexNow to auto explicitly.
-  const { getSettings, updateSettings } = await import('../server/settings.js');
-  assert.equal(getSettings().approval.indexnow, 'approval');
-  updateSettings({ approval: { indexnow: 'auto' } });
-  const o = opp('indexnow', 'indexing');
-  await call('POST', `/opportunities/${o.id}/generate`);
-  await runDueJobs();
-  const content = q.get('SELECT * FROM contents WHERE opportunity_id = ?', o.id);
-  const action = (await call('POST', `/contents/${content.id}/action`)).body;
-  assert.equal(action.mode, 'auto');
-  await runDueJobs();
-  const a = q.get('SELECT * FROM actions WHERE id = ?', action.id);
-  assert.equal(a.status, 'submitted');
-  assert.equal(mock.state.indexnow[0].urlList[0], `${mock.base}/site`);
-  assert.match(JSON.parse(a.result).note, /does not guarantee/);
-});
-
-test('no AI key: pings and page-fact formats are prepared with no model; original writing is refused', async () => {
+test('no AI key: page-fact formats are prepared with no model; original writing is refused', async () => {
   const key = process.env.ANTHROPIC_API_KEY;
   delete process.env.ANTHROPIC_API_KEY;
   try {
-    const ping = opp('indexnow', 'indexing');
-    assert.equal((await call('POST', `/opportunities/${ping.id}/generate`)).status, 200);
     const social = opp('mastodon', 'social');
     assert.equal((await call('POST', `/opportunities/${social.id}/generate`)).status, 200);
     const article = opp('devto', 'publish');
@@ -224,107 +203,6 @@ test('no AI key: pings and page-fact formats are prepared with no model; origina
   } finally {
     process.env.ANTHROPIC_API_KEY = key;
     q.run(`UPDATE jobs SET status = 'cancelled' WHERE type = 'generate_content' AND status = 'queued'`);
-  }
-});
-
-test('siblings: IndexNow is held when a sibling already sent the exact URL after it changed', async () => {
-  const { indexnowDecision, clearSiblingCache } = await import('../server/engine/siblings.js');
-  const domain = new URL(mock.base).hostname;
-  const today = new Date().toISOString().slice(0, 10);
-  const coord = (claims) => JSON.stringify({ schema: 'portfolio-coord/1', repo: 'douphealth/aeo-optimization', domain, updated: today, acts: ['indexnow'], claims });
-  const key = `douphealth/aeo-optimization/main/data/coord/${domain}.json`;
-  const url = `${mock.base}/site`;
-
-  // No sibling files at all: go.
-  clearSiblingCache();
-  assert.equal((await indexnowDecision(domain, url)).go, true);
-  // Undated (exact: false) claims and sends from before the last change hold nothing.
-  mock.state.raw[key] = coord([{ kind: 'indexnow', url, day: today, exact: false }, { kind: 'indexnow', url, day: '2026-01-01' }]);
-  clearSiblingCache();
-  assert.equal((await indexnowDecision(domain, url, { changedAt: `${today}T00:00:00Z` })).go, true);
-  // A dated send of the same page (trailing slash, tracking parameter) after the change holds.
-  mock.state.raw[key] = coord([{ kind: 'indexnow', url: `${url}/?utm_source=x`, day: today }]);
-  clearSiblingCache();
-  const held = await indexnowDecision(domain, url, { changedAt: `${today}T00:00:00Z` });
-  assert.equal(held.go, false);
-  assert.match(held.reason, /aeo-optimization sent this URL to IndexNow/);
-
-  // End to end: the queued action is cancelled and nothing is sent.
-  const src = opp('indexnow', 'indexing');
-  const cols = q.all('PRAGMA table_info(opportunities)').map((c) => c.name).filter((c) => c !== 'id');
-  const vals = cols.map((c) => (c === 'dedupe_key' ? `${src.dedupe_key}:again` : c === 'status' ? 'new' : src[c]));
-  const oid = q.run(`INSERT INTO opportunities (${cols.join(', ')}) VALUES (${cols.map(() => '?').join(', ')})`, ...vals).lastInsertRowid;
-  const sent = mock.state.indexnow.length;
-  await call('POST', `/opportunities/${oid}/generate`);
-  await runDueJobs();
-  const content = q.get('SELECT * FROM contents WHERE opportunity_id = ?', oid);
-  const action = (await call('POST', `/contents/${content.id}/action`)).body;
-  await runDueJobs();
-  const a = q.get('SELECT * FROM actions WHERE id = ?', action.id);
-  assert.equal(a.status, 'cancelled');
-  assert.match(a.last_error, /Held to avoid a duplicate send/);
-  assert.equal(mock.state.indexnow.length, sent, 'no IndexNow request was made');
-
-  const report = (await call('GET', `/sites/${siteId}/siblings`)).body;
-  const aeo = report.siblings.find((x) => x.repo === 'douphealth/aeo-optimization');
-  assert.equal(aeo.state, 'ok');
-  assert.equal(aeo.claims30d.indexnow, 1);
-  assert.equal(report.siblings.find((x) => x.repo === 'douphealth/index-engine').state, 'none');
-  delete mock.state.raw[key];
-  clearSiblingCache();
-});
-
-test('siblings: a domain amazon-optimization lists is left to it for IndexNow', async () => {
-  const { indexnowDecision, indexnowOwner, clearSiblingCache } = await import('../server/engine/siblings.js');
-  const domain = new URL(mock.base).hostname;
-  mock.state.raw['douphealth/amazon-optimization/main/sites.yaml'] = `sites:\n  - domain: other.example\n  - domain: "${domain}"\n`;
-  clearSiblingCache();
-  assert.equal((await indexnowOwner(domain)).repo, 'douphealth/amazon-optimization');
-  const d = await indexnowDecision(domain, `${mock.base}/site`);
-  assert.equal(d.go, false);
-  assert.match(d.reason, /handled by douphealth\/amazon-optimization/);
-  delete mock.state.raw['douphealth/amazon-optimization/main/sites.yaml'];
-  clearSiblingCache();
-});
-
-test('siblings: IndexNow follows the ownership matrix (index-engine active holds, stale or absent does not, unreadable defers)', async () => {
-  const { indexnowDecision, clearSiblingCache } = await import('../server/engine/siblings.js');
-  const domain = new URL(mock.base).hostname;
-  const url = `${mock.base}/site`;
-  const today = new Date();
-  const day = (n) => new Date(today.getTime() - n * 86400000).toISOString().slice(0, 10);
-  const matrix = 'douphealth/aeo-optimization/main/contracts/ownership.yaml';
-  const ie = `douphealth/index-engine/main/data/coord/${domain}.json`;
-  const coord = (updated, claims) => JSON.stringify({ schema: 'portfolio-coord/1', repo: 'douphealth/index-engine', domain, updated, acts: ['indexnow'], claims });
-  mock.state.raw[matrix] = 'version: 2\ndefer:\n  inspect: {owner: index-engine, fresh_days: 2, active_days: 7}\n  indexnow: {owner: index-engine, fresh_days: 2, active_days: 7}\n';
-  try {
-    // Owner publishes no file: not active, the send may go.
-    clearSiblingCache();
-    assert.equal((await indexnowDecision(domain, url, { today })).go, true);
-    // Fresh file with its own IndexNow work on the domain (another URL): owner active, held.
-    mock.state.raw[ie] = coord(day(0), [{ kind: 'indexnow', url: `${mock.base}/other`, day: day(3) }]);
-    clearSiblingCache();
-    const held = await indexnowDecision(domain, url, { today });
-    assert.equal(held.go, false);
-    assert.match(held.reason, /index-engine \(owner in the portfolio's ownership matrix/);
-    // Stale file (updated 5 days ago > fresh_days 2): not active.
-    mock.state.raw[ie] = coord(day(5), [{ kind: 'indexnow', url: `${mock.base}/other`, day: day(5) }]);
-    clearSiblingCache();
-    assert.equal((await indexnowDecision(domain, url, { today })).go, true);
-    // Fresh file but its IndexNow claims are older than active_days: not active ("covers" alone is no evidence).
-    mock.state.raw[ie] = coord(day(0), [{ kind: 'indexnow', url: `${mock.base}/other`, day: day(10) }]);
-    clearSiblingCache();
-    assert.equal((await indexnowDecision(domain, url, { today })).go, true);
-    // Owner file unreadable: fail closed, the send is deferred.
-    mock.state.raw[ie] = '{not json';
-    clearSiblingCache();
-    const d = await indexnowDecision(domain, url, { today });
-    assert.equal(d.go, false);
-    assert.equal(d.defer, true);
-  } finally {
-    delete mock.state.raw[matrix];
-    delete mock.state.raw[ie];
-    clearSiblingCache();
   }
 });
 
@@ -395,20 +273,6 @@ test('emergency stop halts execution; rate limits defer instead of failing', asy
   assert.match(job.last_error, /Rate limit/);
   assert.ok(Date.parse(job.run_at) > Date.now() + 30 * 60_000, 'deferred until the window frees up');
   assert.equal(mock.state.posts.length, 1);
-});
-
-test('visibility measurement records mentions, citations and cited domains', async () => {
-  await call('POST', `/sites/${siteId}/visibility`);
-  await runDueJobs();
-  const v = (await call('GET', `/sites/${siteId}/visibility`)).body;
-  assert.ok(v.latest.length >= 2);
-  const run = v.latest[0];
-  assert.equal(run.provider, 'anthropic');
-  assert.equal(run.mentioned, run.samples);
-  const detail = (await call('GET', `/visibility/runs/${run.id}`)).body;
-  assert.ok(detail.cited_domains['reddit.com'] >= 1);
-  assert.equal(detail.params.tool, 'web_search_20260318');
-  assert.ok(detail.prompt_hash.length === 16);
 });
 
 test('learning engine, autopilot cycle and observability', async () => {

@@ -62,7 +62,7 @@ function OverviewTab({ d, reload }) {
             )}
           </div>
         </Card>
-        <Card title="Competitors" subtitle="Verified domains used for gap analysis and AI-visibility share">
+        <Card title="Competitors" subtitle="Verified domains used for gap analysis">
           <ul className="space-y-1.5 text-sm">
             {d.competitors.map((c) => (
               <li key={c.id} className="flex items-center justify-between gap-2">
@@ -74,35 +74,8 @@ function OverviewTab({ d, reload }) {
           </ul>
           <div className="mt-3 flex gap-2"><Input placeholder="competitor.com" value={comp} onChange={(e) => setComp(e.target.value)} className="h-8 py-1" /><Button size="sm" disabled={!comp} loading={busy === 'c'} onClick={addComp}>Add</Button></div>
         </Card>
-        <SiblingsCard siteId={d.site.id} />
       </div>
     </div>
-  );
-}
-
-const SIBLING_STATE = { ok: ['Publishing', 'green'], none: ['No file for this domain', 'gray'], unknown: ['Unreadable', 'amber'] };
-
-function SiblingsCard({ siteId }) {
-  const { data, loading } = useApi(`/sites/${siteId}/siblings`, { live: [] });
-  if (loading && !data) return <Card title="Sibling engines"><Spinner /></Card>;
-  if (!data?.enabled) return null;
-  return (
-    <Card title="Sibling engines" subtitle="IndexNow sends are skipped when a sibling owns them or already sent the page after it changed">
-      {data.indexnowOwner && <p className="mb-2 text-xs text-zinc-600">IndexNow for this domain is handled by <b>{data.indexnowOwner}</b>.</p>}
-      {data.indexnowOwnerUnknown && <p className="mb-2 text-xs text-amber-700">The IndexNow owner's site list could not be read; sends go ahead and duplicates are possible.</p>}
-      <ul className="space-y-1.5 text-sm">
-        {data.siblings.map((x) => {
-          const [label, tone] = SIBLING_STATE[x.state] || [x.state, 'gray'];
-          const kinds = Object.entries(x.claims30d || {}).map(([k, n]) => `${k} ${n}`).join(' · ');
-          return (
-            <li key={x.repo} className="flex items-center justify-between gap-2" title={x.note || ''}>
-              <span className="truncate">{x.repo.split('/')[1]}{kinds && <span className="text-zinc-500"> · {kinds} (30 d)</span>}</span>
-              <Badge tone={tone}>{label}</Badge>
-            </li>
-          );
-        })}
-      </ul>
-    </Card>
   );
 }
 
@@ -368,91 +341,6 @@ function SearchDemandCard({ site, onSaved }) {
   );
 }
 
-// ------------------------------------------------------------------ AI visibility
-function VisibilityTab({ site }) {
-  const { data, loading, reload } = useApi(`/sites/${site.id}/visibility`);
-  const [prompt, setPrompt] = useState('');
-  const [busy, run] = useAction();
-  const [detail, setDetail] = useState(null);
-  if (loading && !data) return <div className="space-y-3">{[0, 1, 2].map((i) => <Skeleton key={i} className="h-20 rounded-2xl" />)}</div>;
-  const last = data.trend[data.trend.length - 1];
-  // A rate with its 95% range, so a 1-in-3 result is not read as a precise 33%.
-  const ci = (r) => (r ? ` (95% range ${Math.round(r[0] * 100)}–${Math.round(r[1] * 100)}%)` : '');
-  const openRun = async (id) => setDetail(await api(`/visibility/runs/${id}`));
-  return (
-    <div className="space-y-6">
-      <div className="grid grid-cols-2 gap-3 md:grid-cols-4">
-        <Stat label="Mention rate (latest)" value={last?.mention_rate != null ? pct(last.mention_rate) : '—'} hint={last ? `${last.mentioned}/${last.samples} answers${ci(last.mention_ci)} · ${last.date}` : 'not measured yet'} />
-        <Stat label="Citation rate (latest)" value={last?.citation_rate != null ? pct(last.citation_rate) : '—'} hint={last ? `${last.cited}/${last.samples} answers${ci(last.citation_ci)}` : 'not measured yet'} />
-        <Stat label="Tracked prompts" value={data.prompts.filter((p) => p.active).length} hint={`${data.prompts.length} total`} />
-        <Stat label="Runs recorded" value={data.latest.length} hint="model, params & raw answers stored" />
-      </div>
-      <Card title="AI visibility over time" subtitle="Share of sampled AI answers (with web search) that mention your brand or cite your domain" actions={<div className="flex items-center gap-3"><a className="text-xs text-accent-strong hover:underline" href={`/api/sites/${site.id}/aeo-gaps`} download title="Questions where AI answers don't cite you, and what they cite instead: input for aeo-optimization, which improves the pages">Export gaps for AEO</a><Button size="sm" variant="primary" loading={busy === 'r'} onClick={() => run('r', () => api(`/sites/${site.id}/visibility`, { method: 'POST' }), 'Visibility check queued')}>Run check now</Button></div>}>
-        <LineChart title="Mention and citation rate per run day" yFormat={(v) => `${Math.round(v * 100)}%`} series={[
-          { name: 'Mention rate', color: SERIES[0], points: data.trend.filter((t) => t.mention_rate != null).map((t) => ({ x: t.date, y: t.mention_rate })) },
-          { name: 'Citation rate', color: SERIES[1], points: data.trend.filter((t) => t.citation_rate != null).map((t) => ({ x: t.date, y: t.citation_rate })) },
-        ]} caption={`Each point pools every prompt × provider × sample that day${data.by_provider?.length > 1 ? ` across ${data.by_provider.length} provider/models` : ''}. ${data.note || ''}`} />
-      </Card>
-      <div className="grid gap-6 lg:grid-cols-2">
-        <Card title="Tracked prompts" subtitle="Questions real users ask where your page deserves to appear">
-          <ul className="divide-y divide-line text-sm">
-            {data.prompts.map((p) => (
-              <li key={p.id} className="flex items-center gap-3 py-2">
-                <Toggle checked={!!p.active} label="Active" onChange={(on) => run('t', () => api(`/visibility/prompts/${p.id}`, { method: 'PATCH', body: { active: on } }).then(reload))} />
-                <span className={cx('flex-1', !p.active && 'text-zinc-400')}>{p.prompt}</span>
-                <button className="text-xs text-zinc-400 hover:text-danger-strong" onClick={() => run('d', () => api(`/visibility/prompts/${p.id}`, { method: 'DELETE' }).then(reload))}>Delete</button>
-              </li>
-            ))}
-          </ul>
-          <div className="mt-3 flex gap-2"><Input value={prompt} placeholder="Add a prompt…" onChange={(e) => setPrompt(e.target.value)} /><Button disabled={prompt.length < 8} loading={busy === 'a'} onClick={() => run('a', () => api(`/sites/${site.id}/visibility/prompts`, { method: 'POST', body: { prompt } }).then(() => { setPrompt(''); reload(); }))}>Add</Button></div>
-        </Card>
-        <Card title="Latest runs" pad={false}>
-          {!data.latest.length ? <p className="p-5 text-sm text-zinc-500">No runs yet. Requires Anthropic, OpenAI or Perplexity credentials.</p> : (
-            <div className="max-h-[420px] overflow-y-auto scroll-thin">
-              <table className="w-full text-sm">
-                <thead className="sticky top-0 border-b border-line bg-surface-2 text-left text-[11px] uppercase tracking-wider text-zinc-500"><tr>{['Prompt', 'Provider', 'Mentioned', 'Cited', 'When'].map((h) => <th key={h} className="px-3 py-2 font-medium">{h}</th>)}</tr></thead>
-                <tbody className="divide-y divide-line">
-                  {data.latest.map((r) => (
-                    <tr key={r.id} className="cursor-pointer hover:bg-zinc-50" onClick={() => openRun(r.id)}>
-                      <td className="max-w-[220px] truncate px-3 py-2">{r.prompt}</td>
-                      <td className="px-3 py-2 text-xs">{r.provider}<div className="text-zinc-400">{r.model}</div></td>
-                      <td className="tnum px-3 py-2">{r.mentioned}/{r.samples}</td>
-                      <td className="tnum px-3 py-2">{r.cited}/{r.samples}</td>
-                      <td className="whitespace-nowrap px-3 py-2 text-xs text-zinc-500">{timeAgo(r.created_at)}</td>
-                    </tr>
-                  ))}
-                </tbody>
-              </table>
-            </div>
-          )}
-        </Card>
-      </div>
-      <Modal open={!!detail} wide onClose={() => setDetail(null)} title="Visibility run">
-        {detail && (
-          <div className="space-y-4 text-sm">
-            <div className="grid gap-2 text-xs text-zinc-600 sm:grid-cols-2">
-              <div><span className="font-medium">Prompt:</span> {detail.prompt}</div>
-              <div><span className="font-medium">Prompt hash:</span> <code>{detail.prompt_hash}</code></div>
-              <div><span className="font-medium">Provider / model:</span> {detail.provider} / {detail.model}</div>
-              <div><span className="font-medium">Params:</span> <code>{JSON.stringify(detail.params)}</code></div>
-            </div>
-            {Object.keys(detail.competitor_hits).length > 0 && <div className="text-xs"><span className="font-medium">Competitors seen:</span> {Object.entries(detail.competitor_hits).map(([d, h]) => `${d} (mentioned ${h.mentioned}, cited ${h.cited})`).join(' · ')}</div>}
-            <div className="text-xs"><span className="font-medium">Cited domains:</span> {Object.entries(detail.cited_domains).sort((a, b) => b[1] - a[1]).map(([d, n]) => `${d} ×${n}`).join(', ') || 'none'}</div>
-            {detail.error && <p className="text-xs text-danger-strong">Error: {detail.error}</p>}
-            {detail.responses.map((r, i) => (
-              <div key={i} className="rounded-lg border border-zinc-200 p-3">
-                <div className="mb-1 flex gap-2"><Badge tone={r.mentioned ? 'green' : 'gray'}>{r.mentioned ? 'Mentioned' : 'Not mentioned'}</Badge><Badge tone={r.cited ? 'green' : 'gray'}>{r.cited ? 'Cited' : 'Not cited'}</Badge><span className="text-xs text-zinc-400">sample {i + 1}</span></div>
-                <p className="prose-pre text-sm text-zinc-700">{r.text}</p>
-                {r.citations.length > 0 && <ul className="mt-2 space-y-0.5 text-xs">{r.citations.map((c) => <li key={c} className="truncate"><a className="text-accent-strong hover:underline" href={c} target="_blank" rel="noreferrer">{c}</a></li>)}</ul>}
-              </div>
-            ))}
-          </div>
-        )}
-      </Modal>
-    </div>
-  );
-}
-
 // ------------------------------------------------------------------ links & mentions
 function LinksTab({ site }) {
   const { data: links } = useApi(`/sites/${site.id}/backlinks`);
@@ -614,7 +502,6 @@ export default function SiteDetail({ id, tab }) {
     { id: 'content', label: 'Content' },
     { id: 'actions', label: 'Actions', count: (ac.pending_approval || 0) + (ac.manual_todo || 0) + (ac.needs_review || 0) || undefined },
     { id: 'performance', label: 'Performance' },
-    { id: 'visibility', label: 'AI visibility' },
     { id: 'links', label: 'Links & mentions' },
     { id: 'channels', label: 'Channels' },
     { id: 'campaigns', label: 'Campaigns' },
@@ -660,7 +547,6 @@ export default function SiteDetail({ id, tab }) {
       {tab === 'content' && <ContentTab site={s} />}
       {tab === 'actions' && <ActionsTab site={s} />}
       {tab === 'performance' && <PerformanceTab site={s} reload={reload} />}
-      {tab === 'visibility' && <VisibilityTab site={s} />}
       {tab === 'links' && <LinksTab site={s} />}
       {tab === 'channels' && <ChannelsTab site={s} />}
       {tab === 'campaigns' && <CampaignsTab site={s} />}

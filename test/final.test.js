@@ -37,7 +37,6 @@ const { ga4Status, loadValueModel, expectedValue, priorityOf } = await import('.
 const { scoreSite } = await import('../server/engine/score.js');
 const { createAction, executeAction } = await import('../server/engine/actions.js');
 const { analyzeSite, pageChangedAt } = await import('../server/engine/analyze.js');
-const { promptsToSample } = await import('../server/engine/visibility.js');
 const { siteTopCtr, DEFAULT_TOP3_CTR } = await import('../server/engine/demand.js');
 const { cachedJson } = await import('../server/lib/cache.js');
 const { checkQuality } = await import('../server/engine/quality.js');
@@ -78,7 +77,6 @@ function action(siteId, oppId, contentId, o = {}) {
 const utm = (siteId, channel, oppId, daysAgo, sessions) =>
   q.run(`INSERT INTO metrics (site_id, source, metric, date, value, dim, collected_at) VALUES (?, 'ga4_utm', 'sessions', ?, ?, ?, ?)`, siteId, ymd(daysAgo), sessions, `${channel}|opp${oppId}`, iso());
 
-before(() => updateSettings({ siblings: { enabled: false } }));
 
 test('fillLanes backfills skipped and writer-needed candidates up to the quota, trying each target once', async () => {
   const lanes = { exec: [], manual: [{ id: 1, target: 'a' }, { id: 2, target: 'b' }, { id: 3, target: 'b' }, { id: 4, target: 'c' }, { id: 5, target: 'd' }] };
@@ -130,15 +128,11 @@ test('learning credits outcomes once, to the published action, over the forecast
   assert.equal(q.get(`SELECT COUNT(*) AS n FROM channel_stats WHERE site_id = ? AND channel = 'mastodon'`, s).n, 0, 'unmatched tagged visits are not channel credit');
 });
 
-test('one GA4 gate: stale data is unusable for ranking too; IndexNow carries no traffic estimate', () => {
+test('one GA4 gate: stale data is unusable for ranking too', () => {
   const s = site({ ga4_property: 'properties/2' });
   q.run(`INSERT INTO metrics (site_id, source, metric, date, value, dim, collected_at) VALUES (?, 'ga4', 'sessions', ?, 500, '', ?)`, s, ymd(20), iso());
   assert.equal(ga4Status(s).status, 'stale');
   assert.equal(loadValueModel(s).ga4, false, 'ranking no longer treats 20-day-old data as connected');
-  const ev = expectedValue({ channel: 'indexnow', kind: 'indexing' }, {}, loadValueModel(s), true);
-  assert.equal(ev.sessions, 0);
-  assert.equal(ev.objective, 'indexing');
-  assert.equal(priorityOf(42, ev, 10, 0, 0.5), 42, 'ranked by its score alone');
 });
 
 test('scoring skips dismissed opportunities and writes nothing when nothing changed', () => {
@@ -194,16 +188,6 @@ test('pageChangedAt is when the current page version was first seen', () => {
   add('new', 2);
   assert.equal(pageChangedAt(s), iso(10).slice(0, 13) === pageChangedAt(s).slice(0, 13) ? pageChangedAt(s) : iso(10));
   assert.ok(Math.abs(Date.parse(pageChangedAt(s)) - Date.parse(iso(10))) < 5000);
-});
-
-test('visibility samples every prompt in turn; explicit IDs beyond the first ten work', () => {
-  const s = site();
-  const ids = [];
-  for (let i = 0; i < 12; i++) ids.push(Number(q.run('INSERT INTO visibility_prompts (site_id, prompt, created_at) VALUES (?, ?, ?)', s, `prompt ${i}`, iso()).lastInsertRowid));
-  for (const p of ids.slice(0, 10)) q.run(`INSERT INTO visibility_runs (site_id, prompt_id, provider, model, prompt, prompt_hash, params, samples, mentioned, cited, responses, created_at) VALUES (?, ?, 'openai', 'm', 'p', 'h', '{}', 1, 0, 0, '[]', ?)`, s, p, iso(1));
-  const next = promptsToSample(s).map((p) => p.id);
-  assert.deepEqual(next.slice(0, 2), ids.slice(10), 'never-sampled prompts go first');
-  assert.deepEqual(promptsToSample(s, [ids[11]]).map((p) => p.id), [ids[11]]);
 });
 
 test('striking-distance headroom uses the site\'s own top-3 CTR once it has enough data', () => {

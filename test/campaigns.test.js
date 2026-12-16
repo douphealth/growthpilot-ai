@@ -11,7 +11,6 @@ const camp = await import('../server/engine/campaigns.js');
 const actions = await import('../server/engine/actions.js');
 const llm = await import('../server/llm/index.js');
 const { clusterQueries } = await import('../server/engine/demand.js');
-const { citationGaps } = await import('../server/engine/discover.js');
 openDb(':memory:');
 await (await import('./legacy-limits.js')).legacyWorkspace(q);
 loadMasterKey();
@@ -100,22 +99,3 @@ test('search demand: near-identical wordings become one topic with summed demand
   assert.equal(out.find((c) => c.query === 'htmx vs react').members.length, 2, 'same words in another order join across pages');
 });
 
-test('AI citation gaps: pages AI cites when it does not cite the site become manual opportunities', () => {
-  const ctx = { site: q.get('SELECT * FROM sites WHERE id = ?', site), competitors: [{ domain: 'rival.test' }] };
-  assert.ok(citationGaps(ctx).unavailable, 'no samples, no source');
-  const run = (prompt, responses) => q.run(
-    `INSERT INTO visibility_runs (site_id, provider, model, prompt, prompt_hash, params, samples, mentioned, cited, responses, created_at) VALUES (?, 'p', 'm', ?, 'h', '{}', ?, 0, 0, ?, ?)`,
-    site, prompt, responses.length, JSON.stringify(responses), ts(),
-  );
-  run('best htmx tutorial', [
-    { cited: false, citations: ['https://blog.test/htmx-guide', 'https://rival.test/x', 'https://en.wikipedia.org/wiki/Htmx'] },
-    { cited: true, citations: ['https://a.test/docs', 'https://other.test/only-with-us'] },
-  ]);
-  run('htmx for beginners', [{ cited: false, citations: ['https://blog.test/htmx-guide'] }]);
-  const out = citationGaps(ctx);
-  const urls = out.map((o) => o.url);
-  assert.deepEqual(urls, ['https://blog.test/htmx-guide'], 'no own site, competitor, Wikipedia, or pages from answers that already cite the site');
-  assert.equal(out[0].details.prompts.length, 2);
-  assert.equal(out[0].kind, 'resource_page');
-  assert.equal(out[0].source, 'ai-citations');
-});

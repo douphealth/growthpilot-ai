@@ -7,7 +7,6 @@ const CATEGORIES = [
   ['analytics', 'Measurement', 'Search and traffic data used to measure outcomes and attribute conversions.', 'chart'],
   ['publishing', 'Publishing', 'Official APIs the engine can publish through. Each action follows your approval mode in Settings.', 'rocket'],
   ['discovery', 'Discovery', 'Sources searched for promotion opportunities. Most work without credentials; keys raise rate limits.', 'search'],
-  ['visibility', 'AI visibility', 'Additional assistants sampled when measuring whether AI answers mention or cite you.', 'eye'],
 ];
 
 /** A monogram tile per connector, so the list scans by shape before reading. */

@@ -8,7 +8,7 @@ import crypto from 'node:crypto';
 import { parseJson } from '../db.js';
 
 /** Bump a connector's number when what it is allowed to send changes. */
-export const POLICY_VERSION = { devto: 1, hashnode: 1, bluesky: 1, mastodon: 1, indexnow: 1 };
+export const POLICY_VERSION = { devto: 1, hashnode: 1, bluesky: 1, mastodon: 1 };
 
 /** Identifies the account behind an integration: a different account or credential is a different binding. */
 export function accountFingerprint(integ) {

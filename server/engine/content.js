@@ -26,7 +26,6 @@ export const SPECS = {
     format: 'post', label: 'Mastodon post', minChars: 80, maxChars: 440, maxLinks: 0, noUrlInBody: true, maxHashtags: 3, utm: { medium: 'social' },
     guidance: 'One post (max 440 characters) with 1-3 relevant CamelCase hashtags at the end. Do NOT include a URL — it is appended automatically.',
   },
-  'indexnow:indexing': { format: 'none', label: 'IndexNow ping', noGeneration: true, maxLinks: 1 },
   'reddit:community': {
     format: 'reddit_post', label: 'Reddit post', minChars: 300, maxChars: 4000, maxLinks: 1, maxHashtags: 0, disclosure: true, titleMax: 300, needsTitle: true, utm: null,
     guidance: 'A Reddit text post that is valuable even without clicking: share the problem, what you learned or built, and invite feedback. Plain, humble tone; first person as the creator; disclose that you made it. Include the link at most once, only if the subreddit rules allow it. Follow every listed rule.',

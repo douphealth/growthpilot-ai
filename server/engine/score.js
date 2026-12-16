@@ -21,39 +21,13 @@ export const CHANNEL_PRIORS = {
   hashnode: { ai: 0.45, credibility: 0.6, ease: 0.95 },
   bluesky: { ai: 0.2, credibility: 0.5, ease: 1 },
   mastodon: { ai: 0.15, credibility: 0.5, ease: 1 },
-  indexnow: { ai: 0.1, credibility: 1, ease: 1 },
   directory: { ai: 0.45, credibility: 0.6, ease: 0.6 },
   web: { ai: 0.5, credibility: 0.55, ease: 0.3 },
-};
-
-const CHANNEL_DOMAINS = {
-  reddit: ['reddit.com'], hackernews: ['news.ycombinator.com'], stackexchange: ['stackoverflow.com', 'stackexchange.com', 'superuser.com', 'serverfault.com'],
-  github: ['github.com'], devto: ['dev.to'], hashnode: ['hashnode.com', 'hashnode.dev'], bluesky: ['bsky.app'], mastodon: [],
 };
 
 const KIND_TRAFFIC = { discussion: 0.6, community: 0.7, launch: 0.9, link_submission: 0.7, listing: 0.55, publish: 0.6, social: 0.35, indexing: 0.25, resource_page: 0.5, newsletter: 0.6, directory: 0.4, editorial: 0.55, podcast: 0.5 };
 const INTENT_CONVERSION = { recommendation: 0.9, question: 0.65, launch: 0.6, listing: 0.6, community: 0.5, publish: 0.5, discussion: 0.45, social: 0.4, newsletter: 0.55, resource_page: 0.5, editorial: 0.45, podcast: 0.45, directory: 0.5, indexing: 0.3 };
 const COMMERCIAL_TYPES = new Set(['saas', 'tool', 'app', 'ecommerce', 'service']);
-
-/** Share of AI-assistant citations (from visibility runs) that land on each channel's domains. */
-export function measuredCitationShare(siteId) {
-  const rows = q.all('SELECT cited_domains FROM visibility_runs WHERE site_id = ? AND created_at > ?', siteId, new Date(Date.now() - 60 * 86400_000).toISOString());
-  const counts = {};
-  let total = 0;
-  for (const r of rows) {
-    for (const [d, n] of Object.entries(parseJson(r.cited_domains, {}))) {
-      counts[d] = (counts[d] || 0) + n;
-      total += n;
-    }
-  }
-  if (total < 10) return null;
-  const share = {};
-  for (const [ch, domains] of Object.entries(CHANNEL_DOMAINS)) {
-    const n = Object.entries(counts).filter(([d]) => domains.some((x) => d === x || d.endsWith(`.${x}`))).reduce((s, [, v]) => s + v, 0);
-    share[ch] = { share: n / total, n, total };
-  }
-  return share;
-}
 
 // Factors that count toward the score. Audience is already inside traffic; ease (cheap is not
 // valuable) and AI-citation priors (samples too small to rank on) are shown but not scored.
@@ -119,11 +93,6 @@ export function scoreOpportunity(o, ctx) {
   const credibility = signals.credibilityPrior ?? prior.credibility;
 
   let ai = signals.aiPrior ?? prior.ai;
-  const cite = ctx.citationShare?.[o.channel];
-  if (cite) {
-    ai = clamp01(0.5 * ai + 0.5 * Math.min(1, cite.share * 5));
-    evidence.ai_citation = `${cite.n}/${cite.total} measured AI citations point at ${o.channel}`;
-  }
 
   let conversion = INTENT_CONVERSION[signals.intent] ?? INTENT_CONVERSION[o.kind] ?? 0.4;
   if (COMMERCIAL_TYPES.has(a.site_type) && ['recommendation', 'listing', 'launch'].includes(signals.intent)) conversion = clamp01(conversion + 0.1);
@@ -160,7 +129,7 @@ export function loadScoringContext(siteId) {
   const settings = getSettings();
   const channelStats = Object.fromEntries(q.all('SELECT * FROM channel_stats WHERE site_id = ?', siteId).map((r) => [r.channel, r]));
   const autoChannels = Object.fromEntries(Object.entries(settings.approval).filter(([, m]) => m === 'auto'));
-  return { analysis: analysis?.data || {}, settings, channelStats, autoChannels, citationShare: measuredCitationShare(siteId), valueModel: loadValueModel(siteId) };
+  return { analysis: analysis?.data || {}, settings, channelStats, autoChannels, valueModel: loadValueModel(siteId) };
 }
 
 /** Heuristic score plus expected value per hour, blended into the priority used for ranking. */
