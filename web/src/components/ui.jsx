@@ -416,8 +416,10 @@ export function useTheme() {
 export const CHANNEL_LABEL = {
   hackernews: 'Hacker News', reddit: 'Reddit', github: 'GitHub', stackexchange: 'Stack Exchange', devto: 'DEV', hashnode: 'Hashnode',
   bluesky: 'Bluesky', mastodon: 'Mastodon', indexnow: 'IndexNow', directory: 'Directories', web: 'Web outreach', manual: 'Manual',
+  pinterest: 'Pinterest', shorts: 'Short video', facebook: 'Facebook groups', quora: 'Quora',
 };
 export const KIND_LABEL = {
   discussion: 'Discussion reply', community: 'Community post', launch: 'Launch', link_submission: 'Link submission', listing: 'Listing',
   publish: 'Article', social: 'Social post', indexing: 'Indexing ping', resource_page: 'Resource page', newsletter: 'Newsletter', directory: 'Directory', editorial: 'Editorial', podcast: 'Podcast',
+  pin: 'Pin', short: 'Short video script', group_post: 'Group post', answer: 'Answer',
 };
