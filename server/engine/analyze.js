@@ -76,7 +76,6 @@ export function heuristicAnalysis(ex, site) {
     communities: [],
     stackexchange_sites: technical ? ['stackoverflow'] : [],
     promotion_angles: [],
-    visibility_prompts: keywords.slice(0, 5).map((k) => `What are the most useful resources or tools for ${k}?`),
     claims_to_avoid: [],
   };
 }
@@ -158,9 +157,6 @@ export async function analyzeSite(siteId, { signal } = {}) {
       q.run('INSERT INTO analyses (site_id, method, data, page, created_at) VALUES (?, ?, ?, ?, ?)', siteId, method, data, pageSnapshot, ts);
       for (const c of competitors) {
         q.run('INSERT INTO competitors (site_id, domain, name, source, created_at) VALUES (?, ?, ?, ?, ?) ON CONFLICT(site_id, domain) DO NOTHING', siteId, c.domain, c.name, 'analysis', ts);
-      }
-      for (const p of (data.visibility_prompts || []).slice(0, 8)) {
-        q.run('INSERT INTO visibility_prompts (site_id, prompt, created_at) VALUES (?, ?, ?) ON CONFLICT(site_id, prompt) DO NOTHING', siteId, p, ts);
       }
       const brand = parseJson(site.brand_terms, []);
       if (!brand.length) q.run('UPDATE sites SET brand_terms = ? WHERE id = ?', [data.name, site.domain].filter(Boolean), siteId);

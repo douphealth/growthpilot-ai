@@ -38,7 +38,6 @@ export const DEFAULT_SETTINGS = {
     hashnode: { per_hour: 1, per_day: 1 },
     bluesky: { per_hour: 1, per_day: 1 },
     mastodon: { per_hour: 1, per_day: 1 },
-    indexnow: { per_hour: 10, per_day: 10 },
   },
   // auto = execute without review; approval = queue for a human; manual = never executed by the system.
   approval: {
@@ -46,8 +45,6 @@ export const DEFAULT_SETTINGS = {
     hashnode: 'approval',
     bluesky: 'approval',
     mastodon: 'approval',
-    // Nothing is sent unattended by default. index-engine owns IndexNow for the portfolio.
-    indexnow: 'approval',
   },
   autopilot: {
     base_interval_hours: 72,
@@ -59,21 +56,12 @@ export const DEFAULT_SETTINGS = {
     // it could not add anything).
     max_pending_approvals: 3,
     max_pending_manual: 5,
+    // Share of cycles that try one low-confidence channel below the value bar, labelled as a
+    // test, so channels are measured instead of judged on assumptions forever. 0 = never.
+    explore_share: 0.1,
     pause_after_empty_cycles: 4,
     pause_after_consecutive_failures: 5,
     reanalyze_after_days: 14,
-    // 0 = off. AI-visibility sampling belongs to aeo-optimization; here it is opt-in.
-    visibility_every_days: 0,
-  },
-  // Coordination with sibling engines that publish portfolio-coord/1 files (see README).
-  siblings: {
-    enabled: true,
-    // Serve /coord/<domain>.json (portfolio-coord/1) so sibling engines can see IndexNow sends.
-    publish: false,
-    owner: 'douphealth',
-    branch: 'main',
-    repos: ['index-engine', 'aeo-optimization', 'backlink-command-center', 'amazon-optimization'],
-    indexnow_owner: 'amazon-optimization',
   },
   // Holdout test: a share of the site's pages (never the home page) is kept out of Autopilot
   // so promotion's effect on their Search Console clicks can be measured against them.
@@ -92,10 +80,6 @@ export const DEFAULT_SETTINGS = {
     risk_penalty: 0.4,
     block_risk: 0.85,
     min_relevance: 0.08,
-  },
-  visibility: {
-    samples: 2,
-    providers: ['anthropic', 'openai', 'perplexity'],
   },
   same_target_cooldown_days: 30,
 };
@@ -147,13 +131,11 @@ export function updateSettings(patch) {
   const ap = next.autopilot || {};
   if (!within(ap.base_interval_hours, 6, 720)) throw new Error('autopilot.base_interval_hours must be between 6 and 720');
   for (const k of ['max_actions_per_cycle', 'max_manual_tasks_per_cycle']) if (!(Number.isInteger(ap[k]) && within(ap[k], 0, 10))) throw new Error(`autopilot.${k} must be a whole number from 0 to 10`);
+  if (!within(ap.explore_share, 0, 0.3)) throw new Error('autopilot.explore_share must be between 0 and 0.3');
   for (const k of ['max_pending_approvals', 'max_pending_manual']) if (!(Number.isInteger(ap[k]) && within(ap[k], 0, 50))) throw new Error(`autopilot.${k} must be a whole number from 0 to 50`);
-  if (!within(ap.visibility_every_days, 0, 365)) throw new Error('autopilot.visibility_every_days must be between 0 (off) and 365');
-  if (!within(next.visibility?.samples, 1, 20)) throw new Error('visibility.samples must be between 1 and 20');
   const ex = next.experiments || {};
   if (!(ex.holdout_share >= 0 && ex.holdout_share <= 0.5)) throw new Error('experiments.holdout_share must be between 0 and 0.5');
   if (!(Number.isInteger(ex.window_days) && ex.window_days >= 14 && ex.window_days <= 90)) throw new Error('experiments.window_days must be a whole number from 14 to 90');
-  if (typeof next.siblings?.publish !== 'boolean') throw new Error('siblings.publish must be true or false');
   for (const [k, v] of Object.entries(next.rate_limits || {})) {
     if (!(within(v.per_hour, 0, 60) && within(v.per_day, 0, 500))) throw new Error(`rate_limits.${k} needs per_hour from 0 to 60 and per_day from 0 to 500`);
   }
@@ -161,11 +143,6 @@ export function updateSettings(patch) {
     if (!(v >= 0 && v <= 1)) throw new Error(`scoring.weights.${k} must be between 0 and 1`);
   }
   if (!['anthropic', 'openai_compatible'].includes(next.llm?.provider ?? 'anthropic')) throw new Error('llm.provider must be anthropic or openai_compatible');
-  const sib = next.siblings || {};
-  const ghName = /^[A-Za-z0-9_.-]{1,100}$/;
-  if (!ghName.test(sib.owner || '') || !ghName.test(sib.branch || '') || !Array.isArray(sib.repos) || !sib.repos.every((r) => ghName.test(r)) || !(sib.indexnow_owner === '' || ghName.test(sib.indexnow_owner || ''))) {
-    throw new Error('siblings needs a GitHub owner, branch and repository names (letters, digits, "-", "_", ".")');
-  }
   if (!['low', 'medium', 'high', 'xhigh', 'max'].includes(next.llm.effort)) throw new Error('llm.effort is invalid');
   const ts = now();
   for (const key of Object.keys(patch)) {
@@ -177,14 +154,13 @@ export function updateSettings(patch) {
 }
 
 /**
- * Changes that loosen a safety limit: sending unattended, switching off sibling coordination,
+ * Changes that loosen a safety limit: sending unattended,
  * raising a budget, rate or pace. The API asks for the admin password again before saving them.
  */
 export function riskyChanges(patch, current = getSettings()) {
   const next = merge(current, patch);
   const out = [];
   for (const [k, v] of Object.entries(next.approval || {})) if (v === 'auto' && current.approval?.[k] !== 'auto') out.push(`${k} set to publish without approval`);
-  if (current.siblings?.enabled && next.siblings?.enabled === false) out.push('sibling coordination switched off');
   if (next.budgets.llm_daily_usd > current.budgets.llm_daily_usd) out.push('AI budget raised');
   if (next.budgets.max_actions_per_day > current.budgets.max_actions_per_day) out.push('daily action limit raised');
   const a = current.pacing || {};

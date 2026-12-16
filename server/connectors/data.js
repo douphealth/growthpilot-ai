@@ -33,68 +33,6 @@ export const openaiCompatible = {
   },
 };
 
-export const openai = {
-  id: 'openai',
-  name: 'OpenAI',
-  category: 'visibility',
-  description: 'AI-visibility checks against OpenAI models with web search (Responses API, url citations).',
-  docsUrl: 'https://platform.openai.com/docs/api-reference/responses',
-  fields: [
-    { key: 'apiKey', label: 'API key', type: 'password', secret: true, required: true },
-    { key: 'model', label: 'Model', type: 'text', default: 'gpt-5-mini' },
-  ],
-  async test(cfg) {
-    const m = (await http(`https://api.openai.com/v1/models/${encodeURIComponent(cfg.model)}`, { headers: { authorization: `Bearer ${cfg.apiKey}` } })).json();
-    return `Key valid; model ${m.id} available`;
-  },
-  async ask(cfg, prompt, signal) {
-    const res = (await http('https://api.openai.com/v1/responses', {
-      method: 'POST', headers: { authorization: `Bearer ${cfg.apiKey}` }, json: { model: cfg.model, input: prompt, tools: [{ type: 'web_search' }], max_output_tokens: 4000 }, signal, timeoutMs: 120000, retries: 2,
-    })).json();
-    let text = '';
-    const citations = new Set();
-    for (const item of res.output || []) {
-      if (item.type !== 'message') continue;
-      for (const c of item.content || []) {
-        if (c.type === 'output_text') {
-          text += c.text;
-          for (const a of c.annotations || []) if (a.type === 'url_citation' && a.url) citations.add(a.url);
-        }
-      }
-    }
-    return { text, citations: [...citations], retrieved: [], model: res.model || cfg.model, usage: { input: res.usage?.input_tokens || 0, output: res.usage?.output_tokens || 0 } };
-  },
-};
-
-export const perplexity = {
-  id: 'perplexity',
-  name: 'Perplexity',
-  category: 'visibility',
-  description: 'AI-visibility checks against Perplexity Sonar, which returns its cited sources.',
-  docsUrl: 'https://docs.perplexity.ai',
-  fields: [
-    { key: 'apiKey', label: 'API key', type: 'password', secret: true, required: true },
-    { key: 'model', label: 'Model', type: 'text', default: 'sonar' },
-  ],
-  async test(cfg) {
-    const r = await this.ask(cfg, 'Reply with the single word: ok');
-    return `Key valid; ${r.model} responded`;
-  },
-  async ask(cfg, prompt, signal) {
-    const res = (await http('https://api.perplexity.ai/chat/completions', {
-      method: 'POST', headers: { authorization: `Bearer ${cfg.apiKey}` }, json: { model: cfg.model, messages: [{ role: 'user', content: prompt }], max_tokens: 4000 }, signal, timeoutMs: 120000, retries: 2,
-    })).json();
-    const citations = new Set([...(res.citations || []), ...(res.search_results || []).map((r) => r.url)].filter(Boolean));
-    return {
-      text: res.choices?.[0]?.message?.content || '',
-      citations: [...citations],
-      retrieved: [],
-      model: res.model || cfg.model,
-      usage: { input: res.usage?.prompt_tokens || 0, output: res.usage?.completion_tokens || 0 },
-    };
-  },
-};
-
 export const brave = {
   id: 'brave',
   name: 'Brave Search API',
@@ -109,7 +47,7 @@ export const brave = {
     return (res.web?.results || []).map((r) => ({ url: r.url, title: r.title, description: r.description, age: r.age || r.page_age || null }));
   },
   async test(cfg) {
-    const r = await this.search(cfg, 'indexnow protocol', { count: 1 });
+    const r = await this.search(cfg, 'web search', { count: 1 });
     return `Search OK (${r.length} result)`;
   },
 };

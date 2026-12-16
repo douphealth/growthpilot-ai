@@ -81,7 +81,7 @@ after(() => {
 });
 
 test('defaults: nothing is sent unattended, and volume is a few touches a week', () => {
-  assert.equal(DEFAULT_SETTINGS.approval.indexnow, 'approval', 'IndexNow is no longer the one unattended write');
+  assert.ok(!('indexnow' in DEFAULT_SETTINGS.approval), 'GrowthPilot no longer sends IndexNow (index-engine does)');
   for (const [k, v] of Object.entries(DEFAULT_SETTINGS.approval)) assert.notEqual(v, 'auto', `${k} must not publish unattended by default`);
   assert.deepEqual(DEFAULT_SETTINGS.pacing, { per_site_per_week: 2, min_hours_between: 48, portfolio_per_day: 3 });
   assert.equal(DEFAULT_SETTINGS.budgets.max_actions_per_day, 3);
@@ -92,7 +92,7 @@ test('defaults: nothing is sent unattended, and volume is a few touches a week',
   assert.equal(ap.max_actions_per_cycle, 1);
   assert.equal(ap.max_pending_approvals, 3);
   assert.equal(ap.max_pending_manual, 5);
-  assert.equal(ap.visibility_every_days, 0, 'AI-visibility sampling is off unless switched on');
+  assert.ok(!('visibility_every_days' in ap), 'AI-visibility sampling belongs to aeo-optimization');
 });
 
 test('settings have bounds: negative, unbounded or nonsensical limits are refused', () => {
@@ -116,7 +116,7 @@ test('risky settings changes need the admin password again; tightening a limit d
   const ok = await call('PUT', '/settings', { approval: { mastodon: 'auto' }, confirm_password: 'correct horse battery' });
   assert.equal(ok.status, 200);
   assert.equal(getSettings().approval.mastodon, 'auto');
-  for (const loosen of [{ pacing: { per_site_per_week: 4 } }, { budgets: { llm_daily_usd: 50 } }, { siblings: { enabled: false } }]) {
+  for (const loosen of [{ pacing: { per_site_per_week: 4 } }, { budgets: { llm_daily_usd: 50 } }]) {
     assert.equal((await call('PUT', '/settings', loosen)).status, 403, JSON.stringify(loosen));
   }
   assert.equal((await call('PUT', '/settings', { pacing: { per_site_per_week: 1 } })).status, 200, 'tightening needs no password');
@@ -183,8 +183,6 @@ test('pacing governor: at least 48 hours between touches, and a portfolio-wide d
   const f = actions.paceDelay(fresh);
   assert.ok(f.ms > 0, 'a site with no touches still waits for the workspace cap');
   assert.match(f.reason, /workspace/);
-  // IndexNow is a notification to a search engine, not a public touch.
-  assert.equal(actions.paceDelay(fresh, 0, 'indexnow').ms, 0);
 });
 
 test('Autopilot does not run discovery (or spend) when the site has no room this week', async () => {

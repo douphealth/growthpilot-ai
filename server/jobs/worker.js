@@ -10,18 +10,19 @@ import { generateContent } from '../engine/content.js';
 import { executeAction, verifyAction, reconcileActions, reconcileUnknown, canReconcile, getAction, DeferError, HaltedError } from '../engine/actions.js';
 import { runBackup, backupStatus } from '../engine/offsite.js';
 import { meta } from '../db.js';
-import { syncGsc, syncGa4, scanMentions, recheckBacklinks } from '../engine/monitor.js';
-import { runVisibility } from '../engine/visibility.js';
+import { syncGsc, syncGa4, recheckBacklinks } from '../engine/monitor.js';
 import { optimizeSite } from '../engine/optimize.js';
+import { syncSitemap } from '../engine/pages.js';
 import { runCycle, scheduleMonitors } from '../engine/autopilot.js';
 import { BudgetExceededError } from '../llm/index.js';
 
 const log = logger('worker');
 
-export const MONITOR_STEPS = { mentions: scanMentions, backlinks: recheckBacklinks, gsc: syncGsc, ga4: syncGa4 };
+export const MONITOR_STEPS = { backlinks: recheckBacklinks, gsc: syncGsc, ga4: syncGa4 };
 
 export const HANDLERS = {
   analyze_site: ({ siteId }, ctx) => analyzeSite(siteId, ctx),
+  sync_pages: ({ siteId }, ctx) => syncSitemap(siteId, ctx),
   discover: async ({ siteId, only }, ctx) => {
     const r = await discover(siteId, { ...ctx, only });
     scoreSite(siteId);
@@ -58,7 +59,6 @@ export const HANDLERS = {
     return r;
   },
   sync_analytics: async ({ siteId }, { signal } = {}) => ({ gsc: await syncGsc(siteId, { signal }), ga4: await syncGa4(siteId, { signal }), optimize: optimizeSite(siteId) }),
-  visibility_run: ({ siteId, promptIds }, ctx) => runVisibility(siteId, { ...ctx, promptIds }),
   optimize: ({ siteId }) => optimizeSite(siteId),
   autopilot_cycle: ({ siteId }, ctx) => runCycle(siteId, ctx),
   backup: () => runBackup(),
@@ -81,7 +81,6 @@ export const JOB_DEADLINE_MS = {
   execute_action: 3 * 60_000,
   verify_action: 2 * 60_000,
   analyze_site: 5 * 60_000,
-  visibility_run: 12 * 60_000,
 };
 
 class DeadlineError extends Error {
@@ -148,6 +147,7 @@ function tick() {
 }
 
 let lastMaintenance = 0;
+let lastRecovery = 0;
 function schedule() {
   // Heartbeat: readiness reports the scheduler as stalled when this stops advancing.
   meta.set('scheduler_heartbeat', now());
@@ -171,10 +171,15 @@ function schedule() {
   } catch (err) {
     log.warn(`Backup scheduling skipped: ${err.message}`);
   }
-  if (Date.now() - lastMaintenance > 3600_000) {
-    lastMaintenance = Date.now();
+  // Stale jobs are re-queued soon after their lease runs out (not once an hour); old jobs are
+  // pruned hourly.
+  if (Date.now() - lastRecovery > 5 * 60_000) {
+    lastRecovery = Date.now();
     const n = recoverStale();
     if (n) log.warn(`Recovered ${n} stale jobs`);
+  }
+  if (Date.now() - lastMaintenance > 3600_000) {
+    lastMaintenance = Date.now();
     pruneJobs();
   }
 }
@@ -226,8 +231,13 @@ export async function runSlice({ budgetMs = 10 * 60_000, hardLimitMs = 14 * 60_0
   }
 }
 
-/** When the next job or Autopilot cycle is due (ms), capped so schedules are re-checked regularly. */
-export function nextWakeAt(maxWaitMs = 5 * 60_000) {
+/**
+ * When the next job or Autopilot cycle is due (ms), capped so schedules (backups, reconciling
+ * unclear posts) are re-checked regularly. New work wakes the worker straight away, so an idle
+ * workspace only needs a check every 30 minutes (48 wake-ups a day instead of 288).
+ */
+export const IDLE_WAKE_MS = 30 * 60_000;
+export function nextWakeAt(maxWaitMs = IDLE_WAKE_MS) {
   // While the emergency stop is on nothing may run, so overdue jobs must not pull the
   // alarm forward (that re-fired every second). Releasing the stop wakes the worker.
   if (isKilled()) return Date.now() + maxWaitMs;

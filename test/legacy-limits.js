@@ -13,9 +13,8 @@ export const LEGACY_LIMITS = {
     hashnode: { per_hour: 1, per_day: 3 },
     bluesky: { per_hour: 2, per_day: 8 },
     mastodon: { per_hour: 2, per_day: 8 },
-    indexnow: { per_hour: 10, per_day: 50 },
   },
-  autopilot: { base_interval_hours: 24, max_actions_per_cycle: 3, max_manual_tasks_per_cycle: 5, max_pending_approvals: 10, max_pending_manual: 15 },
+  autopilot: { base_interval_hours: 24, max_actions_per_cycle: 3, max_manual_tasks_per_cycle: 5, max_pending_approvals: 10, max_pending_manual: 15, explore_share: 0 },
 };
 
 /** Applies the legacy limits through the real settings code (validation included). */

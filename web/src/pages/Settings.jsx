@@ -22,7 +22,6 @@ const AUTOPILOT_FIELDS = [
   ['pause_after_empty_cycles', 'Pause after N cycles with nothing to do'],
   ['pause_after_consecutive_failures', 'Pause after N consecutive failures'],
   ['reanalyze_after_days', 'Re-analyze the page every N days'],
-  ['visibility_every_days', 'Measure AI visibility every N days (0 = off)', 'Off by default: a few samples per question are noise. aeo-optimization owns visibility work.'],
   ['max_pending_approvals', 'Waiting approvals per site', 'Autopilot stops preparing work for a site at this many.'],
   ['max_pending_manual', 'Waiting manual tasks per site'],
 ];
@@ -168,28 +167,10 @@ export default function Settings() {
         </div>
       </Card>
 
-      <Card title="Measurement and coordination">
+      <Card title="Measurement">
         <div className="grid gap-4 sm:grid-cols-3">
           <NumberField label="Holdout share" step={0.05} max={0.5} value={s.experiments.holdout_share} onChange={(v) => set('experiments.holdout_share', v)} help="Share of pages Autopilot leaves alone so promotion's effect on search clicks can be measured. 0 turns the test off. Needs Search Console." />
           <NumberField label="Test window (days)" min={14} max={90} value={s.experiments.window_days} onChange={(v) => set('experiments.window_days', v)} help="Clicks compared over this many days before and after promotion." />
-          <Field label="Publish IndexNow claims" help="Serves /coord/<domain>.json in the shared portfolio-coord/1 format so sibling engines can skip URLs GrowthPilot already sent. Public: lists the URLs and days only.">
-            <label className="flex items-center gap-2 pt-2 text-sm"><input type="checkbox" className="size-4 accent-accent" checked={!!s.siblings.publish} onChange={(e) => set('siblings.publish', e.target.checked)} />Publish</label>
-          </Field>
-        </div>
-      </Card>
-
-      <Card title="AI visibility measurement">
-        <div className="grid gap-4 sm:grid-cols-2">
-          <NumberField label="Samples per prompt and provider" min={1} max={5} value={s.visibility.samples} onChange={(v) => set('visibility.samples', v)} help="AI answers vary; more samples give steadier rates at higher cost." />
-          <Field label="Providers" help="Only providers with credentials are used.">
-            <div className="flex flex-wrap gap-4 pt-2 text-sm">
-              {['anthropic', 'openai', 'perplexity'].map((p) => (
-                <label key={p} className="flex items-center gap-1.5 capitalize">
-                  <input type="checkbox" className="size-4 accent-accent" checked={s.visibility.providers.includes(p)} onChange={(e) => set('visibility.providers', e.target.checked ? [...s.visibility.providers, p] : s.visibility.providers.filter((x) => x !== p))} />{p}
-                </label>
-              ))}
-            </div>
-          </Field>
         </div>
       </Card>
 

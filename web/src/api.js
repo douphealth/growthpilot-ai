@@ -1,11 +1,11 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 
-export async function api(path, { method = 'GET', body, signal } = {}) {
+export async function api(path, { method = 'GET', body, text, signal } = {}) {
   const res = await fetch(`/api${path}`, {
     method,
     signal,
-    headers: { 'content-type': 'application/json', 'x-gp-csrf': '1' },
-    body: body !== undefined ? JSON.stringify(body) : undefined,
+    headers: { 'content-type': text !== undefined ? 'text/csv' : 'application/json', 'x-gp-csrf': '1' },
+    body: text !== undefined ? text : body !== undefined ? JSON.stringify(body) : undefined,
     credentials: 'same-origin',
   });
   if (res.status === 401 && !path.startsWith('/auth')) window.dispatchEvent(new Event('gp:unauthorized'));

@@ -3,6 +3,8 @@ import { q, now, parseJson } from '../db.js';
 import { config } from '../config.js';
 import { getSettings, updateSettings, isKilled, riskyChanges } from '../settings.js';
 import { channelFit, setChannelFit, ALL_CHANNELS, defaultFit } from '../engine/fit.js';
+import { allChannelSettings, saveChannelSettings, NATIVE_CHANNELS } from '../engine/channels.js';
+import { pinsCsv } from '../engine/pins.js';
 import { randomToken } from '../lib/crypto.js';
 import { bus, logger, emit } from '../lib/log.js';
 import { enqueue, queueStats, retryJob, cancelJob } from '../jobs/queue.js';
@@ -13,9 +15,7 @@ import { recheckContent, specFor, createManualContent } from '../engine/content.
 import { draftableWithoutAi } from '../engine/drafts.js';
 import { createAction, approveAction, rejectAction, completeManual, getAction, paceRoom, paceDelay } from '../engine/actions.js';
 import { setAutopilot } from '../engine/autopilot.js';
-import { visibilitySummary, aeoGaps } from '../engine/visibility.js';
 import { spentTodayUsd, llmAvailable } from '../llm/index.js';
-import { siblingReport } from '../engine/siblings.js';
 import { strikingDistance, siteTopCtr } from '../engine/demand.js';
 import { scoreSite } from '../engine/score.js';
 import { loadValueModel, ga4Status } from '../engine/value.js';
@@ -23,6 +23,7 @@ import { operationalStatus } from '../engine/health.js';
 import { exportSnapshot } from '../engine/backup.js';
 import { backupStatus } from '../engine/offsite.js';
 import { liftReport } from '../engine/experiment.js';
+import { importPagesCsv, pagesSummary, listPages, STATES as PAGE_STATES } from '../engine/pages.js';
 import { campaignOut, saveCampaign } from '../engine/campaigns.js';
 import { adminExists, setupAdmin, setupTokenRequired, login, logout, isAuthenticated, requireAuth, changePassword, confirmPassword } from './auth.js';
 
@@ -195,7 +196,6 @@ export function apiRouter() {
     };
   }));
 
-  r.get('/sites/:id/siblings', h(async (req) => siblingReport(mustSite(id(req)).domain)));
   r.get('/sites/:id/search-demand', h((req) => {
     const site = mustSite(id(req));
     const synced = q.get('SELECT COUNT(*) AS n, MAX(synced_at) AS at, MAX(end_date) AS end_date FROM search_queries WHERE site_id = ?', site.id);
@@ -218,6 +218,24 @@ export function apiRouter() {
       pace: { room: paceRoom(site.id), per_week: pace.per_site_per_week, next_send_at: pd.ms ? new Date(Date.now() + pd.ms).toISOString() : null, reason: pd.reason || null },
     };
   }));
+
+  // Native channels (Pinterest boards, short video, Facebook groups, Quora): GrowthPilot prepares
+  // the work, you post it. Sizes are your own numbers; 0 means no audience yet.
+  r.get('/sites/:id/native', h((req) => allChannelSettings(mustSite(id(req)).id)));
+  r.put('/sites/:id/native/:channel', h((req) => {
+    const site = mustSite(id(req));
+    if (!NATIVE_CHANNELS.includes(req.params.channel)) throw bad('Unknown channel');
+    return saveChannelSettings(site.id, req.params.channel, req.body || {});
+  }));
+  // Pins waiting to be posted, in Pinterest's bulk-upload CSV layout (also read by Publer and Metricool).
+  r.get('/sites/:id/pins.csv', (req, res, next) => {
+    try {
+      const site = mustSite(id(req));
+      res.set('Content-Type', 'text/csv; charset=utf-8');
+      res.set('Content-Disposition', `attachment; filename="pins-${site.domain}.csv"`);
+      res.send(pinsCsv(site.id));
+    } catch (e) { next(e); }
+  });
 
   r.patch('/sites/:id', h((req) => {
     const site = mustSite(id(req));
@@ -257,13 +275,37 @@ export function apiRouter() {
   });
   r.post('/sites/:id/analyze', siteJob('analyze_site', { key: 'analyze' }));
   r.post('/sites/:id/discover', siteJob('discover'));
+  r.post('/sites/:id/pages/sync', siteJob('sync_pages', { key: 'pages', maxAttempts: 2 }));
+
+  // ---------- page inventory
+  r.get('/sites/:id/pages', h((req) => {
+    const site = mustSite(id(req));
+    const state = PAGE_STATES.includes(req.query.state) ? req.query.state : undefined;
+    const limit = Math.min(500, Math.max(1, Number(req.query.limit) || 100));
+    const offset = Math.max(0, Number(req.query.offset) || 0);
+    return { summary: pagesSummary(site.id), pages: listPages(site.id, { state, limit, offset }) };
+  }));
+  // A CSV report from index-engine (out/urls.csv) or amazon-optimization (reports/<date>/pages.csv),
+  // sent as text/csv. Rows are matched to sites by domain; ?site=<id> limits it to one site.
+  r.post('/pages/import', express.text({ type: ['text/csv', 'text/plain'], limit: '30mb' }), h((req) => {
+    if (typeof req.body !== 'string' || !req.body.trim()) throw bad('Send the CSV file as text/csv');
+    return importPagesCsv(req.body, { siteId: req.query.site ? mustSite(Number(req.query.site)).id : null });
+  }));
+  r.put('/sites/:id/epc', h((req) => {
+    const site = mustSite(id(req));
+    const epc = req.body?.epc === null || req.body?.epc === '' ? null : Number(req.body?.epc);
+    if (epc !== null && !(Number.isFinite(epc) && epc >= 0 && epc <= 100)) throw bad('Earnings per click must be a number from 0 to 100, or empty');
+    const currency = String(req.body?.currency || 'USD').toUpperCase();
+    if (!/^[A-Z]{3}$/.test(currency)) throw bad('Currency must be a three-letter code such as USD or EUR');
+    q.run('UPDATE sites SET epc = ?, epc_currency = ?, updated_at = ? WHERE id = ?', epc, epc === null ? null : currency, now(), site.id);
+    return pagesSummary(site.id);
+  }));
   r.post('/sites/:id/cycle', h((req) => {
     const site = mustSite(id(req));
     if (!site.autopilot) throw bad('Enable autopilot first (or use Discover / Generate manually)');
     return enqueue('autopilot_cycle', { siteId: site.id }, { dedupeKey: `cycle:${site.id}`, siteId: site.id, priority: 10, maxAttempts: 3 });
   }));
   r.post('/sites/:id/monitor', siteJob('monitor_site', { key: 'monitor' }));
-  r.post('/sites/:id/visibility', siteJob('visibility_run', { key: 'visibility', maxAttempts: 2 }));
   r.post('/sites/:id/optimize', siteJob('optimize'));
 
   // ---------- competitors
@@ -515,34 +557,6 @@ export function apiRouter() {
   }));
   r.get('/sites/:id/backlinks', h((req) => q.all('SELECT * FROM backlinks WHERE site_id = ? ORDER BY last_checked DESC', mustSite(id(req)).id)));
   r.get('/sites/:id/mentions', h((req) => q.all('SELECT * FROM mentions WHERE site_id = ? ORDER BY COALESCE(published_at, found_at) DESC LIMIT 300', mustSite(id(req)).id).map((m) => ({ ...m, engagement: parseJson(m.engagement, {}) }))));
-
-  // ---------- AI visibility
-  r.get('/sites/:id/visibility', h((req) => {
-    const site = mustSite(id(req));
-    return { prompts: q.all('SELECT * FROM visibility_prompts WHERE site_id = ? ORDER BY id', site.id), ...visibilitySummary(site.id) };
-  }));
-  r.get('/sites/:id/aeo-gaps', (req, res, next) => {
-    try {
-      const site = mustSite(id(req));
-      res.setHeader('content-disposition', `attachment; filename="aeo-gaps-${site.domain}.json"`);
-      res.json(aeoGaps(site.id));
-    } catch (err) {
-      next(err);
-    }
-  });
-  r.post('/sites/:id/visibility/prompts', h((req) => {
-    const site = mustSite(id(req));
-    const p = String(req.body?.prompt || '').trim();
-    if (p.length < 8 || p.length > 500) throw bad('Prompt must be 8–500 characters');
-    q.run('INSERT INTO visibility_prompts (site_id, prompt, created_at) VALUES (?, ?, ?) ON CONFLICT(site_id, prompt) DO UPDATE SET active = 1', site.id, p, now());
-  }));
-  r.patch('/visibility/prompts/:id', h((req) => q.run('UPDATE visibility_prompts SET active = ? WHERE id = ?', req.body?.active ? 1 : 0, id(req)) && undefined));
-  r.delete('/visibility/prompts/:id', h((req) => q.run('DELETE FROM visibility_prompts WHERE id = ?', id(req)) && undefined));
-  r.get('/visibility/runs/:id', h((req) => {
-    const run = q.get('SELECT * FROM visibility_runs WHERE id = ?', id(req));
-    if (!run) throw bad('Run not found', 404);
-    return { ...run, params: parseJson(run.params, {}), responses: parseJson(run.responses, []), competitor_hits: parseJson(run.competitor_hits, {}), cited_domains: parseJson(run.cited_domains, {}) };
-  }));
 
   // ---------- integrations
   r.get('/integrations', h(() => ({

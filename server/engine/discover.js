@@ -1,16 +1,19 @@
 import { q, now, parseJson, tx } from '../db.js';
 import { config } from '../config.js';
 import { http, getJson } from '../lib/http.js';
-import { domainOf, truncate, daysSince } from '../lib/text.js';
-import { sha256 } from '../lib/crypto.js';
+import { domainOf, truncate, daysSince, plainText } from '../lib/text.js';
 import { loadIntegration } from '../integrations.js';
 import { CONNECTORS } from '../connectors/index.js';
 import { PLATFORMS } from './catalog.js';
 import { latestAnalysis } from './analyze.js';
 import { logger } from '../lib/log.js';
-import { indexnowOwner } from './siblings.js';
 import { channelFit } from './fit.js';
-import { searchDemand } from './demand.js';
+import { searchDemand, strikingDistance } from './demand.js';
+import { getChannelSettings } from './channels.js';
+import { tokenize } from '../lib/text.js';
+import crypto from 'node:crypto';
+import { vetWebPage } from './vet.js';
+import { loadPageIndex, pickTargetPage, pageInfo } from './pages.js';
 import { cachedJson, cachedText, dayStart, pruneCache, recentlyRefused, markRefused } from '../lib/cache.js';
 
 const RECOMMEND_RE = /\b(recommend|recommendation|alternative|alternatives|looking for|best (tool|way|app|resource)|any (good|tools?)|suggest|which (tool|app|service)|what do you use|how do (i|you))\b/i;
@@ -19,6 +22,50 @@ const SELF_PROMO_LIMIT_RE = /(self[- ]?promo|promotion|advertis)[^.]{0,80}(only|
 const BIG_PLATFORMS = /(^|\.)(youtube|facebook|twitter|x|instagram|tiktok|linkedin|pinterest|amazon|wikipedia|reddit|quora|google|apple|microsoft)\.[a-z.]+$/i;
 
 const bucket = (days) => Math.floor(Date.now() / (days * 86400_000));
+
+/**
+ * Own channels share one specific page at a time: the best earner (then the most-clicked)
+ * this channel has not been offered yet. Without an inventory it is the home page, once per
+ * `days`.
+ */
+function ownPage(ctx, prefix, days) {
+  const taken = new Set(q.all('SELECT dedupe_key FROM opportunities WHERE site_id = ? AND dedupe_key LIKE ?', ctx.site.id, `${prefix}:%`).map((r) => r.dedupe_key));
+  const ranked = [...(ctx.pageIndex?.pages || [])].sort((x, y) => (y.value || 0) - (x.value || 0) || (y.gsc_clicks || 0) - (x.gsc_clicks || 0) || (y.amazon_clicks || 0) - (x.amazon_clicks || 0));
+  for (const p of ranked) {
+    const key = `${prefix}:${p.url_key}:${bucket(days)}`;
+    if (!taken.has(key) && !taken.has(`${prefix}:${p.url_key}`)) return { url: p.url, title: p.title, key, page: p };
+  }
+  if (ranked.length) return null; // every page has had its turn in this window
+  return { url: ctx.site.url, title: ctx.page.title, key: `${prefix}:home:${bucket(days)}`, page: null };
+}
+
+/**
+ * Points each opportunity at the page it should promote and records what is known about that
+ * page. Returns false for an opportunity whose page must not be promoted (noindex, redirect,
+ * error, canonical elsewhere).
+ */
+export function annotateTarget(o, ctx) {
+  const details = typeof o.details === 'string' ? parseJson(o.details, {}) : { ...(o.details || {}) };
+  const signals = typeof o.signals === 'string' ? parseJson(o.signals, {}) : { ...(o.signals || {}) };
+  if (details.target_page) {
+    const info = pageInfo(ctx.site.id, details.target_page);
+    if (info?.index_state === 'blocked') return false;
+    details.target_match = details.target_match || { how: details.search_query ? 'search' : 'chosen' };
+    if (info) signals.page = { index_state: info.index_state, value_per_visit: info.value_per_visit };
+  } else {
+    const pick = pickTargetPage(ctx.pageIndex, [o.title, details.description, details.text, (details.tags || []).join(' ')].filter(Boolean).join(' '));
+    if (pick) {
+      details.target_page = pick.page.url;
+      details.target_match = { how: 'matched', shared: pick.shared, share: Math.round(pick.share * 100) / 100, title: pick.page.title };
+      signals.page = { index_state: pick.page.index_state, value_per_visit: pick.page.value };
+    } else {
+      details.target_match = { how: 'home', note: ctx.pageIndex?.pages.length ? 'No page matched this topic closely enough' : 'No page inventory yet' };
+    }
+  }
+  o.details = details;
+  o.signals = signals;
+  return true;
+}
 
 function intentOf(text) {
   return RECOMMEND_RE.test(text) ? 'recommendation' : /\?\s*$/.test(String(text).trim()) ? 'question' : 'discussion';
@@ -102,19 +149,28 @@ async function reddit(ctx) {
       subs.set(s.display_name.toLowerCase(), s);
     }
   }
-  const ranked = [...subs.values()].sort((x, y) => (y.subscribers || 0) - (x.subscribers || 0)).slice(0, 8);
-  for (const s of ranked) {
-    let rulesText = '';
+  // Rules are read from each community's rules text, for communities and for threads alike.
+  const rulesBySub = new Map();
+  const readRules = async (name) => {
+    const key = name.toLowerCase();
+    if (rulesBySub.has(key)) return rulesBySub.get(key);
     let rules = [];
     try {
-      const r = await api.get(cfg, `/r/${s.display_name}/about/rules`, signal);
+      const r = await api.get(cfg, `/r/${name}/about/rules`, signal);
       rules = (r.rules || []).map((x) => `${x.short_name}: ${truncate(x.description || '', 300)}`);
-      rulesText = rules.join('\n');
     } catch (err) {
-      log.debug(`Could not read rules for r/${s.display_name}: ${err.message}`);
+      log.debug(`Could not read rules for r/${name}: ${err.message}`);
     }
-    const banned = SELF_PROMO_BAN_RE.test(rulesText);
-    const limited = SELF_PROMO_LIMIT_RE.test(rulesText);
+    const text = rules.join('\n');
+    const v = { rules, banned: SELF_PROMO_BAN_RE.test(text), limited: SELF_PROMO_LIMIT_RE.test(text) };
+    rulesBySub.set(key, v);
+    return v;
+  };
+  // Active members say more about whether anyone will read a reply than total subscribers.
+  const reach = (s) => (s.active_user_count || s.accounts_active || 0) * 50 || s.subscribers || 0;
+  const ranked = [...subs.values()].sort((x, y) => reach(y) - reach(x)).slice(0, 8);
+  for (const s of ranked) {
+    const { rules, banned, limited } = await readRules(s.display_name);
     out.push({
       channel: 'reddit', kind: 'community', source: 'reddit-api',
       title: `r/${s.display_name} — ${truncate(s.public_description || s.title || '', 120)}`,
@@ -126,6 +182,7 @@ async function reddit(ctx) {
         risk: banned ? 0.92 : limited ? 0.6 : rules.length ? 0.4 : 0.55,
         // Unknown rules are a hold, not a lower score: nothing is prepared until they are read.
         rules_status: banned ? 'prohibits' : rules.length ? 'known' : 'unknown',
+        ...(limited && !banned ? { self_promo: 'limited' } : {}),
         rules,
         notes: [
           banned ? 'Rules prohibit self-promotion here — do not post your link.' : limited ? 'Self-promotion is restricted (ratio, dedicated threads or specific days). Follow the rule exactly.' : 'No explicit self-promotion rule found; Reddit-wide guidance still applies (participate genuinely, disclose affiliation).',
@@ -140,14 +197,20 @@ async function reddit(ctx) {
     for (const c of res.data?.children || []) {
       const p = c.data;
       if (p.over_18 || p.locked || p.archived) continue;
-      const sub = subs.get(String(p.subreddit).toLowerCase());
+      const rr = await readRules(p.subreddit);
       out.push({
         channel: 'reddit', kind: 'discussion', source: 'reddit-api',
         title: p.title, url: `https://www.reddit.com${p.permalink}`, target: `r/${p.subreddit}`,
         dedupe_key: `reddit:post:${p.id}`,
         details: { subreddit: p.subreddit, text: truncate(p.selftext || '', 1500), created_utc: p.created_utc, matched_keyword: kw },
         signals: { audience: p.score + p.num_comments * 2, audienceRef: 400, comments: p.num_comments, ageDays: daysSince(p.created_utc * 1000), intent: intentOf(`${p.title} ${p.selftext || ''}`) },
-        compliance: { risk: sub && SELF_PROMO_BAN_RE.test(JSON.stringify(sub)) ? 0.9 : 0.5, notes: ['Reply only if you can genuinely answer the question; disclose that you made the site.'] },
+        compliance: {
+          risk: rr.banned ? 0.92 : rr.limited ? 0.6 : 0.5,
+          rules_status: rr.banned ? 'prohibits' : rr.rules.length ? 'known' : 'unknown',
+          ...(rr.limited && !rr.banned ? { self_promo: 'limited' } : {}),
+          rules: rr.rules,
+          notes: [rr.limited ? 'r/' + p.subreddit + ' restricts self-promotion: answer without your link.' : 'Reply only if you can genuinely answer the question; disclose that you made the site.'],
+        },
       });
     }
   }
@@ -178,10 +241,7 @@ async function github(ctx) {
         continue;
       }
       const lower = readme.toLowerCase();
-      if (lower.includes(site.domain)) {
-        ctx.existingListings.push({ url: r.html_url, name: r.full_name });
-        continue;
-      }
+      if (lower.includes(site.domain)) continue; // already listed there
       const listed = competitors.filter((c) => lower.includes(c.domain));
       const sample = readme.split('\n').find((l) => /^\s*[-*]\s+\[[^\]]+\]\(https?:/.test(l)) || '';
       out.push({
@@ -235,20 +295,35 @@ const WEB_QUERIES = [
 async function webSearch(ctx) {
   const integ = loadIntegration('brave');
   if (!integ) return null;
-  const { a, site, signal, competitors } = ctx;
+  const { a, site, signal, competitors, log } = ctx;
   const out = [];
   const seenDomains = new Set([site.domain, ...competitors.map((c) => c.domain)]);
-  for (const wq of WEB_QUERIES) {
+  // Several keywords, not only the first, so resource pages match the site's real topics.
+  const kws = (a.keywords || []).slice(0, 3);
+  const queries = WEB_QUERIES.flatMap((wq) => (wq.kind === 'resource_page' ? kws.map((k) => ({ ...wq, q: () => wq.q({ ...a, keywords: [k] }) })) : [wq]));
+  const hits = [];
+  for (const wq of queries) {
     const results = await CONNECTORS.brave.search(integ.config, wq.q(a), { count: 10, signal });
-    for (const r of results.slice(0, 6)) {
+    for (const r of results.slice(0, 4)) {
       const d = domainOf(r.url);
       if (!d || seenDomains.has(d) || BIG_PLATFORMS.test(d)) continue;
       seenDomains.add(d);
+      hits.push({ wq, r, d });
+    }
+  }
+  // Each page is read before it is queued: it must load, be indexable and have a contact.
+  const vetted = [];
+  for (let i = 0; i < hits.length; i += 4) vetted.push(...await Promise.all(hits.slice(i, i + 4).map(async (h) => ({ ...h, vet: await vetWebPage(h.r.url, h.wq.kind, { signal }) }))));
+  const rejected = vetted.filter((h) => !h.vet.ok).length;
+  if (rejected) log.info(`Web search: ${rejected} of ${vetted.length} results dropped after reading the page (no contact, noindex, unreachable or not a real list)`);
+  for (const { wq, r, d, vet } of vetted) {
+    if (!vet.ok) continue;
+    {
       out.push({
         channel: 'web', kind: wq.kind, source: 'brave-search',
         title: r.title, url: r.url, target: d,
         dedupe_key: `web:${wq.kind}:${d}`,
-        details: { description: truncate(r.description?.replace(/<[^>]+>/g, '') || '', 400), query: wq.q(a), age: r.age },
+        details: { description: truncate(plainText(r.description), 400), query: wq.q(a), age: r.age, contact: vet.contact, outbound_sites: vet.outbound },
         signals: { audiencePrior: 0.4, intent: wq.kind },
         compliance: { risk: wq.risk, notes: ['Personal, relevant outreach only; one follow-up at most; honour opt-outs.'] },
       });
@@ -257,40 +332,123 @@ async function webSearch(ctx) {
   return out;
 }
 
-/**
- * AI citation gaps: pages that AI answers cite for the site's tracked questions in samples
- * where the site itself was not cited. Each becomes a manual opportunity to earn a mention
- * on that page (a correction, a genuinely better resource), never automated outreach.
- * Reads only stored visibility samples: no new AI or web requests.
- */
-export function citationGaps(ctx) {
-  const { site, competitors } = ctx;
-  const since = new Date(Date.now() - 30 * 86400_000).toISOString();
-  const runs = q.all(`SELECT prompt, responses FROM visibility_runs WHERE site_id = ? AND created_at >= ? AND error IS NULL`, site.id, since);
-  if (!runs.length) return { unavailable: 'No AI visibility samples in the last 30 days (connect an AI provider and run Visibility)' };
-  const skip = new Set([site.domain, ...competitors.map((c) => c.domain)]);
-  const byUrl = new Map();
-  for (const r of runs) {
-    for (const ans of parseJson(r.responses, [])) {
-      if (ans.cited) continue; // the site was cited in this answer: no gap here
-      for (const url of ans.citations || []) {
-        const d = domainOf(url);
-        if (!d || [...skip].some((s) => d === s || d.endsWith(`.${s}`)) || /(^|\.)(wikipedia|wikidata)\.org$/.test(d)) continue;
-        const e = byUrl.get(url) || { url, domain: d, prompts: new Set(), hits: 0 };
-        e.prompts.add(r.prompt);
-        e.hits++;
-        byUrl.set(url, e);
+// ---------------------------------------------------------------- native formats
+// Pinterest, short video, Facebook groups and Quora reach the audiences of content sites.
+// GrowthPilot never posts there: it prepares the work (manual tasks, a pin export).
+
+const overlap = (a, b) => {
+  let n = 0;
+  for (const t of a) if (b.has(t)) n++;
+  return n;
+};
+const shortHash = (s) => crypto.createHash('sha256').update(String(s)).digest('hex').slice(0, 12);
+
+/** Pages worth sharing natively, best earners first, then the most clicked. */
+const rankedPages = (ctx) => [...(ctx.pageIndex?.pages || [])].sort((x, y) => (y.value || 0) - (x.value || 0) || (y.gsc_clicks || 0) - (x.gsc_clicks || 0) || (y.amazon_clicks || 0) - (x.amazon_clicks || 0));
+
+export const NATIVE_PER_RUN = { pinterest: 3, shorts: 2, quora: 4 };
+
+async function native(ctx) {
+  const { site, a, signal, fit } = ctx;
+  const out = [];
+  const pages = rankedPages(ctx);
+  if (fit.has('pinterest')) {
+    const cfg = getChannelSettings(site.id, 'pinterest');
+    const stem = (w) => w.replace(/(ies)$/, 'y').replace(/(?<=[^s])s$/, '');
+    const boards = cfg.boards.map((b) => ({ ...b, tokens: new Set(tokenize(`${b.name} ${b.keywords}`).map(stem)) }));
+    // A pin goes on the board that shares the most words with it; none matching, you choose.
+    const boardFor = (text) => {
+      const t = new Set(tokenize(text).map(stem));
+      let best = null;
+      for (const b of boards) {
+        const n = overlap(b.tokens, t);
+        if (n && (!best || n > best.n)) best = { name: b.name, n };
       }
+      return best?.name || '';
+    };
+    const pin = (url, title, phrase, why) => ({
+      channel: 'pinterest', kind: 'pin', source: 'own-channel',
+      title: `Pin "${truncate(phrase || title || url, 90)}"`, url: null, target: 'pinterest',
+      dedupe_key: `pin:${site.id}:${shortHash(`${url}|${phrase || ''}`)}:${bucket(90)}`,
+      details: { target_page: url, board: boardFor(`${title} ${phrase || ''}`), search_phrase: phrase || null, why },
+      signals: { audience: cfg.followers, audienceRef: 10000, audienceKind: 'followers', relevancePrior: 0.85, intent: 'pin' },
+      compliance: { risk: 0.05, notes: ['Your own Pinterest account. One pin per page per board; describe the page honestly and say when it has affiliate links.'] },
+    });
+    // Search Console queries the page almost ranks for are the words people search on
+    // Pinterest too: pin the ranking page with that wording.
+    let n = 0;
+    for (const sq of site.gsc_property ? strikingDistance(site.id, { limit: 10 }) : []) {
+      if (n >= NATIVE_PER_RUN.pinterest) break;
+      out.push(pin(sq.page, sq.query, sq.query, `Ranks #${sq.position} for "${sq.query}" (${sq.impressions} impressions)`));
+      n++;
+    }
+    for (const p of pages) {
+      if (n >= NATIVE_PER_RUN.pinterest) break;
+      out.push(pin(p.url, p.title, null, p.value ? 'One of your best-earning pages' : 'One of your most-visited pages'));
+      n++;
     }
   }
-  return [...byUrl.values()].sort((a, b) => b.prompts.size - a.prompts.size || b.hits - a.hits).slice(0, 15).map((e) => ({
-    channel: 'web', kind: 'resource_page', source: 'ai-citations',
-    title: `Cited by AI answers for "${truncate([...e.prompts][0], 90)}"${e.prompts.size > 1 ? ` (+${e.prompts.size - 1} more questions)` : ''}`,
-    url: e.url, target: e.domain, dedupe_key: `cite:${e.url}`,
-    details: { prompts: [...e.prompts].slice(0, 10), citations: e.hits, target_page: site.url },
-    signals: { audience: e.hits, audienceRef: 6, relevancePrior: Math.min(1, 0.5 + 0.1 * e.prompts.size), intent: 'resource_page', aiCitation: 1 },
-    compliance: { risk: 0.3, notes: ['AI answers use this page as a source. Contact its owner only if your page genuinely improves or corrects it: one personal message, no bulk outreach, honour any reply.'] },
-  }));
+  if (fit.has('shorts')) {
+    const cfg = getChannelSettings(site.id, 'shorts');
+    for (const p of pages.slice(0, NATIVE_PER_RUN.shorts)) {
+      out.push({
+        channel: 'shorts', kind: 'short', source: 'own-channel',
+        title: `Short video: "${truncate(p.title || p.url, 80)}"`, url: null, target: 'shorts',
+        dedupe_key: `short:${site.id}:${shortHash(p.url_key)}:${bucket(30)}`,
+        details: { target_page: p.url, platforms: cfg.platforms },
+        signals: { audience: cfg.followers, audienceRef: 5000, audienceKind: 'followers', relevancePrior: 0.8, intent: 'short' },
+        compliance: { risk: 0.05, notes: ['Your own accounts. A dilemma hook from the page\'s topic, facts from the page only; the link goes in your profile.'] },
+      });
+    }
+  }
+  if (fit.has('facebook')) {
+    for (const g of getChannelSettings(site.id, 'facebook').groups) {
+      const pick = pickTargetPage(ctx.pageIndex, `${g.name} ${g.rules}`) || (pages[0] ? { page: pages[0] } : null);
+      const rulesStatus = g.self_promo === 'prohibited' ? 'prohibits' : g.self_promo === 'unknown' ? 'unknown' : null;
+      out.push({
+        channel: 'facebook', kind: 'group_post', source: 'own-channel',
+        title: `Post in "${truncate(g.name, 80)}"`, url: g.url, target: `facebook:${g.url}`,
+        dedupe_key: `fb:${site.id}:${shortHash(g.url)}:${bucket(g.every_days)}`,
+        details: { group: g.name, target_page: pick?.page.url || site.url, links_allowed: g.links_allowed, rules_text: g.rules },
+        signals: { audience: g.members, audienceRef: 50000, relevancePrior: 0.75, intent: 'group_post' },
+        compliance: {
+          risk: g.self_promo === 'limited' ? 0.4 : 0.25,
+          rules: g.rules ? g.rules.split(/\n+/).map((r) => r.trim()).filter(Boolean).slice(0, 15) : [],
+          ...(rulesStatus ? { rules_status: rulesStatus } : {}),
+          ...(g.links_allowed ? {} : { no_links: true }),
+          ...(g.self_promo === 'limited' ? { self_promo: 'limited' } : {}),
+          notes: [`Engagement first: a question members care about. ${g.links_allowed ? 'Link in the first comment, with an ownership line.' : 'This group does not allow links: no link.'} At most once every ${g.every_days} days.`],
+        },
+      });
+    }
+  }
+  if (fit.has('quora')) {
+    const integ = loadIntegration('brave');
+    if (integ) {
+      const cfg = getChannelSettings(site.id, 'quora');
+      const phrases = [...(site.gsc_property ? strikingDistance(site.id, { limit: 3 }).map((s) => s.query) : []), ...(a.keywords || []).slice(0, 2)].slice(0, 3);
+      let n = 0;
+      for (const ph of phrases) {
+        const results = await CONNECTORS.brave.search(integ.config, `site:quora.com ${ph}`, { count: 10, signal });
+        for (const r of results) {
+          if (n >= NATIVE_PER_RUN.quora) break;
+          if (domainOf(r.url) !== 'quora.com' || !/quora\.com\/[^/?#]+$/i.test(r.url.replace(/\/$/, '')) || /\/(profile|topic|spaces?)\//i.test(r.url)) continue;
+          out.push({
+            channel: 'quora', kind: 'answer', source: 'quora-search',
+            title: r.title.replace(/\s*-\s*Quora$/i, ''), url: r.url, target: 'quora.com',
+            dedupe_key: `quora:${r.url.toLowerCase()}`,
+            details: { description: truncate(plainText(r.description), 400), query: ph },
+            signals: { audience: cfg.followers || null, audienceRef: 2000, audienceKind: cfg.followers ? 'followers' : undefined, intent: 'question' },
+            compliance: { risk: 0.35, notes: ['Answer the question fully on its own; link your page at most once and say it is yours.'] },
+          });
+          n++;
+        }
+      }
+    } else if (!fit.has('pinterest') && !fit.has('shorts') && !fit.has('facebook')) {
+      return { unavailable: 'Quora questions are found through web search: connect Brave Search' };
+    }
+  }
+  return out;
 }
 
 function catalog(ctx) {
@@ -305,30 +463,22 @@ function catalog(ctx) {
   }));
 }
 
-function normalizeCanon(u, base) {
-  try {
-    const x = new URL(u, base);
-    return `${x.host.replace(/^www\./, '')}${x.pathname.replace(/\/$/, '')}`;
-  } catch {
-    return null;
-  }
-}
-
 function ownChannels(ctx) {
   const { a, site, page } = ctx;
   const out = [];
   const articleish = ['article', 'blog', 'docs'].includes(a.site_type);
   // DEV and Hashnode reach developers: only for sites whose channel list includes them (chosen
   // per site, off by default), and one platform per page (createAction enforces the other half).
+  const synd = ['devto', 'hashnode'].some((ch) => ctx.fit.has(ch) && loadIntegration(ch)) && (a.technical || articleish) ? ownPage(ctx, `syndicate:${site.id}`, 90) : null;
   for (const ch of ['devto', 'hashnode']) {
-    if (!ctx.fit.has(ch) || !loadIntegration(ch) || !(a.technical || articleish)) continue;
+    if (!synd || !ctx.fit.has(ch) || !loadIntegration(ch) || !(a.technical || articleish)) continue;
     out.push({
       channel: ch, kind: 'publish', source: 'own-channel',
-      title: articleish ? `Republish "${truncate(page.title, 80)}" on ${CONNECTORS[ch].name} with canonical link` : `Publish an original how-to article on ${CONNECTORS[ch].name}`,
+      title: articleish ? `Republish "${truncate(synd.title || page.title, 80)}" on ${CONNECTORS[ch].name} with canonical link` : `Publish an original how-to article on ${CONNECTORS[ch].name}`,
       url: null, target: ch,
       // Shared by both platforms, so one page is offered to one of them per 90 days.
-      dedupe_key: `syndicate:article:${site.id}:${bucket(90)}`,
-      details: { mode: articleish ? 'syndicate' : 'original', canonical: site.url },
+      dedupe_key: synd.key,
+      details: { mode: articleish ? 'syndicate' : 'original', canonical: articleish ? synd.url : null, target_page: synd.url },
       signals: { audiencePrior: 0.5, relevancePrior: 0.85, intent: 'publish' },
       compliance: { risk: 0.1, notes: ['Must be useful on its own; canonical URL points to your page.'] },
     });
@@ -336,33 +486,19 @@ function ownChannels(ctx) {
   for (const ch of ['bluesky', 'mastodon']) {
     const integ = ctx.fit.has(ch) ? loadIntegration(ch) : null;
     if (!integ) continue;
+    const share = ownPage(ctx, `${ch}:share:${site.id}`, 30);
+    if (!share) continue;
     // Reach is the account's real follower count (recorded when the connection is tested); an
     // unknown count is treated as no audience, so a share to nobody never outranks real work.
     const followers = Number.isFinite(Number(integ.config.followers)) ? Number(integ.config.followers) : 0;
     out.push({
       channel: ch, kind: 'social', source: 'own-channel',
-      title: `Share on your ${CONNECTORS[ch].name} account`,
+      title: `Share "${truncate(share.title || site.domain, 80)}" on your ${CONNECTORS[ch].name} account`,
       url: null, target: ch,
-      dedupe_key: `${ch}:share:${site.id}:${bucket(30)}`,
-      details: {},
+      dedupe_key: share.key,
+      details: { target_page: share.url },
       signals: { audience: followers, audienceRef: 2000, audienceKind: 'followers', relevancePrior: 0.9, intent: 'social' },
       compliance: { risk: 0.05, notes: ['Your own account; at most one share per page per 30 days.'] },
-    });
-  }
-  // IndexNow belongs to index-engine for the portfolio; here only when the owner adds it to the
-  // site's channels. A ping is offered only for an indexable page whose words changed: dates,
-  // prices and counters (digits) are ignored, so a rotating date does not count as a change.
-  const robots = page.robots;
-  const canonical = page.canonical ? normalizeCanon(page.canonical, site.url) : null;
-  const indexable = robots !== undefined && !/noindex/.test(robots) && (!canonical || canonical === normalizeCanon(site.url, site.url));
-  if (ctx.fit.has('indexnow') && indexable && loadIntegration('indexnow') && !ctx.indexnowOwner) {
-    out.push({
-      channel: 'indexnow', kind: 'indexing', source: 'own-channel',
-      title: 'Notify search engines via IndexNow', url: null, target: site.domain,
-      dedupe_key: `indexnow:${site.id}:${sha256((page.text || '').replace(/[0-9]+/g, '').replace(/\s+/g, ' ')).slice(0, 16)}`,
-      details: { note: 'Submitted when page content changes.' },
-      signals: { audiencePrior: 0.2, relevancePrior: 1, intent: 'indexing' },
-      compliance: { risk: 0, notes: ['Requires the key file hosted on your domain.'] },
     });
   }
   return out;
@@ -371,8 +507,9 @@ function ownChannels(ctx) {
 // Channels each source can produce: a source none of whose channels fit the site is not run.
 const SOURCE_CHANNELS = {
   hackernews: ['hackernews'], reddit: ['reddit'], github: ['github'], stackexchange: ['stackexchange'], web: ['web'],
-  catalog: ['directory'], 'own-channels': ['devto', 'hashnode', 'bluesky', 'mastodon', 'indexnow'], 'ai-citations': ['web'],
+  catalog: ['directory'], 'own-channels': ['devto', 'hashnode', 'bluesky', 'mastodon'],
   search: ['hackernews', 'stackexchange', 'reddit'],
+  native: ['pinterest', 'shorts', 'facebook', 'quora'],
 };
 
 export const SOURCES = [
@@ -383,7 +520,7 @@ export const SOURCES = [
   { id: 'web', fn: webSearch },
   { id: 'catalog', fn: catalog },
   { id: 'own-channels', fn: ownChannels },
-  { id: 'ai-citations', fn: citationGaps },
+  { id: 'native', fn: native },
   // Last, so its Search Console context is what is kept when a thread was also found by keyword.
   { id: 'search', fn: searchDemand },
 ];
@@ -425,12 +562,11 @@ export async function discover(siteId, { signal, only, concurrency = DISCOVERY_C
   const analysis = latestAnalysis(siteId);
   if (!site || !analysis) throw Object.assign(new Error('Analyze the site before discovery'), { permanent: true });
   const ctx = {
-    site, a: analysis.data, page: analysis.page, signal, log, existingListings: [],
+    site, a: analysis.data, page: analysis.page, signal, log,
     competitors: q.all('SELECT domain, name FROM competitors WHERE site_id = ?', siteId),
     fit: channelFit(site).channels,
+    pageIndex: loadPageIndex(siteId),
   };
-  ctx.indexnowOwner = ctx.fit.has('indexnow') && loadIntegration('indexnow') ? (await indexnowOwner(site.domain))?.repo || null : null;
-  if (ctx.indexnowOwner) log.info(`IndexNow skipped: handled by ${ctx.indexnowOwner}`);
   const report = {};
   let inserted = 0;
   const store = (src, items) => {
@@ -439,7 +575,9 @@ export async function discover(siteId, { signal, only, concurrency = DISCOVERY_C
         return;
       }
       // A thread already past its channel's age limit would be revived only to be expired again.
-      const fitting = items.filter((o) => ctx.fit.has(o.channel));
+      const onChannel = items.filter((o) => ctx.fit.has(o.channel));
+      // Each opportunity promotes a specific page; one whose page must not be promoted is dropped.
+      const fitting = onChannel.filter((o) => annotateTarget(o, ctx));
       const fresh = fitting.filter((o) => {
         const lim = THREAD_MAX_AGE_DAYS[o.channel];
         const age = (typeof o.signals === 'string' ? parseJson(o.signals, {}) : o.signals || {}).ageDays;
@@ -465,7 +603,8 @@ export async function discover(siteId, { signal, only, concurrency = DISCOVERY_C
       report[src.id] = {
         status: 'ok', found: items.length, new: added,
         ...(fitting.length > fresh.length ? { too_old: fitting.length - fresh.length } : {}),
-        ...(items.length > fitting.length ? { off_channel: items.length - fitting.length } : {}),
+        ...(items.length > onChannel.length ? { off_channel: items.length - onChannel.length } : {}),
+        ...(onChannel.length > fitting.length ? { unpromotable_page: onChannel.length - fitting.length } : {}),
       };
   };
   // Sources are independent network calls, so up to DISCOVERY_CONCURRENCY run at once. Results
@@ -495,9 +634,6 @@ export async function discover(siteId, { signal, only, concurrency = DISCOVERY_C
   for (const src of chosen) {
     if (results.has(src.id)) store(src, results.get(src.id));
     if (timings[src.id] != null) report[src.id].ms = timings[src.id];
-  }
-  for (const l of ctx.existingListings) {
-    q.run(`INSERT INTO backlinks (site_id, source_url, status, origin, first_seen, last_checked) VALUES (?, ?, 'live', 'discovered', ?, ?) ON CONFLICT(site_id, source_url) DO NOTHING`, siteId, l.url, now(), now());
   }
   pruneCache();
   const expired = expireOpportunities(siteId);

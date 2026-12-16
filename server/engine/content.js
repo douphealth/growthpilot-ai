@@ -26,7 +26,6 @@ export const SPECS = {
     format: 'post', label: 'Mastodon post', minChars: 80, maxChars: 440, maxLinks: 0, noUrlInBody: true, maxHashtags: 3, utm: { medium: 'social' },
     guidance: 'One post (max 440 characters) with 1-3 relevant CamelCase hashtags at the end. Do NOT include a URL — it is appended automatically.',
   },
-  'indexnow:indexing': { format: 'none', label: 'IndexNow ping', noGeneration: true, maxLinks: 1 },
   'reddit:community': {
     format: 'reddit_post', label: 'Reddit post', minChars: 300, maxChars: 4000, maxLinks: 1, maxHashtags: 0, disclosure: true, titleMax: 300, needsTitle: true, utm: null,
     guidance: 'A Reddit text post that is valuable even without clicking: share the problem, what you learned or built, and invite feedback. Plain, humble tone; first person as the creator; disclose that you made it. Include the link at most once, only if the subreddit rules allow it. Follow every listed rule.',
@@ -59,6 +58,24 @@ export const SPECS = {
     format: 'listing', label: 'Directory listing', minChars: 150, maxChars: 1500, maxLinks: 0, maxHashtags: 0, utm: null, needsTitle: true, titleMax: 60,
     guidance: 'Title: product name. Body: factual long description (what it does, who it is for, key features stated on the page). extras.tagline: max 60 chars; extras.short_description: max 260 chars; extras.categories: comma-separated categories.',
   },
+  // Native formats for the channels that reach non-technical audiences. None is posted by
+  // GrowthPilot: each becomes a manual task (or a bulk-scheduling export for pins).
+  'pinterest:pin': {
+    format: 'pin', label: 'Pinterest pin', minChars: 100, maxChars: 500, maxLinks: 0, noUrlInBody: true, maxHashtags: 0, needsTitle: true, titleMax: 100, utm: { medium: 'social' },
+    guidance: 'Title (max 100 chars): the search phrase people type, stated plainly. Description (100-500 chars): the first 50 characters repeat that phrase; then what the reader gets from the page, in plain words, and an ownership line ("From my site" — say it has affiliate links when it does). extras.overlay: the text on the image, at most 6 words. extras.image_brief: what the vertical 2:3 image shows (no text other than the overlay). extras.board: the best board for it. No URL in the description (the pin links to the page).',
+  },
+  'shorts:short': {
+    format: 'short_script', label: 'Short video script', minChars: 200, maxChars: 1500, maxLinks: 0, noUrlInBody: true, maxHashtags: 3, needsTitle: false, utm: null,
+    guidance: 'A 20-40 second vertical video script for TikTok, YouTube Shorts or Reels. Line 1 is the hook, spoken in under 2 seconds (at most 12 words): a choice viewers will argue about ("X or Y?"), taken from the page\'s topic. Then 3-5 short beats, each one line, built only from facts on the page, ending with the question back to viewers. No link (it goes in the profile). extras.caption: the caption (max 150 chars) with an ownership line. extras.on_screen: the text shown on screen, one line per beat.',
+  },
+  'facebook:group_post': {
+    format: 'fb_post', label: 'Facebook group post', minChars: 150, maxChars: 1200, maxLinks: 0, noUrlInBody: true, maxHashtags: 0, utm: { medium: 'social' }, needsTitle: false,
+    guidance: 'An engagement-first post for a Facebook group: open with a real dilemma or question members face (taken from the page\'s topic), give a useful short answer from the page\'s facts, and end by asking members what they would do. No link in the post: put it in extras.first_comment with an ownership line ("My own write-up"), and only if the group allows links. Follow every group rule listed.',
+  },
+  'quora:answer': {
+    format: 'answer', label: 'Quora answer', minChars: 400, maxChars: 4000, maxLinks: 1, maxHashtags: 0, disclosure: true, utm: { medium: 'referral' },
+    guidance: 'A complete answer to the question that is useful without clicking: direct answer first, then the reasons, using only facts from the page. Link the page at most once as further reading, saying it is your site.',
+  },
   outreach: {
     format: 'email', label: 'Outreach email', minChars: 300, maxChars: 1400, maxLinks: 1, maxHashtags: 0, disclosure: true, utm: null, needsTitle: true, titleMax: 90,
     guidance: 'A short, personal email (90-180 words). Title = subject line. Reference their specific page, explain concisely why the resource is useful to THEIR readers, make one clear low-pressure ask, and end with a line offering to not contact them again. Disclose you are the creator.',
@@ -80,6 +97,12 @@ const GenSchema = z.object({
     short_description: z.string(),
     categories: z.string(),
     pr_body: z.string(),
+    overlay: z.string().describe('pin: image text, at most 6 words'),
+    image_brief: z.string().describe('pin: what the image shows'),
+    board: z.string().describe('pin: board name'),
+    caption: z.string().describe('short video: caption with ownership line'),
+    on_screen: z.string().describe('short video: on-screen text, one line per beat'),
+    first_comment: z.string().describe('Facebook group: the first comment carrying the link and ownership line'),
   }),
 });
 
@@ -113,7 +136,7 @@ function draftMeta(spec, o, facts, a, extra) {
     tags: [], extras: {}, ...extra,
     canonical: canonicalFor(spec, o, facts),
     description: truncate(facts?.description || a.summary || '', 250),
-    source: facts ? { url: facts.url, title: facts.title, description: facts.description, h1: facts.h1, headings: facts.headings, text: facts.text, fetched_at: facts.fetched_at, hash: facts.hash, affiliate: Boolean(facts.affiliate) } : null,
+    source: facts ? { url: facts.url, title: facts.title, description: facts.description, h1: facts.h1, headings: facts.headings, text: facts.text, fetched_at: facts.fetched_at, hash: facts.hash, affiliate: Boolean(facts.affiliate), image: facts.image || null } : null,
   };
 }
 
@@ -180,21 +203,15 @@ export async function generateContent(opportunityId, { signal, createdBy = 'user
   const link = linkFor(site, o, spec, target);
   const ts = now();
 
-  if (spec.noGeneration) {
-    const r = q.run('INSERT INTO contents (site_id, opportunity_id, channel, format, title, body, link_url, angle, quality, status, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
-      o.site_id, o.id, o.channel, spec.format, 'IndexNow submission', target, target, 'indexing', { passed: true, score: 100, checks: [] }, 'approved', ts, ts);
-    q.run(`UPDATE opportunities SET status = 'drafted', updated_at = ? WHERE id = ?`, ts, o.id);
-    return Number(r.lastInsertRowid);
-  }
   // Every draft is checked against the exact page it links to, not the site's home page.
   const facts = await pageFacts(target, analysis.page, { signal });
   const canonical = Boolean(canonicalFor(spec, o, facts));
-  const qctx = qualityContext(o.site_id, null, { source: facts, strict: true, destination: o.url, canonical });
+  const qctx = qualityContext(o.site_id, null, { source: facts, strict: true, destination: o.url, canonical, noLinks: linksBanned(o) });
   const aiCtx = { ...qctx, aiWritten: true };
 
   if (!llmAvailable()) {
     // No AI provider: fill only the formats whose content is the page's own facts.
-    const t = templateDraft(spec, facts, { name: a.name || site.domain, link });
+    const t = templateDraft(spec, facts, { name: a.name || site.domain, link, board: parseJson(o.details, {}).board });
     if (!t || (spec.minChars && t.body.length < spec.minChars)) throw new NeedsWriterError(spec.label);
     const quality = checkQuality({ title: t.title, body: t.body, extras: t.extras }, spec, qctx);
     // A page-fact draft that fails a check (typically: the same text was already used) is not
@@ -258,7 +275,7 @@ export async function createManualContent(opportunityId, { title, body }, { sign
   const spec = specFor(o.channel, o.kind);
   const target = targetPageFor(site, o);
   const facts = await pageFacts(target, analysis?.page, { signal });
-  const quality = checkQuality({ title, body }, spec, qualityContext(o.site_id, null, { source: facts, destination: o.url, canonical: Boolean(canonicalFor(spec, o, facts)) }));
+  const quality = checkQuality({ title, body }, spec, qualityContext(o.site_id, null, { source: facts, destination: o.url, canonical: Boolean(canonicalFor(spec, o, facts)), noLinks: linksBanned(o) }));
   const ts = now();
   const meta = draftMeta(spec, o, facts, a, { created_by: 'user', generator: 'human' });
   const r = q.run(
@@ -276,15 +293,20 @@ export function recheckContent(contentId) {
 }
 
 /** Quality checks for the exact text that would be published for content row `c`. */
+/** The destination's rules restrict self-promotion or links: the text must not link your site. */
+export function linksBanned(o) {
+  const comp = parseJson(o.compliance, {});
+  return comp.no_links === true || comp.self_promo === 'limited';
+}
+
 export function qualityOf(c, { title, body }) {
-  const o = c.opportunity_id ? q.get('SELECT channel, kind, url FROM opportunities WHERE id = ?', c.opportunity_id) : null;
+  const o = c.opportunity_id ? q.get('SELECT channel, kind, url, compliance FROM opportunities WHERE id = ?', c.opportunity_id) : null;
   const spec = specFor(o?.channel ?? c.channel, o?.kind ?? 'discussion');
-  if (spec.noGeneration) return { passed: true, score: 100, checks: [] };
   // Checked against the facts the draft was written from; machine-written text stays strict
   // even after a person edits it.
   const meta = parseJson(c.meta, {});
   const strict = Boolean(c.model) && c.model !== 'human';
   return checkQuality({ title, body, extras: meta.extras }, spec, qualityContext(c.site_id, c.id, {
-    source: meta.source || null, strict, aiWritten: strict && c.model !== 'template', destination: o?.url || null, canonical: Boolean(meta.canonical),
+    source: meta.source || null, strict, aiWritten: strict && c.model !== 'template', destination: o?.url || null, canonical: Boolean(meta.canonical), noLinks: o ? linksBanned(o) : false,
   }));
 }

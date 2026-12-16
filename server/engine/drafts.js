@@ -18,7 +18,7 @@ export class NeedsWriterError extends Error {
 }
 
 /** Formats a template can fill honestly from page facts. */
-export const TEMPLATE_FORMATS = new Set(['post', 'listing', 'list_entry', 'hn_submission']);
+export const TEMPLATE_FORMATS = new Set(['post', 'listing', 'list_entry', 'hn_submission', 'pin']);
 
 const clean = (s) => String(s || '').replace(/\s+/g, ' ').trim();
 
@@ -47,7 +47,7 @@ export async function pageFacts(url, analysisPage, { signal } = {}) {
   if (!same) {
     const page = await fetchPage(url, { signal });
     const ex = extractPage(page.html, page.url);
-    p = { url: page.url, title: ex.title, description: ex.description, headings: ex.headings, h1: ex.h1, text: ex.text, signals: ex.signals };
+    p = { url: page.url, title: ex.title, description: ex.description, headings: ex.headings, h1: ex.h1, text: ex.text, signals: ex.signals, ogImage: ex.ogImage };
   }
   const text = String(p.text || '').slice(0, 20000);
   return {
@@ -59,6 +59,7 @@ export async function pageFacts(url, analysisPage, { signal } = {}) {
     text,
     // Affiliate links on this exact page: drafts must then say so.
     affiliate: Boolean(p.signals?.affiliate),
+    image: p.ogImage || p.signals?.ogImage || null,
     fetched_at: new Date().toISOString(),
     hash: crypto.createHash('sha256').update(`${p.title}\n${p.description}\n${text}`).digest('hex').slice(0, 16),
   };
@@ -74,7 +75,8 @@ const camel = (k) => k.split(/[^\p{L}\p{N}]+/u).filter(Boolean).map((w) => w[0].
  * page states too little to say anything useful (no description to share).
  * @returns {{title, body, tags, angle, extras}|null}
  */
-export function templateDraft(spec, facts, { name, link }) {
+export function templateDraft(spec, facts, opts = {}) {
+  const { name, link } = opts;
   if (!TEMPLATE_FORMATS.has(spec.format)) return null;
   const headline = pageHeadline(facts);
   const desc = facts.description;
@@ -100,6 +102,25 @@ export function templateDraft(spec, facts, { name, link }) {
     const lead = headline && !desc.toLowerCase().startsWith(headline.toLowerCase().slice(0, 20)) ? `${headline}: ` : '';
     const body = `${fit(`${lead}${desc}`, spec.maxChars - suffix.length - 10)}${suffix}`;
     return { ...base, title: '', body };
+  }
+  if (spec.format === 'pin') {
+    if (!headline) return null;
+    const own = ` From my own site${aff ? ' (it has affiliate links)' : ''}.`;
+    // The description often restates the title: then it leads on its own.
+    const hw = new Set(headline.toLowerCase().match(/\p{L}{3,}/gu) || []);
+    const dw = (desc.toLowerCase().match(/\p{L}{3,}/gu) || []).slice(0, 12).map((w) => w.replace(/s$/, ''));
+    const restated = hw.size && [...hw].filter((w) => dw.includes(w.replace(/s$/, ''))).length / hw.size >= 0.5;
+    const lead = restated ? desc : `${headline}: ${desc}`;
+    // Image text: the headline's main phrase (before a colon, dash or bracket), at most 6 words.
+    const main = headline.split(/\s*(?::|\s[-–—|]\s|\(|\[)\s*/)[0] || headline;
+    const words = main.split(/\s+/).slice(0, 6);
+    while (words.length > 1 && /^(and|or|of|for|the|a|an|to|in|on|at|by|from|into|with|your|my|&)$/i.test(words[words.length - 1].replace(/[,;:.]+$/, ''))) words.pop();
+    return {
+      ...base,
+      title: fit(headline, spec.titleMax || 100),
+      body: `${fit(lead, spec.maxChars - own.length - 2)}${own}`,
+      extras: { ...base.extras, overlay: words.join(' ').replace(/[,;:.&\s]+$/, ''), image_brief: `Vertical 2:3 image about "${fit(headline, 80)}"${facts.image ? `; the page's own image: ${facts.image}` : ''}`, board: opts.board || '' },
+    };
   }
   if (spec.format === 'list_entry') {
     const title = `Add ${name}`;

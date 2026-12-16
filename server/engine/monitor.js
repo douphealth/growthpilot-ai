@@ -1,8 +1,6 @@
-import { q, now, parseJson, tx } from '../db.js';
+import { q, now, tx } from '../db.js';
 import { config } from '../config.js';
-import { getJson } from '../lib/http.js';
 import { checkBacklink } from '../lib/page.js';
-import { domainOf, truncate } from '../lib/text.js';
 import { loadIntegration } from '../integrations.js';
 import { CONNECTORS } from '../connectors/index.js';
 import { logger } from '../lib/log.js';
@@ -157,93 +155,11 @@ export async function syncGa4(siteId, { signal } = {}) {
   return { days: totals.length, attributed: campaign.rows.length, ignored_foreign: foreign, backfill: days === BACKFILL_DAYS };
 }
 
-function saveMention(siteId, m) {
-  const r = q.run(
-    `INSERT INTO mentions (site_id, source, kind, competitor_domain, url, title, snippet, author, published_at, engagement, found_at)
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(site_id, url, kind, competitor_domain) DO UPDATE SET engagement = excluded.engagement`,
-    siteId, m.source, m.kind, m.competitor || '', m.url, truncate(m.title || '', 300), truncate(m.snippet || '', 500), m.author || null, m.published_at || null, m.engagement || {}, now(),
-  );
-  return r.changes;
-}
-
-/** Brand/domain mentions (and competitor mentions) across HN, Reddit, Bluesky and Mastodon. */
-export async function scanMentions(siteId, { signal } = {}) {
-  const log = logger('monitor', { siteId });
-  const site = q.get('SELECT * FROM sites WHERE id = ?', siteId);
-  const competitors = q.all('SELECT domain FROM competitors WHERE site_id = ?', siteId);
-  const brand = parseJson(site.brand_terms, []).filter((b) => b && b.length >= 4 && b !== site.domain);
-  const before = q.get('SELECT COUNT(*) AS n FROM mentions WHERE site_id = ?', siteId).n;
-  const targets = [{ term: site.domain, kind: 'domain' }, ...brand.slice(0, 2).map((t) => ({ term: t, kind: 'brand' })), ...competitors.slice(0, 5).map((c) => ({ term: c.domain, kind: 'competitor', competitor: c.domain }))];
-  const report = {};
-
-  const hn = async () => {
-    for (const t of targets) {
-      const isDomain = t.kind !== 'brand';
-      const res = await getJson(`${config.apiBase.hn}/search_by_date?query=${encodeURIComponent(t.term)}${isDomain ? '&restrictSearchableAttributes=url' : ''}&tags=(story,comment)&hitsPerPage=20`, { signal });
-      for (const h of res.hits || []) {
-        if (isDomain && !domainOf(h.url || '').endsWith(t.term)) continue;
-        if (!isDomain && !new RegExp(`\\b${t.term.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}\\b`, 'i').test(`${h.title || ''} ${h.comment_text || ''} ${h.story_text || ''}`)) continue;
-        saveMention(siteId, { source: 'hackernews', kind: t.kind, competitor: t.competitor, url: `https://news.ycombinator.com/item?id=${h.objectID}`, title: h.title || h.story_title, snippet: (h.comment_text || h.story_text || '').replace(/<[^>]+>/g, ' '), author: h.author, published_at: h.created_at, engagement: { points: h.points, comments: h.num_comments } });
-      }
-    }
-  };
-  const reddit = async () => {
-    const cfg = loadIntegration('reddit')?.config;
-    for (const t of targets.filter((x) => x.kind !== 'brand')) {
-      let res;
-      try {
-        res = await CONNECTORS.reddit.get(cfg, `/search?q=${encodeURIComponent(`site:${t.term}`)}&sort=new&limit=25`, signal);
-      } catch (err) {
-        // Same rule as discovery: without the integration Reddit refuses servers; that is a
-        // missing integration, not a failing source.
-        if (!cfg && [401, 403, 429].includes(err.status)) return 'unavailable: add the Reddit integration to scan Reddit mentions';
-        throw err;
-      }
-      for (const c of res.data?.children || []) {
-        const p = c.data;
-        saveMention(siteId, { source: 'reddit', kind: t.kind, competitor: t.competitor, url: `https://www.reddit.com${p.permalink}`, title: p.title, snippet: p.selftext, author: p.author, published_at: new Date(p.created_utc * 1000).toISOString(), engagement: { score: p.score, comments: p.num_comments, subreddit: p.subreddit } });
-      }
-    }
-  };
-  const bluesky = async () => {
-    const integ = loadIntegration('bluesky');
-    if (!integ) return 'unavailable';
-    for (const t of targets.slice(0, 4)) {
-      for (const p of await CONNECTORS.bluesky.searchPosts(integ.config, t.term, signal)) {
-        const rkey = p.uri.split('/').pop();
-        saveMention(siteId, { source: 'bluesky', kind: t.kind, competitor: t.competitor, url: `https://bsky.app/profile/${p.author.handle}/post/${rkey}`, title: null, snippet: p.record?.text, author: p.author.handle, published_at: p.indexedAt, engagement: { likes: p.likeCount, reposts: p.repostCount, replies: p.replyCount } });
-      }
-    }
-  };
-  const mastodon = async () => {
-    const integ = loadIntegration('mastodon');
-    if (!integ) return 'unavailable';
-    for (const t of targets.slice(0, 3)) {
-      for (const s of await CONNECTORS.mastodon.searchStatuses(integ.config, t.term, signal)) {
-        saveMention(siteId, { source: 'mastodon', kind: t.kind, competitor: t.competitor, url: s.url, snippet: s.content.replace(/<[^>]+>/g, ' '), author: s.account?.acct, published_at: s.created_at, engagement: { favourites: s.favourites_count, reblogs: s.reblogs_count } });
-      }
-    }
-  };
-  for (const [id, fn] of Object.entries({ hackernews: hn, reddit, bluesky, mastodon })) {
-    try {
-      report[id] = (await fn()) || 'ok';
-    } catch (err) {
-      if (signal?.aborted) throw err;
-      report[id] = `error: ${err.message}`;
-      log.warn(`Mention source ${id} failed: ${err.message}`);
-    }
-  }
-  const after = q.get('SELECT COUNT(*) AS n FROM mentions WHERE site_id = ?', siteId).n;
-  const own = q.get(`SELECT COUNT(*) AS n FROM mentions WHERE site_id = ? AND kind != 'competitor'`, siteId).n;
-  putMetric(siteId, 'internal', 'mentions_total', day(0), own);
-  log.info(`Mention scan: ${after - before} new`, { report });
-  return { new: after - before, report };
-}
-
-/** Re-checks every known backlink; records live/missing and daily totals. */
 export async function recheckBacklinks(siteId, { signal } = {}) {
   const site = q.get('SELECT * FROM sites WHERE id = ?', siteId);
-  const rows = q.all('SELECT * FROM backlinks WHERE site_id = ? ORDER BY last_checked ASC LIMIT 200', siteId);
+  // Only links GrowthPilot placed (its own verified actions): the site's other backlinks are
+  // backlink-command-center's ledger.
+  const rows = q.all('SELECT * FROM backlinks WHERE site_id = ? AND action_id IS NOT NULL ORDER BY last_checked ASC LIMIT 200', siteId);
   let live = 0;
   for (const b of rows) {
     if (b.rel === 'social') {

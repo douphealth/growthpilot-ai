@@ -3,6 +3,8 @@ import { scoreSite } from './score.js';
 import { WINDOW_DAYS, MATURITY_DAYS, maturity, priorSessions, ga4Status } from './value.js';
 import { logger } from '../lib/log.js';
 
+export const MIN_ANGLE_POSTS = 3;
+
 const REFERRAL_CHANNEL = [
   [/(^|\.)reddit\.com$/, 'reddit'], [/^news\.ycombinator\.com$/, 'hackernews'], [/(^|\.)github\.com$/, 'github'],
   [/(^|\.)(stackoverflow|stackexchange|superuser|serverfault)\.com$/, 'stackexchange'], [/^dev\.to$/, 'devto'],
@@ -166,7 +168,7 @@ export function optimizeSite(siteId) {
     }
   });
 
-  // Messaging angles: only when at least two angles have attributed traffic.
+  // Messaging angles: only when at least two angles each have MIN_ANGLE_POSTS published posts.
   const angles = {};
   // One credit per publication, to the angle of the draft that was actually published.
   for (const a of Object.values(published)) {
@@ -178,7 +180,9 @@ export function optimizeSite(siteId) {
     angles[c.angle].key_events += out.key_events;
     angles[c.angle].n++;
   }
-  const rankedAngles = Object.entries(angles).map(([angle, v]) => ({ angle, ...v, per: (v.sessions + 20 * v.key_events) / v.n })).sort((x, y) => y.per - x.per);
+  // An angle needs several published posts before it says anything: one lucky post would
+  // otherwise steer every future draft (the winner's curse).
+  const rankedAngles = Object.entries(angles).filter(([, v]) => v.n >= MIN_ANGLE_POSTS).map(([angle, v]) => ({ angle, ...v, per: (v.sessions + 20 * v.key_events) / v.n })).sort((x, y) => y.per - x.per);
   if (rankedAngles.length >= 2) {
     const top = rankedAngles[0];
     const bottom = rankedAngles[rankedAngles.length - 1];
@@ -214,26 +218,6 @@ export function optimizeSite(siteId) {
   if (gscTrend) {
     const { recent, prior, recentRange, priorRange } = gscTrend;
     insights.push({ type: 'search', subject: 'gsc_clicks', direction: recent >= prior ? 'up' : 'down', text: `Search clicks: ${recent} (${recentRange}) vs ${prior} (${priorRange})`, evidence: gscTrend });
-  }
-
-  // AI visibility trend
-  // Compared only across the prompt × provider × model cells measured on both days, so a
-  // change in which prompts or providers answered is not reported as a change in visibility.
-  const days = q.all(`SELECT DISTINCT substr(created_at, 1, 10) AS d FROM visibility_runs WHERE site_id = ? AND samples > 0 ORDER BY d DESC LIMIT 2`, siteId).map((r) => r.d);
-  const vis = [];
-  if (days.length === 2) {
-    const cells = (d) => Object.fromEntries(q.all(
-      `SELECT prompt_id || '|' || provider || '|' || model AS k, SUM(samples) AS s, SUM(mentioned) AS m, SUM(cited) AS c FROM visibility_runs WHERE site_id = ? AND substr(created_at, 1, 10) = ? AND samples > 0 GROUP BY k`, siteId, d,
-    ).map((r) => [r.k, r]));
-    const [now0, prev] = [cells(days[0]), cells(days[1])];
-    const shared = Object.keys(now0).filter((k) => prev[k]);
-    const sum = (m, d) => shared.reduce((acc, k) => ({ d, s: acc.s + m[k].s, m: acc.m + m[k].m, c: acc.c + m[k].c, cells: shared.length }), { d, s: 0, m: 0, c: 0 });
-    if (shared.length) vis.push(sum(now0, days[0]), sum(prev, days[1]));
-  }
-  if (vis.length === 2 && vis[0].s && vis[1].s) {
-    const a = vis[0].m / vis[0].s;
-    const b = vis[1].m / vis[1].s;
-    insights.push({ type: 'visibility', subject: 'mention_rate', direction: a >= b ? 'up' : 'down', text: `AI mention rate ${(a * 100).toFixed(0)}% (${vis[0].m}/${vis[0].s}) on ${vis[0].d} vs ${(b * 100).toFixed(0)}% (${vis[1].m}/${vis[1].s}) on ${vis[1].d}`, evidence: { latest: vis[0], previous: vis[1] } });
   }
 
   q.run('UPDATE sites SET insights = ?, updated_at = ? WHERE id = ?', insights, now(), siteId);

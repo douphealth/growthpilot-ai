@@ -7,8 +7,6 @@ import { enqueue } from '../jobs/queue.js';
 import { checkBacklink } from '../lib/page.js';
 import { qualityOf } from './content.js';
 import { domainOf } from '../lib/text.js';
-import { indexnowDecision } from './siblings.js';
-import { pageChangedAt } from './analyze.js';
 import { bindingFor, bindingMismatch, rulesHold } from './policy.js';
 import { logger, emit } from '../lib/log.js';
 import { markTreated } from './experiment.js';
@@ -21,8 +19,10 @@ export const EXECUTABLE = {
   'hashnode:publish': 'hashnode',
   'bluesky:social': 'bluesky',
   'mastodon:social': 'mastodon',
-  'indexnow:indexing': 'indexnow',
 };
+
+// Channels GrowthPilot no longer acts on: IndexNow belongs to index-engine for the portfolio.
+export const RETIRED = { indexnow: 'IndexNow is handled by index-engine for the portfolio' };
 
 export class DeferError extends Error {
   constructor(untilMs, reason) {
@@ -39,9 +39,9 @@ export class HaltedError extends Error {
   }
 }
 
-// Connectors whose API deduplicates a repeated request (Mastodon's Idempotency-Key) or for
-// which a repeat is harmless (an IndexNow ping); only these are retried after an unknown outcome.
-const IDEMPOTENT = new Set(['mastodon', 'indexnow']);
+// Connectors whose API deduplicates a repeated request (Mastodon's Idempotency-Key): only these
+// are retried after an unknown outcome.
+const IDEMPOTENT = new Set(['mastodon']);
 
 const permanent = (msg) => Object.assign(new Error(msg), { permanent: true });
 
@@ -54,9 +54,8 @@ export function buildPayload(c, site) {
     title: c.title || null,
     body: c.body || '',
     link,
-    // Set only for a genuine republication (the original page) — and for an IndexNow ping,
-    // where it is the page being submitted. A new article claims no canonical.
-    canonical: c.channel === 'indexnow' ? `${page.origin}${page.pathname}${page.search}` : meta.canonical || null,
+    // Set only for a genuine republication (the original page). A new article claims no canonical.
+    canonical: meta.canonical || null,
     tags: meta.tags || [],
     description: meta.description || null,
     displayLink: `${site.domain}${page.pathname === '/' ? '' : page.pathname}`,
@@ -119,6 +118,7 @@ export function createAction(contentId, { createdBy = 'user', cooldownDays = nul
   if (['blocked', 'rejected'].includes(c.status)) throw permanent('Content must pass quality checks (edit it first) and not be rejected');
   const o = c.opportunity_id ? q.get('SELECT * FROM opportunities WHERE id = ?', c.opportunity_id) : null;
   if (!o) throw permanent('Content has no opportunity');
+  if (RETIRED[o.channel]) throw permanent(RETIRED[o.channel]);
   const hold = rulesHold(o);
   if (hold && /prohibit/.test(hold)) throw permanent(`Not prepared: ${hold}`);
   const settings = getSettings();
@@ -134,7 +134,7 @@ export function createAction(contentId, { createdBy = 'user', cooldownDays = nul
   // Text filled from a template is never published unattended: a person approves it.
   if (mode === 'auto' && c.model === 'template') mode = 'approval';
   const status = mode === 'manual' ? 'manual_todo' : mode === 'approval' ? 'pending_approval' : 'approved';
-  const type = connector === 'manual' ? (o.channel === 'web' ? 'outreach' : 'manual') : connector === 'indexnow' ? 'ping' : 'publish';
+  const type = connector === 'manual' ? (o.channel === 'web' ? 'outreach' : 'manual') : 'publish';
   const ts = now();
   const site = siteRow;
   const payload = buildPayload(c, site);
@@ -163,7 +163,7 @@ export function createAction(contentId, { createdBy = 'user', cooldownDays = nul
       assertActionRoom(campaign);
       // Pacing governor, for work prepared by hand as well as by Autopilot: this week's touches
       // plus work already waiting may not exceed the site's weekly pace.
-      if (!UNPACED.has(connector) && paceRoom(c.site_id) <= 0) {
+      if (paceRoom(c.site_id) <= 0) {
         throw new PacingError(`This site's pace is used up for this week (${settings.pacing.per_site_per_week} touches, counting work already waiting). Clear or finish waiting items, or raise the pace in Settings.`);
       }
       // Caps on work waiting for a person, per site, however it was prepared.
@@ -317,8 +317,6 @@ export function completeManual(id, url) {
 }
 
 const DAY = 86400_000;
-// Channels that are not a public touch (a search engine notification) do not count toward pacing.
-const UNPACED = new Set(['indexnow']);
 
 /** When each touch of the outside world happened: first send of an automated action, or completion of a manual task. */
 function touchTimes({ siteId = null, since, exceptId = 0 }) {
@@ -326,7 +324,7 @@ function touchTimes({ siteId = null, since, exceptId = 0 }) {
   const siteArg = siteId == null ? [] : [siteId];
   const auto = q.all(
     `SELECT MIN(t.started_at) AS at FROM actions a JOIN action_attempts t ON t.action_id = a.id
-     WHERE a.connector NOT IN ('manual', 'indexnow') AND a.id != ? ${siteSql} GROUP BY a.id HAVING at > ?`,
+     WHERE a.connector != 'manual' AND a.id != ? ${siteSql} GROUP BY a.id HAVING at > ?`,
     exceptId, ...siteArg, since,
   );
   const manual = q.all(
@@ -341,8 +339,7 @@ function touchTimes({ siteId = null, since, exceptId = 0 }) {
  * Pacing governor: per site at most N touches a week and at least H hours apart, and at most
  * M across the whole workspace per day. Returns { ms, reason } (ms = 0: go).
  */
-export function paceDelay(siteId, actionId = 0, connector = null) {
-  if (UNPACED.has(connector)) return { ms: 0 };
+export function paceDelay(siteId, actionId = 0) {
   const p = getSettings().pacing;
   const t = Date.now();
   const iso = (ms) => new Date(t - ms).toISOString();
@@ -374,7 +371,7 @@ export function paceRoom(siteId) {
   const p = getSettings().pacing;
   const used = touchTimes({ siteId, since: new Date(Date.now() - 7 * DAY).toISOString() }).length;
   const waiting = q.get(
-    `SELECT COUNT(*) AS n FROM actions WHERE site_id = ? AND connector != 'indexnow' AND status IN ('pending_approval', 'manual_todo', 'approved', 'running')`,
+    `SELECT COUNT(*) AS n FROM actions WHERE site_id = ? AND status IN ('pending_approval', 'manual_todo', 'approved', 'running')`,
     siteId,
   ).n;
   return Math.max(0, p.per_site_per_week - used - waiting);
@@ -421,6 +418,10 @@ async function runAction(actionId, { signal } = {}) {
   const log = logger('execute', { siteId: a.site_id, actionId });
   if (['submitted', 'published', 'verified', 'cancelled', 'failed'].includes(a.status)) return { skipped: a.status };
   if (['pending_approval', 'manual_todo'].includes(a.status)) throw permanent(`Action is ${a.status}; it cannot run`);
+  if (RETIRED[a.connector]) {
+    touch(actionId, { status: 'cancelled', last_error: RETIRED[a.connector], finished_at: now() });
+    return { skipped: 'retired' };
+  }
   const def = CONNECTORS[a.connector];
   if (!def?.publish) throw permanent(`Connector ${a.connector} cannot publish`);
 
@@ -439,7 +440,7 @@ async function runAction(actionId, { signal } = {}) {
   if (isKilled()) throw new HaltedError();
   const wait = rateLimitDelay(a.connector);
   if (wait > 0) throw new DeferError(Date.now() + wait, `Rate limit for ${a.connector}; retry in ${Math.ceil(wait / 60000)} min`);
-  const pace = paceDelay(a.site_id, a.id, a.connector);
+  const pace = paceDelay(a.site_id, a.id);
   if (pace.ms > 0) throw new DeferError(Date.now() + pace.ms, `Paced: ${pace.reason}; retry in ${Math.ceil(pace.ms / 3600_000)} h`);
 
   const c = q.get('SELECT * FROM contents WHERE id = ?', a.content_id);
@@ -488,19 +489,6 @@ async function runAction(actionId, { signal } = {}) {
   const chan = q.get('SELECT paused, manual_override FROM channel_stats WHERE site_id = ? AND channel = ?', a.site_id, a.channel);
   if (chan?.paused && chan.manual_override) return back('You paused this channel');
 
-  if (a.connector === 'indexnow') {
-    // When the page content actually changed (content fingerprints), not when GrowthPilot
-    // first noticed the opportunity: a sibling's later send of the same version holds this one.
-    const changedAt = pageChangedAt(a.site_id) || opp?.discovered_at;
-    const d = await indexnowDecision(site.domain, payload.canonical, { changedAt });
-    if (d.defer) throw new DeferError(Date.now() + 6 * 3600_000, `Held: ${d.reason}`);
-    if (!d.go) {
-      touch(actionId, { status: 'cancelled', last_error: `Held to avoid a duplicate send: ${d.reason}`, finished_at: now() });
-      q.run(`UPDATE opportunities SET status = 'dismissed', updated_at = ? WHERE id = ?`, now(), a.opportunity_id);
-      log.info(`Action #${actionId} held: ${d.reason}`);
-      return { held: d.reason };
-    }
-  }
   const quality = qualityOf(c, payload);
   if (!quality.passed) {
     touch(actionId, { status: 'failed', last_error: `Final text fails quality checks: ${failedChecks(quality)}`, finished_at: now() });
@@ -515,7 +503,7 @@ async function runAction(actionId, { signal } = {}) {
     if (isKilled()) return { halted: true };
     const w = rateLimitDelay(a.connector);
     if (w > 0) return { wait: w };
-    const pc = paceDelay(a.site_id, a.id, a.connector);
+    const pc = paceDelay(a.site_id, a.id);
     if (pc.ms > 0) return { wait: pc.ms, paced: pc.reason };
     const claimed = q.run(`UPDATE actions SET status = 'running', started_at = ?, attempts = attempts + 1, last_error = NULL, updated_at = ? WHERE id = ? AND status = ?`, ts, ts, actionId, a.status);
     if (!claimed.changes) return { lost: true };

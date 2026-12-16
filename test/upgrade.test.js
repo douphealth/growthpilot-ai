@@ -18,7 +18,6 @@ const { eligibleCandidates } = await import('../server/engine/autopilot.js');
 const { optimizeSite } = await import('../server/engine/optimize.js');
 const { syncGa4 } = await import('../server/engine/monitor.js');
 const { analyzeSite } = await import('../server/engine/analyze.js');
-const { wilson, visibilitySummary } = await import('../server/engine/visibility.js');
 const { fetchPinned } = await import('../server/lib/http.js');
 const { createApp } = await import('../server/index.js');
 openDb(':memory:');
@@ -176,22 +175,3 @@ test('an unchanged page reuses its analysis; a changed one is analysed again', a
   assert.equal(q.get('SELECT COUNT(*) AS n FROM analyses WHERE site_id = ?', id).n, 3);
 });
 
-test('AI visibility: no samples is "not measured", rates carry intervals and are stratified', () => {
-  assert.equal(wilson(0, 0), null);
-  const [lo, hi] = wilson(1, 3);
-  assert.ok(lo < 1 / 3 && hi > 1 / 3 && lo >= 0 && hi <= 1);
-  const s = site();
-  q.run('INSERT INTO visibility_prompts (id, site_id, prompt, created_at) VALUES (?, ?, ?, ?)', 900 + s, s, 'best widget tools', iso());
-  const run = (prov, model, n, m, at) => q.run(
-    `INSERT INTO visibility_runs (site_id, prompt_id, provider, model, prompt, prompt_hash, params, samples, mentioned, cited, responses, created_at) VALUES (?, ?, ?, ?, 'p', 'h', '{}', ?, ?, 0, '[]', ?)`,
-    s, 900 + s, prov, model, n, m, at,
-  );
-  run('anthropic', 'a', 3, 1, iso(1));
-  run('openai', 'o', 3, 3, iso(1));
-  run('anthropic', 'a', 0, 0, iso(0));
-  const sum = visibilitySummary(s);
-  assert.equal(sum.method, 'api_samples');
-  assert.equal(sum.trend.at(-1).mention_rate, null, 'a day with no answers is not 0%');
-  assert.equal(sum.by_provider.length, 2);
-  assert.ok(Array.isArray(sum.trend[0].mention_ci));
-});

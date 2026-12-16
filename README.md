@@ -1,6 +1,8 @@
 # GrowthPilot AI
 
-A self-hosted promotion and growth engine. You submit a URL; it analyses the page, finds relevant places to promote it, scores them, drafts content for each one, publishes through official APIs where that is allowed, prepares manual tasks where it is not, and then measures what actually happened. Autopilot repeats that loop on an adaptive schedule.
+A self-hosted, approval-gated distribution engine. You submit a site; it reads its pages, finds the places where its audience already is, ranks them by expected value per hour of your time, drafts native content for each one, publishes through official APIs where that is allowed, prepares manual tasks where it is not, and then measures what actually happened. Autopilot repeats that loop at a pace you set (by default at most 2 touches a week per site).
+
+It does one job in the portfolio: off-site distribution. Indexing and IndexNow belong to index-engine, AI-visibility measurement to aeo-optimization, backlink prospecting and the link ledger to backlink-command-center, and Amazon earnings to amazon-optimization. GrowthPilot reads their reports as inputs instead of repeating their work.
 
 It is built to stay inside platform rules. It never creates accounts, never posts to communities that don't allow automation, never fakes engagement, and never reports a submission as a success until it has checked the live page.
 
@@ -9,14 +11,14 @@ It is built to stay inside platform rules. It never creates accounts, never post
 | Stage | How it works |
 |---|---|
 | **Analyse** | Fetches the page (with an SSRF guard), extracts the title, headings, structured data and monetisation signals. Claude then models the audience, keywords, angles, competitors and the claims to avoid. Without an Anthropic key, a heuristic analysis is used instead. Competitor domains are checked before they are kept. |
-| **Discover** | Hacker News (Algolia), Reddit (communities, their rules, and recommendation threads), GitHub "awesome" lists, unanswered Stack Exchange questions, Brave web search (resource pages, newsletters, directories, editorial, podcasts), a curated platform catalogue, and your own connected channels. |
-| **Score** | Eight weighted factors (relevance, audience, traffic, credibility, AI-citation potential, conversion, ease, measured history), reduced by compliance risk. Each score keeps its evidence. Off-topic results are dismissed with a stated reason, and destinations that forbid self-promotion are blocked. |
-| **Create** | Content specific to each platform, written by Claude or by you. Every draft passes quality gates: length, link limits, hashtag limits, hype and engagement-bait detection, caps ratio, similarity to earlier content, and numbers that must be traceable to your page. |
-| **Execute** | DEV, Hashnode, Bluesky, Mastodon and IndexNow through their official APIs. Each connector runs in one of three modes: auto, requires approval (the default), or manual. Rate limits, daily budgets, a cooldown per destination, idempotency keys and the emergency stop all apply before anything is sent. |
-| **Manual tasks** | Reddit, Hacker News, Product Hunt, directories, newsletters, journalists and podcasts. Their rules or terms require a person to post. You get the draft, the community rules and a link to the destination; you paste the live URL back afterwards. |
+| **Pages** | The site's sitemap, plus index-engine's `out/urls.csv` (index state) and amazon-optimization's `pages.csv` (Amazon clicks, sessions). Each opportunity is matched to the page that best fits it; blocked and noindex pages are never promoted. |
+| **Discover** | Per site, only the channels that fit its audience. Content sites: Pinterest pins, short-video scripts, Facebook groups you list (with their rules), Quora questions, Reddit (each community's rules are read, for threads too), web outreach, your own Bluesky/Mastodon. Technical sites add Hacker News, GitHub lists, Stack Exchange and launch directories. DEV and Hashnode only when you switch them on. Web-search results are read first and kept only if the page is indexable and has a contact. |
+| **Score** | Relevance is a gate. Expected value = chance it goes live × visits × the target page's earnings per visit (or key events, or sessions), per hour of your time, against a fixed bar you set. Channel results pool across your sites, weighted by niche, and every assumption is labelled as one. An account with no followers reaches no one. Destinations whose rules are unknown are held; ones that forbid self-promotion are refused. |
+| **Create** | Content specific to each platform, written by Claude or by you. Every draft passes quality gates: length, link limits, hashtag limits, hype and engagement-bait detection, caps ratio, similarity to earlier content on any of your sites, ownership, affiliate and AI disclosures, figures and units that must be on the linked page, and endorsement, testing or safety claims ("vet-approved", "I tested", "pet-safe") that the page itself must make. Communities that restrict self-promotion get drafts without your link. |
+| **Execute** | DEV, Hashnode, Bluesky and Mastodon through their official APIs. Each connector runs in one of three modes: auto, requires approval (the default), or manual. Rate limits, daily budgets, a cooldown per destination, idempotency keys and the emergency stop all apply before anything is sent. |
+| **Manual tasks** | Pinterest (or bulk-upload the pins CSV), short video, Facebook groups, Quora, Reddit, Hacker News, directories, newsletters, journalists and podcasts. Their rules or terms require a person to post. You get the draft, the community rules and a link to the destination; you paste the live URL back afterwards. |
 | **Verify** | Status only moves to **Verified** after the live page has been fetched and a link to your site found (its `rel` is recorded). An accepted API request counts as **Submitted**, not **Published**. |
-| **Monitor** | Search Console clicks and impressions, GA4 sessions, key events and revenue (UTM-attributed per channel), backlink re-checks, and brand/competitor mentions on HN, Reddit, Bluesky and Mastodon. |
-| **AI visibility** | Tracked prompts are sent to Claude (with web search), OpenAI and Perplexity. Each run stores the model, parameters, prompt hash, raw answers, cited URLs and competitor hits, so it can be reproduced. |
+| **Monitor** | Search Console clicks and impressions, GA4 sessions, key events and revenue (UTM-attributed per post), and re-checks of the links GrowthPilot placed. |
 | **Optimise** | Each channel's measured outcomes feed back into its scoring weight. Channels that keep failing pause themselves. The Autopilot interval grows when cycles find nothing, and Autopilot pauses itself after repeated empty or failed cycles. |
 
 ## Quick start
@@ -42,39 +44,28 @@ Credentials are encrypted at rest with AES-256-GCM and never sent back to the br
 
 | Integration | Purpose | Where to get credentials |
 |---|---|---|
-| Anthropic | Analysis, content, Claude visibility checks | platform.claude.com → API keys |
+| Anthropic | Analysis and content | platform.claude.com → API keys |
 | Google (Search Console + GA4) | Read-only OAuth for search and traffic data | Google Cloud console: create an OAuth client (Web application), enable the Search Console API, Analytics Data API and Analytics Admin API, and register the redirect URI shown on the Integrations page |
 | DEV | Publishes articles with the canonical URL set to your page | dev.to → Settings → Extensions |
 | Hashnode | Publishes articles with the canonical URL set | hashnode.com/settings/developer |
 | Bluesky | Posts with link cards | Settings → App passwords |
 | Mastodon | Posts | Preferences → Development → new application (`read`, `write:statuses`) |
-| IndexNow | Notifies participating search engines (such as Bing and Yandex) of new and updated URLs | Leave the key blank to generate one, then host it at `https://your-domain/<key>.txt` |
 | Reddit | Reliable read access for discovery | reddit.com/prefs/apps → "script" app. **Reddit refuses unauthenticated requests from most servers**, so without this the source shows as unavailable. |
-| Brave Search | Web discovery (resource pages, newsletters, editorial) | api.search.brave.com |
+| Brave Search | Web discovery (resource pages, newsletters, editorial) and Quora questions | api.search.brave.com |
 | GitHub | Higher API rate limit for list discovery | Fine-grained token with no scopes |
 | Stack Exchange | Higher daily quota | stackapps.com app key |
-| OpenAI, Perplexity | Extra AI-visibility providers | Their API consoles |
 
 You can also supply `ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, `PERPLEXITY_API_KEY`, `BRAVE_API_KEY` and `GITHUB_TOKEN` as environment variables.
 
 ### Sibling engines
 
-GrowthPilot coordinates with douphealth/index-engine, aeo-optimization, backlink-command-center and
-amazon-optimization through the shared `portfolio-coord/1` files they publish at
-`data/coord/<domain>.json` in their public repositories (JSON schema: index-engine
-`contracts/portfolio-coord.v1.schema.json`). alexios-hermes-control-plane publishes no such file and is not read.
-Before an IndexNow send it checks that:
+GrowthPilot no longer sends IndexNow, samples AI answers, scans for mentions or tracks a site's existing backlinks:
+index-engine, aeo-optimization and backlink-command-center own those. It reads their results instead:
 
-- the IndexNow owner named in the portfolio's ownership matrix (aeo-optimization `contracts/ownership.yaml`,
-  currently index-engine) is not active on the domain. Active means its file was updated within `fresh_days` and
-  holds its own IndexNow claims within `active_days`; an owner that publishes no file is not active;
-- the domain is not in amazon-optimization's `sites.yaml` (that engine still submits IndexNow for its sites), and
-- no sibling sent the same page (compared after normalising the URL) within 30 days and after GrowthPilot saw the page change.
-  Claims marked `exact: false` hold nothing.
-
-A held send is cancelled with the reason, and the IndexNow opportunity is not created for domains a sibling owns.
-Files are cached for 15 minutes. A file or matrix that cannot be read holds the send (it is retried later) and shows
-as "Unreadable" on the site page. Change the owner, branch, repositories or turn this off under `siblings` in Settings.
+- **Index state**: import index-engine's `out/urls.csv` on a site's **Pages** tab (or `POST /api/pages/import`
+  with the CSV as `text/csv`). Pages that are not indexed or are blocked are never promotion targets.
+- **Earnings**: import amazon-optimization's `reports/<date>/pages.csv`, and set the site's average Amazon earnings
+  per click. A page's value per visit is then its Amazon clicks × EPC ÷ sessions.
 
 ## Configuration
 
@@ -87,17 +78,18 @@ as "Unreadable" on the site page. Change the owner, branch, repositories or turn
 | `GP_MASTER_KEY` | (generated `data/master.key`) | 32-byte base64 key for credential encryption. Set it in production so the key is not stored next to the database. |
 | `GP_WORKER_CONCURRENCY` | `3` | Parallel background jobs |
 | `GP_WORKER` | on | Set to `off` to run the API without the worker |
-| `GP_SESSION_TTL_HOURS` | `168` | Login session lifetime |
+| `GP_SESSION_TTL_HOURS` | `24` | Login session lifetime |
 | `GP_TRUST_PROXY` | `loopback` | Proxies to trust for the client IP (used by login rate limiting). Behind a hosting proxy set `1`; the Docker image does. |
 
-Everything else (approval modes, rate limits, budgets, Autopilot thresholds, scoring weights, visibility sampling, the AI model) is under **Settings** in the app.
+Everything else (approval modes, pace, rate limits, budgets, the value bar, Autopilot thresholds, the AI model) is under **Settings** in the app.
 
 ## Guardrails
 
 - **Emergency stop** (top right): aborts in-flight jobs immediately and pauses all processing. A publication interrupted mid-request is marked **Needs review** so you can check for a duplicate before retrying.
 - **Budgets**: daily AI spend (metered from reported token usage) and a daily cap on executed actions.
 - **Rate limits** per connector, plus a cooldown before the same destination is used again.
-- **Approval by default** for every publishing connector. IndexNow, which only notifies search engines, is the one exception.
+- **Approval by default** for every publishing connector, with the approval sealed to the exact text, account and rules.
+- **Pace**: at most 2 touches a week per site, 48 hours apart, 3 a day across all sites, checked when work is prepared and again when it is sent.
 - **No fabricated metrics**: every chart shows data that was measured, and lists what each figure counts.
 
 ## Deploy
@@ -169,13 +161,13 @@ CI (`.github/workflows/ci.yml`) runs on every push: `npm ci` with npm 10 (as Clo
 
 `scripts/smoke.mjs <url>` checks any deployment read-only (health, dashboard, security headers, auth). With `--setup --token <setup token>` on a fresh instance it also creates the admin with a random password (saved with `--password-file`, never printed) and runs secrets, the emergency stop, a background analysis and a read of the sibling coordination files. With `--password-file` on an instance it set up earlier, it signs in and runs the same flow (use it on staging, not production).
 
-The test suite (Node's built-in runner) covers authentication and CSRF, credential encryption, analysis, discovery and scoring, the full generate → approve → publish → verify flow against mock platform APIs, quality gates, the emergency stop, rate limits, AI-visibility measurement, the learning engine and the Autopilot cycle. `npm run dev:web` starts Vite with hot reload and proxies `/api` to the server on port 8787.
+The test suite (Node's built-in runner) covers authentication and CSRF, credential encryption, analysis, discovery and scoring, the full generate → approve → publish → verify flow against mock platform APIs, quality gates, the emergency stop, rate limits, pacing, claim checks, page inventory, native formats, the learning engine and the Autopilot cycle. `npm run dev:web` starts Vite with hot reload and proxies `/api` to the server on port 8787.
 
 ```
 server/
   api/          REST routes, auth (scrypt, sessions, CSRF), SSE events
   connectors/   Official API clients: publishing, data sources, Google OAuth
-  engine/       analyze, discover, score, content, quality, actions, monitor, visibility, optimize, autopilot
+  engine/       analyze, discover, score, content, quality, actions, monitor, pages, channels, optimize, autopilot
   jobs/         Persistent queue (SQLite) and worker/scheduler
   lib/          HTTP client with SSRF guard, page extraction, text utilities, crypto, logging
   llm/          Claude client with structured outputs and budget metering
