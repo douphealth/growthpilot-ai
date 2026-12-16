@@ -19,7 +19,8 @@ export function checkQuality(content, spec, ctx) {
   const body = content.body || '';
   const full = `${content.title || ''}\n${body}`;
   // Disclosures may sit in a field published alongside the body (a pull-request description).
-  const withExtras = `${full}\n${content.extras?.pr_body || ''}`;
+  const ex = content.extras || {};
+  const withExtras = `${full}\n${ex.pr_body || ''}\n${ex.caption || ''}\n${ex.first_comment || ''}`;
 
   const len = spec.countGraphemes ? graphemeLength(body) : body.length;
   if (spec.minChars) add('min_length', len >= spec.minChars, 'block', `Length ${len} (minimum ${spec.minChars})`);
@@ -91,6 +92,21 @@ export function checkQuality(content, spec, ctx) {
   const strict = Boolean(ctx.strict);
   add('grounded_numbers', ungrounded.length === 0, strict || ungrounded.length > 2 ? 'block' : 'warn', ungrounded.length ? `Figures not found on the promoted page: ${ungrounded.slice(0, 5).join(', ')}` : 'All figures traceable to the promoted page');
 
+  // Units: "20 lbs" is only backed by a page that says 20 lbs, not one that says 20 minutes.
+  const unitMismatch = mismatchedUnits(full, ctx.sourceText || '');
+  if (unitMismatch.length) add('grounded_units', false, strict ? 'block' : 'warn', `Figures used with a different unit than on the page: ${unitMismatch.slice(0, 4).join(', ')}`);
+
+  // Claim ledger: endorsements, testing, health/safety and "best" wording must be stated on the
+  // promoted page itself. A machine draft may not add one; a person gets a warning.
+  const claims = unsupportedClaims(full, ctx.sourceText || '');
+  add('supported_claims', claims.length === 0, strict ? 'block' : 'warn', claims.length
+    ? `Claims the promoted page does not make: ${claims.slice(0, 4).map((c) => `"${c}"`).join(', ')}`
+    : 'No endorsement, testing or safety claims beyond the page');
+  const avoided = avoidedClaims(full, ctx.avoid || []);
+  if ((ctx.avoid || []).length) add('claims_to_avoid', avoided.length === 0, 'block', avoided.length ? `Makes a claim the analysis said to avoid: "${avoided[0]}"` : 'Avoids the claims the page does not support');
+  // Health, safety, money or legal topics: a person should check the wording before it goes out.
+  if (ctx.ymyl) add('expert_review', false, 'warn', `Sensitive topic (${ctx.ymyl}): check every claim against the page before approving`);
+
   // On topic: the text must be about what the promoted page is about, measured as shared
   // content words with the page's title, description and headings. Blocking for
   // machine-written drafts (a model can drift to a generic pitch); a warning for a person's.
@@ -100,6 +116,19 @@ export function checkQuality(content, spec, ctx) {
     add('on_topic', shared.length >= 2 || topic.size < 3, strict ? 'block' : 'warn', shared.length >= 2
       ? `Shares ${shared.length} topic words with the promoted page (${shared.slice(0, 4).join(', ')})`
       : 'Hardly mentions what the promoted page is about (its title, description and headings)');
+  }
+
+  // Native formats: the hook decides whether anyone watches or reads on.
+  if (spec.format === 'short_script') {
+    const hook = body.split(/\n/).map((l) => l.trim()).find(Boolean) || '';
+    const words = hook.split(/\s+/).filter(Boolean).length;
+    add('hook', words > 0 && words <= 12, 'block', `Hook (first line) is ${words} words (at most 12: it must land in under 2 seconds)`);
+    add('dilemma', /\?/.test(body), 'warn', /\?/.test(body) ? 'Asks viewers a question' : 'End with a question viewers can answer');
+  }
+  if (spec.format === 'fb_post') add('asks_members', /\?\s*$/.test(body.trim()) || /\?[^?]{0,80}$/.test(body.trim()), 'warn', 'Ends by asking members what they think');
+  if (spec.format === 'pin') {
+    const overlayWords = String(ex.overlay || '').split(/\s+/).filter(Boolean).length;
+    add('overlay', overlayWords <= 6, 'block', `Image text is ${overlayWords} words (at most 6)`);
   }
 
   const blocked = checks.filter((c) => !c.ok && c.severity === 'block');
@@ -137,6 +166,66 @@ export function ungroundedNumbers(text, source) {
   return found.filter((n) => !known.has(core(n)));
 }
 
+const ENDORSE = /\b(?:vet(?:erinarian)?|doctor|physician|dermatologist|dentist|nutritionist|trainer|expert|clinically|scientifically|lab|laboratory|fda|usda|epa)[- ](?:approved|recommended|tested|proven|backed|certified|verified)\b/gi;
+const SAFETY = /\b(?:cures?|heals?|treats?|prevents?|reverses?|non[- ]toxic|chemical[- ]free|pet[- ]safe|child[- ]safe|kid[- ]safe|safe (?:for|around) (?:pets|dogs|cats|kids|children|babies)|side[- ]effect[- ]free|no side effects|risk[- ]free|guaranteed results?|certified organic|100% natural|all[- ]natural|eco[- ]friendly)\b/gi;
+const SUPERLATIVE = /\b(?:best[- ]selling|top[- ]rated|most (?:popular|effective|trusted|recommended)|award[- ]winning|the best|#1)\b/gi;
+const TESTED = /\b(?:i|we)(?:'ve| have)? (?:personally )?(?:tested|tried|used|reviewed|grew|trained|owned|raised)\b|\bin (?:my|our) (?:own )?(?:experience|testing|tests|trials)\b|\bhands[- ]on (?:test|testing|review)\b/gi;
+const norm = (s) => String(s).toLowerCase().replace(/[-\s]+/g, ' ').trim();
+
+/** Endorsement, testing, safety and superlative phrases in `text` that `source` does not state. */
+export function unsupportedClaims(text, source) {
+  const t = noUrls(text);
+  const src = norm(noUrls(source));
+  const out = new Set();
+  for (const re of [ENDORSE, SAFETY, SUPERLATIVE]) for (const m of t.match(re) || []) if (!src.includes(norm(m))) out.add(m.trim());
+  // First-person testing: the page itself must describe the owner's own use.
+  const tested = t.match(TESTED);
+  if (tested && !TESTED.test(source)) out.add(tested[0].trim());
+  TESTED.lastIndex = 0;
+  return [...out];
+}
+
+/** Claims from the analysis's "avoid" list that a sentence of `text` makes (most of its words, together). */
+export function avoidedClaims(text, avoid) {
+  const sentences = String(text).split(/(?<=[.!?\n])\s+/).map((s) => contentWords(s));
+  return avoid.filter((claim) => {
+    const words = [...contentWords(claim)];
+    if (words.length < 2) return false;
+    const need = Math.max(2, Math.ceil(words.length * 0.75));
+    return sentences.some((s) => words.filter((w) => s.has(w)).length >= need);
+  });
+}
+
+const UNIT = { '%': '%', percent: '%', lb: 'lb', lbs: 'lb', pound: 'lb', pounds: 'lb', kg: 'kg', kilo: 'kg', kilos: 'kg', kilograms: 'kg', g: 'g', grams: 'g', mg: 'mg', oz: 'oz', ounce: 'oz', ounces: 'oz', ml: 'ml', l: 'l', liter: 'l', liters: 'l', litres: 'l', in: 'in', inch: 'in', inches: 'in', cm: 'cm', mm: 'mm', ft: 'ft', feet: 'ft', foot: 'ft', m: 'm', meters: 'm', metres: 'm', min: 'min', mins: 'min', minute: 'min', minutes: 'min', h: 'h', hr: 'h', hrs: 'h', hour: 'h', hours: 'h', day: 'day', days: 'day', week: 'week', weeks: 'week', month: 'month', months: 'month', year: 'year', years: 'year', mph: 'mph', w: 'w', watts: 'w', calories: 'kcal', kcal: 'kcal', reps: 'rep', rep: 'rep', sets: 'set' };
+const UNIT_RE = /(?<![\p{L}\p{N}.])(\d[\d,.]*)\s?(%|[a-z]+)\b/giu;
+const unitPairs = (s) => {
+  const out = [];
+  for (const m of noUrls(s).matchAll(UNIT_RE)) {
+    const u = UNIT[m[2].toLowerCase()];
+    if (u) out.push({ n: core(m[1]), u, raw: m[0] });
+  }
+  return out;
+};
+/** Figures whose unit in `text` differs from every unit the same figure has on the page. */
+export function mismatchedUnits(text, source) {
+  const src = new Map();
+  for (const p of unitPairs(source)) src.set(p.n, (src.get(p.n) || new Set()).add(p.u));
+  return [...new Set(unitPairs(text).filter((p) => src.has(p.n) && !src.get(p.n).has(p.u)).map((p) => p.raw))];
+}
+
+// Health, safety, money and legal topics (Google's "your money or your life").
+const YMYL = [
+  ['health', /\b(?:symptoms?|disease|diagnos\w*|medication|dosage|supplements?|vitamins?|injur\w+|pain relief|therapy|allerg\w+)\b/i],
+  ['pet health', /\b(?:vet|veterinar\w+|toxic to (?:dogs|cats|pets)|poison\w*|brachycephalic)\b/i],
+  ['pest control chemicals', /\b(?:rodenticide|bait station|poison bait|pesticide|insecticide)\b/i],
+  ['money', /\b(?:invest\w*|loan|mortgage|credit card|tax(?:es)?|retirement|crypto\w*)\b/i],
+];
+export function ymylTopic(text) {
+  const t = String(text || '');
+  const hits = YMYL.filter(([, re]) => (t.match(new RegExp(re.source, 'gi')) || []).length >= 3);
+  return hits.length ? hits.map(([name]) => name).join(', ') : null;
+}
+
 /**
  * @param source facts of the exact page the content promotes ({title, description, headings,
  *   text}); without it, the site's last analysed page. AI-derived summaries never count.
@@ -163,5 +252,7 @@ export function qualityContext(siteId, excludeId = null, { source = null, strict
     previous: q.all(`SELECT id, body FROM contents WHERE id != ? AND status != 'rejected' ORDER BY id DESC LIMIT 500`, excludeId ?? -1),
     topicText: `${page.title || ''} ${page.description || ''} ${page.h1 || ''} ${(page.headings || []).join(' ')}`.trim() || null,
     sourceText: `${page.title || ''} ${page.description || ''} ${page.h1 || ''} ${(page.headings || []).join(' ')} ${page.text || ''}`,
+    avoid: parseJson(q.get('SELECT data FROM analyses WHERE site_id = ? ORDER BY id DESC LIMIT 1', siteId)?.data, {})?.claims_to_avoid || [],
+    ymyl: ymylTopic(`${page.title || ''} ${(page.headings || []).join(' ')} ${page.text || ''}`),
   };
 }
