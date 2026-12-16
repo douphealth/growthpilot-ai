@@ -20,7 +20,7 @@
     "smoke": "node scripts/smoke.mjs"
   },
   "dependencies": {
-    "@anthropic-ai/sdk": "^1.19.0",
+    "@anthropic-ai/sdk": "^1.20.0",
     "cheerio": "^1.2.0",
     "express": "^5.3.0",
     "zod": "^4.6.7"
