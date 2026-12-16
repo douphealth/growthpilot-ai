@@ -22,19 +22,22 @@ export const PRIOR_SESSIONS = {
   discussion: 6, community: 12, launch: 40, link_submission: 15, listing: 8, publish: 15, social: 3,
   resource_page: 10, newsletter: 25, directory: 5, editorial: 30, podcast: 15,
 };
-/** Opportunity kinds whose objective is not referral traffic. */
-export const NON_TRAFFIC_KINDS = new Set(['indexing']);
 /** Prior: minutes of human work per opportunity kind (writing, reading rules, submitting). */
 export const COST_MINUTES = {
   discussion: 15, community: 25, launch: 60, link_submission: 10, listing: 20, publish: 30, social: 5,
-  indexing: 1, resource_page: 25, newsletter: 25, directory: 15, editorial: 60, podcast: 45,
+  resource_page: 25, newsletter: 25, directory: 15, editorial: 60, podcast: 45,
 };
 export const REVIEW_MINUTES = 3; // automated channels: reading and approving a draft
 const SESSION_PSEUDO = 20; // prior strength, in sessions, of the per-channel calibration ratio
 const CONVERSION_PSEUDO = 200; // prior strength, in sessions, of per-channel conversion/revenue rates
 const DEFAULT_CONVERSION = 0.02; // key events per session when the site has no GA4 data
 
-export const priorSessions = (kind) => (NON_TRAFFIC_KINDS.has(kind) ? 0 : PRIOR_SESSIONS[kind] ?? 6);
+export const priorSessions = (kind) => PRIOR_SESSIONS[kind] ?? 6;
+
+// Channels whose links are usually followed (rel without nofollow/ugc/sponsored): only these can
+// help a page Google has not indexed yet get discovered. Assumption, labelled in the breakdown.
+export const FOLLOWED_LINK_CHANNELS = new Set(['web', 'directory', 'github']);
+export const P_INDEX_HELP = 0.1;
 
 // GA4 data older than this (latest complete day) is stale: no learning or ranking uses it.
 export const GA4_STALE_DAYS = 4;
@@ -56,7 +59,7 @@ export const maturity = (finishedAt, nowMs = Date.now()) => clamp01((nowMs - Dat
 
 /** Site-level and per-channel measurements the per-opportunity estimate draws on. */
 export function loadValueModel(siteId) {
-  const site = q.get('SELECT value_per_key_event, ga4_property FROM sites WHERE id = ?', siteId) || {};
+  const site = q.get('SELECT value_per_key_event, ga4_property, epc FROM sites WHERE id = ?', siteId) || {};
   const since = new Date(Date.now() - WINDOW_DAYS * 86400_000).toISOString().slice(0, 10);
   const tot = q.get(
     `SELECT SUM(CASE WHEN metric = 'sessions' THEN value END) AS sessions, SUM(CASE WHEN metric = 'key_events' THEN value END) AS key_events,
@@ -69,9 +72,14 @@ export function loadValueModel(siteId) {
   const conv = ga4 && sessions > 0 ? (tot.key_events || 0) / sessions : DEFAULT_CONVERSION;
   const revPerSession = ga4 && sessions > 0 ? (tot.revenue || 0) / sessions : 0;
   const vpk = site.value_per_key_event > 0 ? site.value_per_key_event : 0;
-  const unit = revPerSession > 0 || vpk > 0 ? 'money' : ga4 && conv > 0 ? 'key_events' : 'sessions';
+  // Amazon earnings per visit of the site's pages (amazon-optimization's clicks × the site's
+  // earnings per click): the money a visit to a page is worth when GA4 records no revenue.
+  const epc = site.epc > 0 ? site.epc : 0;
+  const pv = epc ? q.get('SELECT SUM(amazon_clicks) AS c, SUM(ga_sessions) AS s FROM pages WHERE site_id = ? AND ga_sessions > 0 AND amazon_clicks IS NOT NULL', siteId) : null;
+  const pageValueAvg = pv?.s > 0 ? (epc * (pv.c || 0)) / pv.s : null;
+  const unit = revPerSession > 0 || vpk > 0 || pageValueAvg != null ? 'money' : ga4 && conv > 0 ? 'key_events' : 'sessions';
   const channels = Object.fromEntries(q.all('SELECT * FROM channel_stats WHERE site_id = ?', siteId).map((r) => [r.channel, r]));
-  return { ga4, ga4_status: gs.status, conv, revPerSession, vpk, unit, channels, portfolio: portfolioChannels(siteId) };
+  return { ga4, ga4_status: gs.status, conv, revPerSession, vpk, epc, pageValueAvg, unit, channels, portfolio: portfolioChannels(siteId) };
 }
 
 const nicheOf = (siteId) => {
@@ -122,16 +130,7 @@ export function portfolioChannels(siteId) {
  */
 export function expectedValue(o, factors, model, automated) {
   const kind = o.kind;
-  // An IndexNow ping asks search engines to recrawl a page; it brings no visits of its own.
-  // Its objective is indexing, which is not comparable with referral value, so it carries no
-  // traffic estimate and is ranked by its score alone (see priorityOf).
-  if (NON_TRAFFIC_KINDS.has(kind)) {
-    return {
-      unit: model.unit, objective: 'indexing', value: 0, per_hour: 0, sessions: 0, key_events: 0, revenue: 0,
-      p_success: automated ? 0.95 : 0.8, cost_minutes: automated ? 0 : COST_MINUTES[kind] ?? 1, confidence: 0, basis: 'not_traffic',
-      evidence: 'Asks search engines to recrawl the page; no referral traffic is attributed to it',
-    };
-  }
+  const page = parseJson(o.signals, {})?.page || {};
   const base = priorSessions(kind);
   // How this opportunity compares to a typical one of its kind: relevance and reach.
   const relevanceRatio = (factors.relevance ?? 0.6) / 0.6;
@@ -159,12 +158,19 @@ export function expectedValue(o, factors, model, automated) {
   const conv = (((model.ga4 ? st?.key_events || 0 : 0) + CONVERSION_PSEUDO * model.conv) / (chSessions + CONVERSION_PSEUDO));
   const revPer = (((model.ga4 ? st?.revenue || 0 : 0) + CONVERSION_PSEUDO * model.revPerSession) / (chSessions + CONVERSION_PSEUDO));
   const keyEvents = sessions * conv;
-  const revenue = sessions * revPer;
+  // A visit to the promoted page is worth that page's measured earnings per visit when known;
+  // otherwise the site's GA4 revenue per session, else its average Amazon earnings per visit.
+  const pageVpv = Number.isFinite(page.value_per_visit) ? page.value_per_visit : null;
+  const moneyPerSession = pageVpv ?? (revPer > 0 ? revPer : model.pageValueAvg ?? 0);
+  const revenue = sessions * moneyPerSession;
   const pPrior = pf && pf.attempts > 0 ? (1 + pf.published) / (2 + pf.attempts) : automated ? 0.85 : 0.7;
   const pSuccess = st && st.attempts ? (2 * pPrior + st.published) / (2 + st.attempts) : pPrior;
   // Where GA4 records revenue, purchases are usually key events too: adding a value per key
   // event on top would count the same sale twice, so the set value applies only without revenue.
-  const value = model.unit === 'money' ? revenue + (model.revPerSession > 0 ? 0 : keyEvents * model.vpk) : model.unit === 'key_events' ? keyEvents : sessions;
+  const value = model.unit === 'money' ? revenue + (model.revPerSession > 0 || pageVpv != null || model.pageValueAvg != null ? 0 : keyEvents * model.vpk) : model.unit === 'key_events' ? keyEvents : sessions;
+  // A page Google has not indexed can be helped by a followed link from an indexed page. Shown
+  // as indexed-page-days (an assumption, not money), never added to the value.
+  const indexHelp = page.index_state === 'not_indexed' && FOLLOWED_LINK_CHANNELS.has(o.channel) ? P_INDEX_HELP : 0;
   const costMinutes = automated ? REVIEW_MINUTES : COST_MINUTES[kind] ?? 20;
   const ev = pSuccess * value;
   const r = (x, d = 2) => Math.round(x * 10 ** d) / 10 ** d;
@@ -178,6 +184,9 @@ export function expectedValue(o, factors, model, automated) {
     revenue: r(pSuccess * revenue, 2),
     p_success: r(pSuccess),
     cost_minutes: costMinutes,
+    page_value: pageVpv != null ? { per_visit: r(pageVpv, 4), basis: 'page' } : moneyPerSession > 0 && model.unit === 'money' ? { per_visit: r(moneyPerSession, 4), basis: revPer > 0 ? 'site_ga4' : 'site_amazon' } : null,
+    index_state: page.index_state || null,
+    indexed_page_days: indexHelp ? r(pSuccess * indexHelp * WINDOW_DAYS, 1) : 0,
     confidence,
     basis: exposure > 0 ? 'measured' : pfExposure > 0 ? 'portfolio' : 'prior',
     evidence: exposure > 0
@@ -198,7 +207,6 @@ export function valueScore(perHour, median) {
  * effort) contributes a third; as measured evidence accumulates the measured value takes over.
  */
 export function priorityOf(score, ev, median, risk, riskPenalty) {
-  if (ev.objective && ev.objective !== 'referral') return score;
   const w = 0.35 + 0.5 * ev.confidence;
   const vs = valueScore(ev.per_hour, median) * (1 - riskPenalty * clamp01(risk));
   return Math.round(10 * ((1 - w) * score + w * vs)) / 10;

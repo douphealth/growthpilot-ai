@@ -9,6 +9,7 @@ import { latestAnalysis } from './analyze.js';
 import { logger } from '../lib/log.js';
 import { channelFit } from './fit.js';
 import { searchDemand } from './demand.js';
+import { loadPageIndex, pickTargetPage, pageInfo } from './pages.js';
 import { cachedJson, cachedText, dayStart, pruneCache, recentlyRefused, markRefused } from '../lib/cache.js';
 
 const RECOMMEND_RE = /\b(recommend|recommendation|alternative|alternatives|looking for|best (tool|way|app|resource)|any (good|tools?)|suggest|which (tool|app|service)|what do you use|how do (i|you))\b/i;
@@ -17,6 +18,50 @@ const SELF_PROMO_LIMIT_RE = /(self[- ]?promo|promotion|advertis)[^.]{0,80}(only|
 const BIG_PLATFORMS = /(^|\.)(youtube|facebook|twitter|x|instagram|tiktok|linkedin|pinterest|amazon|wikipedia|reddit|quora|google|apple|microsoft)\.[a-z.]+$/i;
 
 const bucket = (days) => Math.floor(Date.now() / (days * 86400_000));
+
+/**
+ * Own channels share one specific page at a time: the best earner (then the most-clicked)
+ * this channel has not been offered yet. Without an inventory it is the home page, once per
+ * `days`.
+ */
+function ownPage(ctx, prefix, days) {
+  const taken = new Set(q.all('SELECT dedupe_key FROM opportunities WHERE site_id = ? AND dedupe_key LIKE ?', ctx.site.id, `${prefix}:%`).map((r) => r.dedupe_key));
+  const ranked = [...(ctx.pageIndex?.pages || [])].sort((x, y) => (y.value || 0) - (x.value || 0) || (y.gsc_clicks || 0) - (x.gsc_clicks || 0) || (y.amazon_clicks || 0) - (x.amazon_clicks || 0));
+  for (const p of ranked) {
+    const key = `${prefix}:${p.url_key}:${bucket(days)}`;
+    if (!taken.has(key) && !taken.has(`${prefix}:${p.url_key}`)) return { url: p.url, title: p.title, key, page: p };
+  }
+  if (ranked.length) return null; // every page has had its turn in this window
+  return { url: ctx.site.url, title: ctx.page.title, key: `${prefix}:home:${bucket(days)}`, page: null };
+}
+
+/**
+ * Points each opportunity at the page it should promote and records what is known about that
+ * page. Returns false for an opportunity whose page must not be promoted (noindex, redirect,
+ * error, canonical elsewhere).
+ */
+export function annotateTarget(o, ctx) {
+  const details = typeof o.details === 'string' ? parseJson(o.details, {}) : { ...(o.details || {}) };
+  const signals = typeof o.signals === 'string' ? parseJson(o.signals, {}) : { ...(o.signals || {}) };
+  if (details.target_page) {
+    const info = pageInfo(ctx.site.id, details.target_page);
+    if (info?.index_state === 'blocked') return false;
+    details.target_match = details.target_match || { how: details.search_query ? 'search' : 'chosen' };
+    if (info) signals.page = { index_state: info.index_state, value_per_visit: info.value_per_visit };
+  } else {
+    const pick = pickTargetPage(ctx.pageIndex, [o.title, details.description, details.text, (details.tags || []).join(' ')].filter(Boolean).join(' '));
+    if (pick) {
+      details.target_page = pick.page.url;
+      details.target_match = { how: 'matched', shared: pick.shared, share: Math.round(pick.share * 100) / 100, title: pick.page.title };
+      signals.page = { index_state: pick.page.index_state, value_per_visit: pick.page.value };
+    } else {
+      details.target_match = { how: 'home', note: ctx.pageIndex?.pages.length ? 'No page matched this topic closely enough' : 'No page inventory yet' };
+    }
+  }
+  o.details = details;
+  o.signals = signals;
+  return true;
+}
 
 function intentOf(text) {
   return RECOMMEND_RE.test(text) ? 'recommendation' : /\?\s*$/.test(String(text).trim()) ? 'question' : 'discussion';
@@ -270,15 +315,16 @@ function ownChannels(ctx) {
   const articleish = ['article', 'blog', 'docs'].includes(a.site_type);
   // DEV and Hashnode reach developers: only for sites whose channel list includes them (chosen
   // per site, off by default), and one platform per page (createAction enforces the other half).
+  const synd = ['devto', 'hashnode'].some((ch) => ctx.fit.has(ch) && loadIntegration(ch)) && (a.technical || articleish) ? ownPage(ctx, `syndicate:${site.id}`, 90) : null;
   for (const ch of ['devto', 'hashnode']) {
-    if (!ctx.fit.has(ch) || !loadIntegration(ch) || !(a.technical || articleish)) continue;
+    if (!synd || !ctx.fit.has(ch) || !loadIntegration(ch) || !(a.technical || articleish)) continue;
     out.push({
       channel: ch, kind: 'publish', source: 'own-channel',
-      title: articleish ? `Republish "${truncate(page.title, 80)}" on ${CONNECTORS[ch].name} with canonical link` : `Publish an original how-to article on ${CONNECTORS[ch].name}`,
+      title: articleish ? `Republish "${truncate(synd.title || page.title, 80)}" on ${CONNECTORS[ch].name} with canonical link` : `Publish an original how-to article on ${CONNECTORS[ch].name}`,
       url: null, target: ch,
       // Shared by both platforms, so one page is offered to one of them per 90 days.
-      dedupe_key: `syndicate:article:${site.id}:${bucket(90)}`,
-      details: { mode: articleish ? 'syndicate' : 'original', canonical: site.url },
+      dedupe_key: synd.key,
+      details: { mode: articleish ? 'syndicate' : 'original', canonical: articleish ? synd.url : null, target_page: synd.url },
       signals: { audiencePrior: 0.5, relevancePrior: 0.85, intent: 'publish' },
       compliance: { risk: 0.1, notes: ['Must be useful on its own; canonical URL points to your page.'] },
     });
@@ -286,15 +332,17 @@ function ownChannels(ctx) {
   for (const ch of ['bluesky', 'mastodon']) {
     const integ = ctx.fit.has(ch) ? loadIntegration(ch) : null;
     if (!integ) continue;
+    const share = ownPage(ctx, `${ch}:share:${site.id}`, 30);
+    if (!share) continue;
     // Reach is the account's real follower count (recorded when the connection is tested); an
     // unknown count is treated as no audience, so a share to nobody never outranks real work.
     const followers = Number.isFinite(Number(integ.config.followers)) ? Number(integ.config.followers) : 0;
     out.push({
       channel: ch, kind: 'social', source: 'own-channel',
-      title: `Share on your ${CONNECTORS[ch].name} account`,
+      title: `Share "${truncate(share.title || site.domain, 80)}" on your ${CONNECTORS[ch].name} account`,
       url: null, target: ch,
-      dedupe_key: `${ch}:share:${site.id}:${bucket(30)}`,
-      details: {},
+      dedupe_key: share.key,
+      details: { target_page: share.url },
       signals: { audience: followers, audienceRef: 2000, audienceKind: 'followers', relevancePrior: 0.9, intent: 'social' },
       compliance: { risk: 0.05, notes: ['Your own account; at most one share per page per 30 days.'] },
     });
@@ -361,6 +409,7 @@ export async function discover(siteId, { signal, only, concurrency = DISCOVERY_C
     site, a: analysis.data, page: analysis.page, signal, log,
     competitors: q.all('SELECT domain, name FROM competitors WHERE site_id = ?', siteId),
     fit: channelFit(site).channels,
+    pageIndex: loadPageIndex(siteId),
   };
   const report = {};
   let inserted = 0;
@@ -370,7 +419,9 @@ export async function discover(siteId, { signal, only, concurrency = DISCOVERY_C
         return;
       }
       // A thread already past its channel's age limit would be revived only to be expired again.
-      const fitting = items.filter((o) => ctx.fit.has(o.channel));
+      const onChannel = items.filter((o) => ctx.fit.has(o.channel));
+      // Each opportunity promotes a specific page; one whose page must not be promoted is dropped.
+      const fitting = onChannel.filter((o) => annotateTarget(o, ctx));
       const fresh = fitting.filter((o) => {
         const lim = THREAD_MAX_AGE_DAYS[o.channel];
         const age = (typeof o.signals === 'string' ? parseJson(o.signals, {}) : o.signals || {}).ageDays;
@@ -396,7 +447,8 @@ export async function discover(siteId, { signal, only, concurrency = DISCOVERY_C
       report[src.id] = {
         status: 'ok', found: items.length, new: added,
         ...(fitting.length > fresh.length ? { too_old: fitting.length - fresh.length } : {}),
-        ...(items.length > fitting.length ? { off_channel: items.length - fitting.length } : {}),
+        ...(items.length > onChannel.length ? { off_channel: items.length - onChannel.length } : {}),
+        ...(onChannel.length > fitting.length ? { unpromotable_page: onChannel.length - fitting.length } : {}),
       };
   };
   // Sources are independent network calls, so up to DISCOVERY_CONCURRENCY run at once. Results

@@ -12,6 +12,7 @@ import { runBackup, backupStatus } from '../engine/offsite.js';
 import { meta } from '../db.js';
 import { syncGsc, syncGa4, recheckBacklinks } from '../engine/monitor.js';
 import { optimizeSite } from '../engine/optimize.js';
+import { syncSitemap } from '../engine/pages.js';
 import { runCycle, scheduleMonitors } from '../engine/autopilot.js';
 import { BudgetExceededError } from '../llm/index.js';
 
@@ -21,6 +22,7 @@ export const MONITOR_STEPS = { backlinks: recheckBacklinks, gsc: syncGsc, ga4: s
 
 export const HANDLERS = {
   analyze_site: ({ siteId }, ctx) => analyzeSite(siteId, ctx),
+  sync_pages: ({ siteId }, ctx) => syncSitemap(siteId, ctx),
   discover: async ({ siteId, only }, ctx) => {
     const r = await discover(siteId, { ...ctx, only });
     scoreSite(siteId);

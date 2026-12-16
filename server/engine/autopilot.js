@@ -42,6 +42,11 @@ export function scheduleMonitors(siteId) {
     jobs.push(enqueue('monitor_site', { siteId }, { dedupeKey: `monitor:${siteId}`, siteId }));
     state.last_monitor_date = today();
   }
+  // The page inventory from the site's sitemaps, weekly (index state and earnings come from
+  // the sibling engines' reports, imported on the Pages tab).
+  if (!site.pages_synced_at || daysSince(site.pages_synced_at) >= 7) {
+    jobs.push(enqueue('sync_pages', { siteId }, { dedupeKey: `pages:${siteId}`, siteId, maxAttempts: 2 }));
+  }
   saveState(siteId, state);
   return jobs.length;
 }
@@ -50,7 +55,7 @@ export function scheduleMonitors(siteId) {
  * Opportunities this site may act on now, best first: open, above the score floor, not on a
  * paused (or probing) channel, not a target in its cooldown, and not held by destination rules.
  */
-export function eligibleCandidates(siteId, s = getSettings().autopilot) {
+export function eligibleCandidates(siteId, s = getSettings().autopilot, { rand = Math.random } = {}) {
   const paused = new Set(q.all('SELECT channel FROM channel_stats WHERE site_id = ? AND paused = 1', siteId).map((r) => r.channel));
   // A channel back from an automatic pause is on probation: one probe post at a time, until
   // that post has had time to show results, instead of resuming at full volume.
@@ -78,9 +83,13 @@ export function eligibleCandidates(siteId, s = getSettings().autopilot) {
   const bar = getSettings().value_bar || {};
   const worth = (o) => {
     const ev = parseValue(o.expected_value);
-    if (!ev || ev.objective !== 'referral') return true;
+    if (!ev) return true;
     return ev.per_hour >= (bar[ev.unit] ?? 0);
   };
+  // Exploration: estimates for a channel with no evidence are assumptions, so a channel that
+  // never clears the bar on assumptions alone would never be measured. Now and then (share
+  // explore_share of cycles) one such low-confidence candidate is tried, labelled as a test.
+  const explorable = [];
   // Destination rules are checked in code, so pages are read until 200 eligible ones are
   // found: a run of held destinations at the top can never starve the rest.
   const candidates = [];
@@ -93,8 +102,22 @@ export function eligibleCandidates(siteId, s = getSettings().autopilot) {
       siteId, s.min_score, JSON.stringify(pausedList), JSON.stringify(cooledList), offset,
     );
     // Pages in the holdout group are left alone so promotion's effect can be measured.
-    candidates.push(...page.filter((o) => fit.has(o.channel) && worth(o) && !rulesHold(o) && cohortOf(site, targetPageOf(o, site)) !== 'holdout').slice(0, 200 - candidates.length));
+    const ok = page.filter((o) => fit.has(o.channel) && !rulesHold(o) && cohortOf(site, targetPageOf(o, site)) !== 'holdout');
+    candidates.push(...ok.filter(worth).slice(0, 200 - candidates.length));
+    for (const o of ok) {
+      const ev = parseValue(o.expected_value);
+      if (ev && !worth(o) && ev.basis === 'prior' && ev.confidence < 0.3 && explorable.length < 50) explorable.push(o);
+    }
     if (page.length < 200) break;
+  }
+  const share = Math.min(0.3, Math.max(0, s.explore_share ?? 0));
+  if (explorable.length && rand() < share) {
+    const pick = explorable[Math.floor(rand() * explorable.length)];
+    const ev = parseValue(pick.expected_value) || {};
+    // Recorded on the opportunity, so the action's prediction snapshot says it was a test.
+    const marked = { ...ev, exploration: true };
+    q.run('UPDATE opportunities SET expected_value = ? WHERE id = ?', JSON.stringify(marked), pick.id);
+    candidates.push({ ...pick, expected_value: JSON.stringify(marked) });
   }
   return { candidates, cooldownSince };
 }

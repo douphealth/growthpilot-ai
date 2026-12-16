@@ -31,7 +31,9 @@ const COMMERCIAL_TYPES = new Set(['saas', 'tool', 'app', 'ecommerce', 'service']
 
 // Factors that count toward the score. Audience is already inside traffic; ease (cheap is not
 // valuable) and AI-citation priors (samples too small to rank on) are shown but not scored.
-const SCORED = new Set(['relevance', 'traffic', 'credibility', 'conversion', 'historical']);
+// A channel's track record is counted once, by the value model's calibration (value.js), not
+// again here.
+const SCORED = new Set(['relevance', 'traffic', 'credibility', 'conversion']);
 
 export function scoreOpportunity(o, ctx) {
   const s = ctx.settings.scoring;

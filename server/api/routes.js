@@ -21,6 +21,7 @@ import { operationalStatus } from '../engine/health.js';
 import { exportSnapshot } from '../engine/backup.js';
 import { backupStatus } from '../engine/offsite.js';
 import { liftReport } from '../engine/experiment.js';
+import { importPagesCsv, pagesSummary, listPages, STATES as PAGE_STATES } from '../engine/pages.js';
 import { campaignOut, saveCampaign } from '../engine/campaigns.js';
 import { adminExists, setupAdmin, setupTokenRequired, login, logout, isAuthenticated, requireAuth, changePassword, confirmPassword } from './auth.js';
 
@@ -254,6 +255,31 @@ export function apiRouter() {
   });
   r.post('/sites/:id/analyze', siteJob('analyze_site', { key: 'analyze' }));
   r.post('/sites/:id/discover', siteJob('discover'));
+  r.post('/sites/:id/pages/sync', siteJob('sync_pages', { key: 'pages', maxAttempts: 2 }));
+
+  // ---------- page inventory
+  r.get('/sites/:id/pages', h((req) => {
+    const site = mustSite(id(req));
+    const state = PAGE_STATES.includes(req.query.state) ? req.query.state : undefined;
+    const limit = Math.min(500, Math.max(1, Number(req.query.limit) || 100));
+    const offset = Math.max(0, Number(req.query.offset) || 0);
+    return { summary: pagesSummary(site.id), pages: listPages(site.id, { state, limit, offset }) };
+  }));
+  // A CSV report from index-engine (out/urls.csv) or amazon-optimization (reports/<date>/pages.csv),
+  // sent as text/csv. Rows are matched to sites by domain; ?site=<id> limits it to one site.
+  r.post('/pages/import', express.text({ type: ['text/csv', 'text/plain'], limit: '30mb' }), h((req) => {
+    if (typeof req.body !== 'string' || !req.body.trim()) throw bad('Send the CSV file as text/csv');
+    return importPagesCsv(req.body, { siteId: req.query.site ? mustSite(Number(req.query.site)).id : null });
+  }));
+  r.put('/sites/:id/epc', h((req) => {
+    const site = mustSite(id(req));
+    const epc = req.body?.epc === null || req.body?.epc === '' ? null : Number(req.body?.epc);
+    if (epc !== null && !(Number.isFinite(epc) && epc >= 0 && epc <= 100)) throw bad('Earnings per click must be a number from 0 to 100, or empty');
+    const currency = String(req.body?.currency || 'USD').toUpperCase();
+    if (!/^[A-Z]{3}$/.test(currency)) throw bad('Currency must be a three-letter code such as USD or EUR');
+    q.run('UPDATE sites SET epc = ?, epc_currency = ?, updated_at = ? WHERE id = ?', epc, epc === null ? null : currency, now(), site.id);
+    return pagesSummary(site.id);
+  }));
   r.post('/sites/:id/cycle', h((req) => {
     const site = mustSite(id(req));
     if (!site.autopilot) throw bad('Enable autopilot first (or use Discover / Generate manually)');

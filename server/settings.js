@@ -56,6 +56,9 @@ export const DEFAULT_SETTINGS = {
     // it could not add anything).
     max_pending_approvals: 3,
     max_pending_manual: 5,
+    // Share of cycles that try one low-confidence channel below the value bar, labelled as a
+    // test, so channels are measured instead of judged on assumptions forever. 0 = never.
+    explore_share: 0.1,
     pause_after_empty_cycles: 4,
     pause_after_consecutive_failures: 5,
     reanalyze_after_days: 14,
@@ -128,6 +131,7 @@ export function updateSettings(patch) {
   const ap = next.autopilot || {};
   if (!within(ap.base_interval_hours, 6, 720)) throw new Error('autopilot.base_interval_hours must be between 6 and 720');
   for (const k of ['max_actions_per_cycle', 'max_manual_tasks_per_cycle']) if (!(Number.isInteger(ap[k]) && within(ap[k], 0, 10))) throw new Error(`autopilot.${k} must be a whole number from 0 to 10`);
+  if (!within(ap.explore_share, 0, 0.3)) throw new Error('autopilot.explore_share must be between 0 and 0.3');
   for (const k of ['max_pending_approvals', 'max_pending_manual']) if (!(Number.isInteger(ap[k]) && within(ap[k], 0, 50))) throw new Error(`autopilot.${k} must be a whole number from 0 to 50`);
   const ex = next.experiments || {};
   if (!(ex.holdout_share >= 0 && ex.holdout_share <= 0.5)) throw new Error('experiments.holdout_share must be between 0 and 0.5');

@@ -179,12 +179,6 @@ export async function generateContent(opportunityId, { signal, createdBy = 'user
   const link = linkFor(site, o, spec, target);
   const ts = now();
 
-  if (spec.noGeneration) {
-    const r = q.run('INSERT INTO contents (site_id, opportunity_id, channel, format, title, body, link_url, angle, quality, status, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
-      o.site_id, o.id, o.channel, spec.format, 'IndexNow submission', target, target, 'indexing', { passed: true, score: 100, checks: [] }, 'approved', ts, ts);
-    q.run(`UPDATE opportunities SET status = 'drafted', updated_at = ? WHERE id = ?`, ts, o.id);
-    return Number(r.lastInsertRowid);
-  }
   // Every draft is checked against the exact page it links to, not the site's home page.
   const facts = await pageFacts(target, analysis.page, { signal });
   const canonical = Boolean(canonicalFor(spec, o, facts));
@@ -278,7 +272,6 @@ export function recheckContent(contentId) {
 export function qualityOf(c, { title, body }) {
   const o = c.opportunity_id ? q.get('SELECT channel, kind, url FROM opportunities WHERE id = ?', c.opportunity_id) : null;
   const spec = specFor(o?.channel ?? c.channel, o?.kind ?? 'discussion');
-  if (spec.noGeneration) return { passed: true, score: 100, checks: [] };
   // Checked against the facts the draft was written from; machine-written text stays strict
   // even after a person edits it.
   const meta = parseJson(c.meta, {});
