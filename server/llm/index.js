@@ -240,6 +240,8 @@ async function generateCompatible({ cfg, system, prompt, schema, purpose, siteId
     async () => {
       try {
         return (await http(`${base}/chat/completions`, {
+          allowPrivate: cfg.allowPrivate === true,
+          credentialed: Boolean(cfg.apiKey),
           method: 'POST',
           headers: cfg.apiKey ? { authorization: `Bearer ${cfg.apiKey}` } : {},
           json: {

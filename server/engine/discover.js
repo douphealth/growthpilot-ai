@@ -9,6 +9,7 @@ import { PLATFORMS } from './catalog.js';
 import { latestAnalysis } from './analyze.js';
 import { logger } from '../lib/log.js';
 import { indexnowOwner } from './siblings.js';
+import { channelFit } from './fit.js';
 import { searchDemand } from './demand.js';
 import { cachedJson, cachedText, dayStart, pruneCache, recentlyRefused, markRefused } from '../lib/cache.js';
 
@@ -304,39 +305,61 @@ function catalog(ctx) {
   }));
 }
 
+function normalizeCanon(u, base) {
+  try {
+    const x = new URL(u, base);
+    return `${x.host.replace(/^www\./, '')}${x.pathname.replace(/\/$/, '')}`;
+  } catch {
+    return null;
+  }
+}
+
 function ownChannels(ctx) {
   const { a, site, page } = ctx;
   const out = [];
   const articleish = ['article', 'blog', 'docs'].includes(a.site_type);
+  // DEV and Hashnode reach developers: only for sites whose channel list includes them (chosen
+  // per site, off by default), and one platform per page (createAction enforces the other half).
   for (const ch of ['devto', 'hashnode']) {
-    if (!loadIntegration(ch) || !(a.technical || articleish)) continue;
+    if (!ctx.fit.has(ch) || !loadIntegration(ch) || !(a.technical || articleish)) continue;
     out.push({
       channel: ch, kind: 'publish', source: 'own-channel',
       title: articleish ? `Republish "${truncate(page.title, 80)}" on ${CONNECTORS[ch].name} with canonical link` : `Publish an original how-to article on ${CONNECTORS[ch].name}`,
       url: null, target: ch,
-      dedupe_key: `${ch}:article:${site.id}:${bucket(90)}`,
+      // Shared by both platforms, so one page is offered to one of them per 90 days.
+      dedupe_key: `syndicate:article:${site.id}:${bucket(90)}`,
       details: { mode: articleish ? 'syndicate' : 'original', canonical: site.url },
       signals: { audiencePrior: 0.5, relevancePrior: 0.85, intent: 'publish' },
       compliance: { risk: 0.1, notes: ['Must be useful on its own; canonical URL points to your page.'] },
     });
   }
   for (const ch of ['bluesky', 'mastodon']) {
-    if (!loadIntegration(ch)) continue;
+    const integ = ctx.fit.has(ch) ? loadIntegration(ch) : null;
+    if (!integ) continue;
+    // Reach is the account's real follower count (recorded when the connection is tested); an
+    // unknown count is treated as no audience, so a share to nobody never outranks real work.
+    const followers = Number.isFinite(Number(integ.config.followers)) ? Number(integ.config.followers) : 0;
     out.push({
       channel: ch, kind: 'social', source: 'own-channel',
       title: `Share on your ${CONNECTORS[ch].name} account`,
       url: null, target: ch,
       dedupe_key: `${ch}:share:${site.id}:${bucket(30)}`,
       details: {},
-      signals: { audiencePrior: 0.3, relevancePrior: 0.9, intent: 'social' },
+      signals: { audience: followers, audienceRef: 2000, audienceKind: 'followers', relevancePrior: 0.9, intent: 'social' },
       compliance: { risk: 0.05, notes: ['Your own account; at most one share per page per 30 days.'] },
     });
   }
-  if (loadIntegration('indexnow') && !ctx.indexnowOwner) {
+  // IndexNow belongs to index-engine for the portfolio; here only when the owner adds it to the
+  // site's channels. A ping is offered only for an indexable page whose words changed: dates,
+  // prices and counters (digits) are ignored, so a rotating date does not count as a change.
+  const robots = page.robots;
+  const canonical = page.canonical ? normalizeCanon(page.canonical, site.url) : null;
+  const indexable = robots !== undefined && !/noindex/.test(robots) && (!canonical || canonical === normalizeCanon(site.url, site.url));
+  if (ctx.fit.has('indexnow') && indexable && loadIntegration('indexnow') && !ctx.indexnowOwner) {
     out.push({
       channel: 'indexnow', kind: 'indexing', source: 'own-channel',
       title: 'Notify search engines via IndexNow', url: null, target: site.domain,
-      dedupe_key: `indexnow:${site.id}:${sha256(page.text || '').slice(0, 16)}`,
+      dedupe_key: `indexnow:${site.id}:${sha256((page.text || '').replace(/[0-9]+/g, '').replace(/\s+/g, ' ')).slice(0, 16)}`,
       details: { note: 'Submitted when page content changes.' },
       signals: { audiencePrior: 0.2, relevancePrior: 1, intent: 'indexing' },
       compliance: { risk: 0, notes: ['Requires the key file hosted on your domain.'] },
@@ -344,6 +367,13 @@ function ownChannels(ctx) {
   }
   return out;
 }
+
+// Channels each source can produce: a source none of whose channels fit the site is not run.
+const SOURCE_CHANNELS = {
+  hackernews: ['hackernews'], reddit: ['reddit'], github: ['github'], stackexchange: ['stackexchange'], web: ['web'],
+  catalog: ['directory'], 'own-channels': ['devto', 'hashnode', 'bluesky', 'mastodon', 'indexnow'], 'ai-citations': ['web'],
+  search: ['hackernews', 'stackexchange', 'reddit'],
+};
 
 export const SOURCES = [
   { id: 'hackernews', fn: hackerNews },
@@ -397,8 +427,9 @@ export async function discover(siteId, { signal, only, concurrency = DISCOVERY_C
   const ctx = {
     site, a: analysis.data, page: analysis.page, signal, log, existingListings: [],
     competitors: q.all('SELECT domain, name FROM competitors WHERE site_id = ?', siteId),
-    indexnowOwner: loadIntegration('indexnow') ? (await indexnowOwner(site.domain))?.repo || null : null,
+    fit: channelFit(site).channels,
   };
+  ctx.indexnowOwner = ctx.fit.has('indexnow') && loadIntegration('indexnow') ? (await indexnowOwner(site.domain))?.repo || null : null;
   if (ctx.indexnowOwner) log.info(`IndexNow skipped: handled by ${ctx.indexnowOwner}`);
   const report = {};
   let inserted = 0;
@@ -408,7 +439,8 @@ export async function discover(siteId, { signal, only, concurrency = DISCOVERY_C
         return;
       }
       // A thread already past its channel's age limit would be revived only to be expired again.
-      const fresh = items.filter((o) => {
+      const fitting = items.filter((o) => ctx.fit.has(o.channel));
+      const fresh = fitting.filter((o) => {
         const lim = THREAD_MAX_AGE_DAYS[o.channel];
         const age = (typeof o.signals === 'string' ? parseJson(o.signals, {}) : o.signals || {}).ageDays;
         return !(lim && Number.isFinite(age) && age > lim);
@@ -430,15 +462,19 @@ export async function discover(siteId, { signal, only, concurrency = DISCOVERY_C
         }
       });
       inserted += added;
-      report[src.id] = { status: 'ok', found: items.length, new: added, ...(items.length > fresh.length ? { too_old: items.length - fresh.length } : {}) };
+      report[src.id] = {
+        status: 'ok', found: items.length, new: added,
+        ...(fitting.length > fresh.length ? { too_old: fitting.length - fresh.length } : {}),
+        ...(items.length > fitting.length ? { off_channel: items.length - fitting.length } : {}),
+      };
   };
   // Sources are independent network calls, so up to DISCOVERY_CONCURRENCY run at once. Results
   // are written afterwards in SOURCES order (one transaction each), so a later source still wins
   // when two find the same thread. One failing source never stops the rest.
   const chosen = SOURCES.filter((src) => !only || only.includes(src.id));
-  const queue = [...chosen];
+  const queue = chosen.filter((src) => (SOURCE_CHANNELS[src.id] || []).some((c) => ctx.fit.has(c)));
   const results = new Map();
-  for (const src of queue) report[src.id] = { status: 'pending' };
+  for (const src of chosen) report[src.id] = queue.includes(src) ? { status: 'pending' } : { status: 'off', note: "None of this source's channels are in the site's channel list" };
   const timings = {};
   const runOne = async () => {
     for (let src = queue.shift(); src; src = queue.shift()) {
@@ -458,7 +494,7 @@ export async function discover(siteId, { signal, only, concurrency = DISCOVERY_C
   if (signal?.aborted) throw signal.reason instanceof Error ? signal.reason : new Error('Discovery cancelled');
   for (const src of chosen) {
     if (results.has(src.id)) store(src, results.get(src.id));
-    report[src.id].ms = timings[src.id];
+    if (timings[src.id] != null) report[src.id].ms = timings[src.id];
   }
   for (const l of ctx.existingListings) {
     q.run(`INSERT INTO backlinks (site_id, source_url, status, origin, first_seen, last_checked) VALUES (?, ?, 'live', 'discovered', ?, ?) ON CONFLICT(site_id, source_url) DO NOTHING`, siteId, l.url, now(), now());

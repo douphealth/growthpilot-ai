@@ -47,7 +47,7 @@ export async function pageFacts(url, analysisPage, { signal } = {}) {
   if (!same) {
     const page = await fetchPage(url, { signal });
     const ex = extractPage(page.html, page.url);
-    p = { url: page.url, title: ex.title, description: ex.description, headings: ex.headings, h1: ex.h1, text: ex.text };
+    p = { url: page.url, title: ex.title, description: ex.description, headings: ex.headings, h1: ex.h1, text: ex.text, signals: ex.signals };
   }
   const text = String(p.text || '').slice(0, 20000);
   return {
@@ -57,6 +57,8 @@ export async function pageFacts(url, analysisPage, { signal } = {}) {
     h1: clean(p.h1),
     headings: (p.headings || []).map(clean).filter(Boolean).slice(0, 40),
     text,
+    // Affiliate links on this exact page: drafts must then say so.
+    affiliate: Boolean(p.signals?.affiliate),
     fetched_at: new Date().toISOString(),
     hash: crypto.createHash('sha256').update(`${p.title}\n${p.description}\n${text}`).digest('hex').slice(0, 16),
   };
@@ -80,9 +82,10 @@ export function templateDraft(spec, facts, { name, link }) {
     .filter((k) => !/\s/.test(k) && k.length > 2);
   const base = { tags: keywords.slice(0, 4), angle: `page facts: ${spec.format}`, extras: { tagline: '', short_description: '', categories: '', pr_body: '' } };
 
+  const aff = facts.affiliate;
   if (spec.format === 'hn_submission') {
     if (!headline) return null;
-    return { ...base, title: fit(headline, spec.titleMax || 80), body: '' };
+    return { ...base, title: fit(headline, spec.titleMax || 80), body: `I wrote this.${aff ? ' The page has affiliate links.' : ''}` };
   }
   // Headings that read like features (three words or more), not navigation ("Docs", "Sponsors").
   const features = (facts.headings || []).filter((h) => h.split(/\s+/).length >= 3 && h.length < 90 && h !== headline).slice(0, 6);
@@ -92,7 +95,8 @@ export function templateDraft(spec, facts, { name, link }) {
 
   if (spec.format === 'post') {
     const tags = spec.maxHashtags ? keywords.slice(0, Math.min(2, spec.maxHashtags)).map((k) => `#${camel(k)}`) : [];
-    const suffix = tags.length ? `\n\n${tags.join(' ')}` : '';
+    const own = `\n\nMy own site${aff ? ' (it has affiliate links)' : ''}.`;
+    const suffix = `${own}${tags.length ? `\n${tags.join(' ')}` : ''}`;
     const lead = headline && !desc.toLowerCase().startsWith(headline.toLowerCase().slice(0, 20)) ? `${headline}: ` : '';
     const body = `${fit(`${lead}${desc}`, spec.maxChars - suffix.length - 10)}${suffix}`;
     return { ...base, title: '', body };
@@ -103,13 +107,14 @@ export function templateDraft(spec, facts, { name, link }) {
       ...base,
       title: fit(title, spec.titleMax || 100),
       body: `- [${name}](${link}) - ${fit(desc.replace(/\.$/, ''), 200)}.`,
-      extras: { ...base.extras, pr_body: `Adds ${name}: ${fit(desc, 300)}` },
+      extras: { ...base.extras, pr_body: `Adds ${name}: ${fit(desc, 300)} I run this site, so please judge it against the list's criteria like any other submission.${aff ? ' It has affiliate links.' : ''}` },
     };
   }
   if (spec.format === 'listing') {
     const lead = /[.!?…]$/.test(desc) ? desc : `${desc}.`;
     const list = features.length >= 2 ? `\n\nOn the page:\n${features.map((h) => `- ${h}`).join('\n')}` : '';
-    const body = `${fit(lead, spec.maxChars - list.length)}${list}`;
+    const own = `\n\nSubmitted by the site's owner.${aff ? ' The site earns affiliate commissions on some links.' : ''}`;
+    const body = `${fit(lead, spec.maxChars - list.length - own.length)}${list}${own}`;
     return {
       ...base,
       title: fit(name, spec.titleMax || 60),

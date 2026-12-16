@@ -55,6 +55,10 @@ export function measuredCitationShare(siteId) {
   return share;
 }
 
+// Factors that count toward the score. Audience is already inside traffic; ease (cheap is not
+// valuable) and AI-citation priors (samples too small to rank on) are shown but not scored.
+const SCORED = new Set(['relevance', 'traffic', 'credibility', 'conversion', 'historical']);
+
 export function scoreOpportunity(o, ctx) {
   const s = ctx.settings.scoring;
   const signals = parseJson(o.signals, {});
@@ -68,9 +72,13 @@ export function scoreOpportunity(o, ctx) {
   const core = [...brand, ...(a.keywords || []).slice(0, 3), ...(a.topics || []).slice(0, 2)];
   const terms = [...(a.keywords || []).slice(0, 15), ...(a.topics || []), ...(a.entities || []).slice(0, 5)];
   let relevance;
-  if (signals.relevancePrior != null) {
+  // A stated prior is accepted only where the owner chose the channel for this site (own
+  // accounts, listing sites): the channel list is the relevance check there. Everything found
+  // in the wild is measured against the site's terms.
+  const priorOk = signals.relevancePrior != null && ['own-channel', 'catalog'].includes(o.source);
+  if (priorOk) {
     relevance = signals.relevancePrior;
-    evidence.relevance = 'prior (platform matched to site type)';
+    evidence.relevance = "prior (a channel in this site's channel list)";
   } else {
     const rel = topicalRelevance(opportunityText(o), { core, terms });
     relevance = rel.relevance;
@@ -95,15 +103,17 @@ export function scoreOpportunity(o, ctx) {
   // audience — measured size where the platform exposes it
   let audience;
   if (signals.audience != null) {
-    audience = logScale(signals.audience, signals.audienceRef || 1000);
-    evidence.audience = `${signals.audience} (${o.channel === 'reddit' && o.kind === 'community' ? 'subscribers' : o.channel === 'github' ? 'stars' : 'points/score'})`;
+    audience = signals.audience > 0 ? logScale(signals.audience, signals.audienceRef || 1000) : 0;
+    evidence.audience = `${signals.audience} (${signals.audienceKind === 'followers' ? 'followers' : o.channel === 'reddit' && o.kind === 'community' ? 'subscribers' : o.channel === 'github' ? 'stars' : 'points/score'})`;
   } else {
     audience = signals.audiencePrior ?? 0.35;
     evidence.audience = 'prior';
   }
 
   const fresh = signals.ageDays != null && ['discussion'].includes(o.kind) ? Math.exp(-signals.ageDays / 7) : 1;
-  const traffic = clamp01((KIND_TRAFFIC[o.kind] ?? 0.4) * (0.4 + 0.6 * audience) * (0.3 + 0.7 * fresh));
+  // Your own account reaches its followers and no one else: no followers, no traffic.
+  const reach = signals.audienceKind === 'followers' ? audience : 0.4 + 0.6 * audience;
+  const traffic = clamp01((KIND_TRAFFIC[o.kind] ?? 0.4) * reach * (0.3 + 0.7 * fresh));
   if (fresh < 1) evidence.traffic = `freshness ${(fresh * 100).toFixed(0)}%`;
 
   const credibility = signals.credibilityPrior ?? prior.credibility;
@@ -125,10 +135,11 @@ export function scoreOpportunity(o, ctx) {
   if (stats) evidence.historical = `${stats.published}/${stats.attempts} published, ${stats.sessions} sessions`;
 
   const factors = { relevance, audience, traffic, credibility, ai_citation: ai, conversion, ease, historical };
-  const weights = s.weights;
+  const weights = Object.fromEntries(Object.entries(s.weights).filter(([k]) => SCORED.has(k)));
   let sumW = 0;
   let raw = 0;
   for (const [k, v] of Object.entries(factors)) {
+    if (!SCORED.has(k)) continue;
     raw += (weights[k] ?? 0) * v;
     sumW += weights[k] ?? 0;
   }
@@ -140,7 +151,7 @@ export function scoreOpportunity(o, ctx) {
     score,
     breakdown: { factors: Object.fromEntries(Object.entries(factors).map(([k, v]) => [k, round(v)])), risk: round(risk), weights, evidence, raw: round(raw) },
     blocked: risk >= s.block_risk,
-    irrelevant: signals.relevancePrior == null && relevance < s.min_relevance,
+    irrelevant: relevance < s.min_relevance,
   };
 }
 
@@ -164,10 +175,11 @@ export function rankOpportunities(rows, ctx) {
     const ev = expectedValue(o, r.breakdown.factors, ctx.valueModel, automated);
     return { o, r, ev };
   });
-  // Reference point: the median value-per-hour of the opportunities that stay open after this
-  // pass (new ones about to be set aside as off-topic or non-compliant would skew it).
-  const med = median(scored.filter((x) => x.o.status === 'new' && !x.r.blocked && !x.r.irrelevant && x.ev.objective === 'referral').map((x) => x.ev.per_hour));
-  for (const x of scored) x.priority = priorityOf(x.r.score, x.ev, med, x.r.breakdown.risk, ctx.settings.scoring.risk_penalty);
+  // Reference point: the owner's absolute value bar for the site's unit, not the median of
+  // whatever happens to be open (that would always put half of a worthless queue "above average").
+  const bar = ctx.settings.value_bar?.[ctx.valueModel.unit];
+  const ref = bar > 0 ? bar : median(scored.filter((x) => x.o.status === 'new' && !x.r.blocked && !x.r.irrelevant && x.ev.objective === 'referral').map((x) => x.ev.per_hour));
+  for (const x of scored) x.priority = priorityOf(x.r.score, x.ev, ref, x.r.breakdown.risk, ctx.settings.scoring.risk_penalty);
   return scored;
 }
 

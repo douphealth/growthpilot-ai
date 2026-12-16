@@ -150,7 +150,7 @@ export async function analyzeSite(siteId, { signal } = {}) {
 
     const pageSnapshot = {
       url: page.url, title: ex.title, description: ex.description, headings: ex.headings, h1: ex.h1, signals: ex.signals,
-      wordCount: ex.wordCount, content_hash: contentHash, jsonLd: ex.jsonLd, ogImage: ex.ogImage, canonical: ex.canonical, links: ex.links, text: ex.text.slice(0, 20000),
+      wordCount: ex.wordCount, content_hash: contentHash, jsonLd: ex.jsonLd, ogImage: ex.ogImage, canonical: ex.canonical, robots: ex.robots, links: ex.links, text: ex.text.slice(0, 20000),
     };
 
     tx(() => {

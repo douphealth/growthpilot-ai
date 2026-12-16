@@ -3,14 +3,23 @@ import { shingles, jaccard, extractUrls, domainOf, graphemeLength } from '../lib
 
 const HYPE = /\b(game[- ]?changer|revolutionary|best ever|#1|number one|guaranteed|100% (free|guaranteed|safe)|act now|limited time|don'?t miss|must[- ]have|mind[- ]blowing|insane|crushing it|10x your|skyrocket|unbelievable)\b/i;
 const ENGAGEMENT_BAIT = /\b(upvote|like and share|smash (that|the) like|follow for more|retweet|boost this|vote for us|please vote|support us on product hunt)\b/i;
-const DISCLOSURE = /\b(i built|i made|i created|i'?m the (creator|author|founder|developer|maker)|i work on|i run|my (own )?(project|tool|app|site|article|blog|product|startup)|our (team|product|tool)|we built|we made|disclosure|full disclosure|(i am|i'm) affiliated)\b/i;
+const DISCLOSURE = /\b(i built|i made|i created|i wrote|i'?m the (creator|author|founder|developer|maker|owner)|i work on|i run|i maintain|my (own |side )?(project|tool|app|site|website|article|blog|guide|post|product|startup)|our (team|product|tool|site)|we built|we made|disclosure|full disclosure|(i am|i'm) affiliated|submitted by (the |its )?(site'?s )?(owner|maker|creator|author))\b|^show hn:/im;
+// When the promoted page carries affiliate links, readers must be told the owner may earn from them.
+const AFFILIATE_DISCLOSURE = /\b(affiliate|commissions?|earn (a |from )|paid links?|sponsored|#ad)\b/i;
+// Machine-written text says so.
+const AI_DISCLOSURE = /\b(ai[- ]assisted|drafted with ai|written with (the help of )?ai|with ai assistance|ai helped (me )?(write|draft))\b/i;
 
 /** Hard (block) and soft (warn) checks that keep generated content useful and honest. */
+export const ORIGINALITY_MAX = 0.35;
+export const CANONICAL_MIN = 0.3;
+
 export function checkQuality(content, spec, ctx) {
   const checks = [];
   const add = (id, ok, severity, message) => checks.push({ id, ok, severity, message });
   const body = content.body || '';
   const full = `${content.title || ''}\n${body}`;
+  // Disclosures may sit in a field published alongside the body (a pull-request description).
+  const withExtras = `${full}\n${content.extras?.pr_body || ''}`;
 
   const len = spec.countGraphemes ? graphemeLength(body) : body.length;
   if (spec.minChars) add('min_length', len >= spec.minChars, 'block', `Length ${len} (minimum ${spec.minChars})`);
@@ -24,6 +33,13 @@ export function checkQuality(content, spec, ctx) {
     ? (foreignOwn.length ? `Remove the link to your site from the text — this format carries the URL in its own field` : 'No link to your site in the text (the URL goes in its own field)')
     : `${foreignOwn.length} link${foreignOwn.length === 1 ? '' : 's'} to your site (maximum ${spec.maxLinks})`);
   if (spec.noUrlInBody) add('no_url_in_body', urls.length === 0, 'block', 'The link is attached automatically — the text must not contain URLs');
+  // Links may point only at your site or the destination itself. A thread or page the model
+  // read could carry instructions to add other links; machine-written text is blocked on any.
+  if (ctx.allowedDomains?.length) {
+    const ok = (u) => ctx.allowedDomains.some((d) => domainOf(u) === d || domainOf(u).endsWith(`.${d}`));
+    const other = [...new Set(urls.filter((u) => !ok(u)).map(domainOf))];
+    add('foreign_links', other.length === 0, ctx.strict ? 'block' : 'warn', other.length ? `Links to other sites: ${other.slice(0, 3).join(', ')}` : 'Links only to your site or the destination');
+  }
 
   const hashtags = (body.match(/(^|\s)#[\p{L}\p{N}_]+/gu) || []).length;
   add('hashtags', hashtags <= (spec.maxHashtags ?? 3), 'block', `${hashtags} hashtags (maximum ${spec.maxHashtags ?? 3})`);
@@ -37,7 +53,14 @@ export function checkQuality(content, spec, ctx) {
   const excl = (full.match(/!/g) || []).length;
   add('exclamations', excl <= 3 && !/!!/.test(full), 'warn', excl <= 3 && !/!!/.test(full) ? 'No excessive exclamation marks' : `Too many exclamation marks (${excl})`);
 
-  if (spec.disclosure) add('disclosure', DISCLOSURE.test(full), 'block', 'Must disclose that you made/own the site');
+  // Every format discloses ownership, not only the communities that ask for it.
+  // A list entry is one line in someone else's format: its disclosure goes in the pull-request
+  // description. A person filing the PR by hand writes that description there, so for their
+  // text a missing one is a reminder, not a block.
+  const disclosureSeverity = spec.format === 'list_entry' && !ctx.strict ? 'warn' : 'block';
+  add('disclosure', DISCLOSURE.test(withExtras), disclosureSeverity, DISCLOSURE.test(withExtras) ? 'Discloses that you own the site' : spec.format === 'list_entry' ? 'Say in the pull-request description that you run the site' : 'Must disclose that you made/own the site (e.g. "I run this site")');
+  if (ctx.affiliate) add('affiliate_disclosure', AFFILIATE_DISCLOSURE.test(withExtras), 'block', AFFILIATE_DISCLOSURE.test(withExtras) ? 'Discloses affiliate links' : 'The page has affiliate links: say so (e.g. "it has affiliate links")');
+  if (ctx.aiWritten) add('ai_disclosure', AI_DISCLOSURE.test(withExtras), 'block', AI_DISCLOSURE.test(withExtras) ? 'Says it was written with AI assistance' : 'Machine-written text must say so (e.g. "AI-assisted")');
 
   // Near-duplicate detection across everything previously generated for this site.
   const mine = shingles(body);
@@ -50,7 +73,16 @@ export function checkQuality(content, spec, ctx) {
       simTo = prev.id;
     }
   }
-  add('originality', maxSim < 0.5, 'block', `Max similarity to earlier content ${(maxSim * 100).toFixed(0)}%${simTo ? ` (content #${simTo})` : ''}`);
+  add('originality', maxSim < ORIGINALITY_MAX, 'block', `Max similarity to earlier content across your sites ${(maxSim * 100).toFixed(0)}%${simTo ? ` (content #${simTo})` : ''}`);
+  // A canonical link says "this is a copy of that page". Only true for a republication: most of
+  // the article's wording must come from the original page.
+  if (ctx.canonical) {
+    const src = shingles(ctx.sourceText || '');
+    const inSource = mine.size ? [...mine].filter((x) => src.has(x)).length / mine.size : 0;
+    add('canonical_match', inSource >= CANONICAL_MIN, 'block', inSource >= CANONICAL_MIN
+      ? `${Math.round(inSource * 100)}% of the wording comes from the original page`
+      : `Only ${Math.round(inSource * 100)}% of the wording comes from the original page: a canonical link would misrepresent it as a copy`);
+  }
 
   // Figures must appear on the page being promoted. Machine-written drafts (strict) may not
   // contain a single unsupported figure, years included; a person's own text gets a warning
@@ -110,17 +142,25 @@ export function ungroundedNumbers(text, source) {
  *   text}); without it, the site's last analysed page. AI-derived summaries never count.
  * @param strict machine-written content: no unsupported figure is allowed at all.
  */
-export function qualityContext(siteId, excludeId = null, { source = null, strict = false } = {}) {
+export function qualityContext(siteId, excludeId = null, { source = null, strict = false, aiWritten = false, destination = null, canonical = false } = {}) {
   const site = q.get('SELECT domain FROM sites WHERE id = ?', siteId);
   let page = source;
   if (!page) {
     const analysis = q.get('SELECT page FROM analyses WHERE site_id = ? ORDER BY id DESC LIMIT 1', siteId);
     page = parseJson(analysis?.page, {});
   }
+  const analysisPage = source ? null : page;
+  const affiliate = Boolean(source?.affiliate ?? analysisPage?.signals?.affiliate ?? parseJson(q.get('SELECT page FROM analyses WHERE site_id = ? ORDER BY id DESC LIMIT 1', siteId)?.page, {})?.signals?.affiliate);
+  const destDomain = destination ? domainOf(destination) : null;
   return {
     domain: site?.domain,
     strict,
-    previous: q.all(`SELECT id, body FROM contents WHERE site_id = ? AND id != ? AND status != 'rejected' ORDER BY id DESC LIMIT 200`, siteId, excludeId ?? -1),
+    aiWritten,
+    affiliate,
+    canonical,
+    allowedDomains: [site?.domain, destDomain].filter(Boolean),
+    // Across all your sites: the same text pointed at two sites is duplication too.
+    previous: q.all(`SELECT id, body FROM contents WHERE id != ? AND status != 'rejected' ORDER BY id DESC LIMIT 500`, excludeId ?? -1),
     topicText: `${page.title || ''} ${page.description || ''} ${page.h1 || ''} ${(page.headings || []).join(' ')}`.trim() || null,
     sourceText: `${page.title || ''} ${page.description || ''} ${page.h1 || ''} ${(page.headings || []).join(' ')} ${page.text || ''}`,
   };
