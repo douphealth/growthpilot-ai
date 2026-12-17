@@ -106,6 +106,10 @@ export function checkQuality(content, spec, ctx) {
     : 'No endorsement, testing or safety claims beyond the page');
   const avoided = avoidedClaims(full, ctx.avoid || []);
   if ((ctx.avoid || []).length) add('claims_to_avoid', avoided.length === 0, 'block', avoided.length ? `Makes a claim the analysis said to avoid: "${avoided[0]}"` : 'Avoids the claims the page does not support');
+  // A template placeholder the source page never filled in ("[Year]", "{year}", "%%currentyear%%")
+  // reads as broken: it is a bug on the page to fix there, not something to repeat elsewhere.
+  const placeholder = /\[(?:year|current[ _]?year|month|date)\]|\{\{?\s*(?:year|current_?year|date)\s*\}?\}|%%[a-z_]+%%/i.exec(full);
+  add('no_placeholders', !placeholder, 'block', placeholder ? `Contains an unfilled placeholder "${placeholder[0]}" (fix it on the page first)` : 'No unfilled placeholders');
   // Health, safety, money or legal topics: a person should check the wording before it goes out.
   if (ctx.ymyl) add('expert_review', false, 'warn', `Sensitive topic (${ctx.ymyl}): check every claim against the page before approving`);
 
