@@ -25,7 +25,7 @@ const actions = await import('../server/engine/actions.js');
 const { channelFit, defaultFit, setChannelFit } = await import('../server/engine/fit.js');
 const { checkQuality } = await import('../server/engine/quality.js');
 const { specFor } = await import('../server/engine/content.js');
-const { scoreOpportunity, loadScoringContext, rankOpportunities } = await import('../server/engine/score.js');
+const { scoreOpportunity, loadScoringContext, rankOpportunities, scoreSite } = await import('../server/engine/score.js');
 const { runCycle } = await import('../server/engine/autopilot.js');
 const { http } = await import('../server/lib/http.js');
 
@@ -255,4 +255,24 @@ test('credentials only travel over HTTPS to public hosts, whatever header carrie
   await assert.rejects(http('http://api.example.test/x', { credentialed: true, method: 'POST', json: { password: 'p' }, retries: 0 }), /HTTPS required/);
   await assert.rejects(http('https://127.0.0.1:9/x', { headers: { authorization: 'Bearer t' }, retries: 0 }), /private|not allowed|local|refus/i);
   invalidateSettings();
+});
+
+test('link prospecting belongs to backlink-command-center: not prepared, and existing items are dismissed', () => {
+  // backlink-command-center emails resource pages and "write for us" editors with a 90-day
+  // one-contact-per-publisher rule and an opt-out list GrowthPilot cannot see. A second, manual
+  // pitch from GrowthPilot could reach a publisher who had opted out.
+  const siteId = addSite('links.test');
+  const res = addOpp(siteId, { channel: 'web', kind: 'resource_page', title: 'houseplant care useful resources', source: 'brave-search' });
+  const ed = addOpp(siteId, { channel: 'web', kind: 'editorial', title: 'houseplant care write for us', source: 'brave-search' });
+  const pod = addOpp(siteId, { channel: 'web', kind: 'podcast', title: 'houseplant care podcast guests', source: 'brave-search' });
+  scoreSite(siteId);
+  const st = (id) => q.get('SELECT status, status_reason FROM opportunities WHERE id = ?', id);
+  for (const id of [res, ed]) {
+    assert.equal(st(id).status, 'dismissed');
+    assert.match(st(id).status_reason, /backlink-command-center/);
+  }
+  assert.doesNotMatch(String(st(pod).status_reason || ''), /backlink-command-center/);
+  q.run("UPDATE opportunities SET status = 'new' WHERE id = ?", res);
+  const c = addContent(siteId, res, 'web', 'outreach');
+  assert.throws(() => actions.createAction(c), /backlink-command-center/);
 });
