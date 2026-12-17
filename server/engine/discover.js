@@ -44,10 +44,15 @@ function ownPage(ctx, prefix, days) {
  * page. Returns false for an opportunity whose page must not be promoted (noindex, redirect,
  * error, canonical elsewhere).
  */
+const WHOLE_SITE = (o) => (o.channel === 'directory' && o.kind === 'listing') || (o.channel === 'hackernews' && o.kind === 'launch');
+
 export function annotateTarget(o, ctx) {
   const details = typeof o.details === 'string' ? parseJson(o.details, {}) : { ...(o.details || {}) };
   const signals = typeof o.signals === 'string' ? parseJson(o.signals, {}) : { ...(o.signals || {}) };
-  if (details.target_page) {
+  if (WHOLE_SITE(o) && !details.target_page) {
+    // A launch post or a directory listing presents the whole site, so it links the home page.
+    details.target_match = { how: 'home', note: 'A launch or listing presents the whole site' };
+  } else if (details.target_page) {
     const info = pageInfo(ctx.site.id, details.target_page);
     if (info?.index_state === 'blocked') return false;
     details.target_match = details.target_match || { how: details.search_query ? 'search' : 'chosen' };
@@ -284,11 +289,13 @@ async function stackExchange(ctx) {
   return out;
 }
 
+// Resource pages and "write for us" editorial pitches are link prospecting, which
+// backlink-command-center owns for the portfolio: it keeps the one-contact-per-publisher
+// cooldown and the opt-out list that GrowthPilot cannot see, so GrowthPilot does not look for them.
+export const BACKLINK_ENGINE_KINDS = new Set(['resource_page', 'editorial']);
 const WEB_QUERIES = [
-  { kind: 'resource_page', q: (a) => `${a.keywords[0]} "useful resources" OR "resources list"`, risk: 0.2 },
   { kind: 'newsletter', q: (a) => `${a.niche} newsletter`, risk: 0.25 },
   { kind: 'directory', q: (a) => `${a.niche} directory "submit"`, risk: 0.2 },
-  { kind: 'editorial', q: (a) => `${a.niche} "write for us" OR "contribute"`, risk: 0.3 },
   { kind: 'podcast', q: (a) => `${a.niche} podcast "be a guest"`, risk: 0.25 },
 ];
 
