@@ -31,10 +31,23 @@ function fit(s, n) {
   return `${(at > n * 0.6 ? cut.slice(0, at) : cut).replace(/[,;:–—-]+$/, '')}…`;
 }
 
-/** The page's own title without the "| Site name" suffix. */
+/**
+ * The page's own headline. The <title> (without its "| Site name" suffix) is used when the H1 is
+ * not the article's headline: a widget's or search box's heading ("Search the site", "Frenchy Fab
+ * Concierge"), a one- or two-word label ("MozJPEG"), or a heading about something else.
+ */
 export function pageHeadline(facts) {
-  const t = clean(facts.h1) || clean(facts.title).split(/\s[|–—]\s/)[0];
-  return clean(t);
+  const fromTitle = clean(facts.title).split(/\s[|–—]\s/)[0].trim();
+  const h1 = clean(facts.h1);
+  if (!fromTitle) return h1;
+  if (!h1) return fromTitle;
+  const words = (x) => new Set(x.toLowerCase().match(/\p{L}{3,}/gu) || []);
+  const tw = words(fromTitle);
+  const hw = words(h1);
+  const shared = [...hw].filter((w) => tw.has(w)).length;
+  const generic = h1.split(/\s+/).length < 3 || /^(search|menu|home|skip|navigation|log ?in|sign ?in|subscribe|related|share)\b/i.test(h1);
+  if (generic || shared / Math.max(1, Math.min(tw.size, hw.size)) < 0.3) return fromTitle;
+  return h1;
 }
 
 /**
@@ -106,11 +119,8 @@ export function templateDraft(spec, facts, opts = {}) {
   if (spec.format === 'pin') {
     if (!headline) return null;
     const own = ` From my own site${aff ? ' (it has affiliate links)' : ''}.`;
-    // The description often restates the title: then it leads on its own.
-    const hw = new Set(headline.toLowerCase().match(/\p{L}{3,}/gu) || []);
-    const dw = (desc.toLowerCase().match(/\p{L}{3,}/gu) || []).slice(0, 12).map((w) => w.replace(/s$/, ''));
-    const restated = hw.size && [...hw].filter((w) => dw.includes(w.replace(/s$/, ''))).length / hw.size >= 0.5;
-    const lead = restated ? desc : `${headline}: ${desc}`;
+    // A pin has its own title field, so the description does not repeat the headline.
+    const lead = desc;
     // Image text: the headline's main phrase (before a colon, dash or bracket), at most 6 words.
     const main = headline.split(/\s*(?::|\s[-–—|]\s|\(|\[)\s*/)[0] || headline;
     const words = main.split(/\s+/).slice(0, 6);

@@ -225,11 +225,22 @@ export function loadPageIndex(siteId) {
   const site = q.get('SELECT * FROM sites WHERE id = ?', siteId);
   const home = keyOf(site?.url || '');
   const pages = q.all(`SELECT * FROM pages WHERE site_id = ? AND index_state != 'blocked' AND (http_status IS NULL OR http_status = 200)`, siteId)
-    .filter((p) => p.url_key !== home)
+    .filter((p) => p.url_key !== home && !isUtilityPage(p.url))
     .map((p) => ({ ...p, tokens: new Set(tokenize(`${p.title || ''} ${slugWords(p.url)}`)), value: valuePerVisit(p, site) }));
   const maxValue = Math.max(0, ...pages.map((p) => p.value || 0));
   return { site, pages, maxValue, total: q.get('SELECT COUNT(*) AS n FROM pages WHERE site_id = ?', siteId).n };
 }
+
+// Pages nobody should be sent to from a promotion: contact and legal pages, author and archive
+// listings, account and cart pages.
+const UTILITY_RE = /\/(contact(-us)?|about(-(us|me|the-(editor|author|team|site)))?|meet-the-[\w-]+|our-team|team|authors?|editors?|privacy(-policy)?|terms([-_](of[-_])?(service|use))?|cookie[-\w]*|disclaimer|disclosure|affiliate-disclosure|editorial[-\w]*|accessibility|sitemap[-\w.]*|author|tag|tags|category|categories|page\/\d+|search|login|log-in|register|account|my-account|cart|checkout|wp-login\.php|feed)(\/|$|\?)/i;
+export const isUtilityPage = (url) => {
+  try {
+    return UTILITY_RE.test(new URL(url).pathname);
+  } catch {
+    return true;
+  }
+};
 
 export const MATCH_MIN_SHARED = 2;
 export const MATCH_MIN_SHARE = 0.34;

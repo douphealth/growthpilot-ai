@@ -41,12 +41,14 @@ test('utm links and keyword extraction', () => {
   assert.ok(kw2.includes('css transitions'), kw2.join('|'));
   for (const bad of ['ajax css', 'widgetly gives', 'sent events', 'server sent']) assert.ok(!kw2.includes(bad), `${bad} in ${kw2.join('|')}`);
   // Relevance: one generic word is not on-topic; the brand, a full phrase or two terms are.
-  const site = { core: ['widgetly', 'server sent events'], terms: ['build', 'attributes', 'css transitions', 'ajax'] };
+  const site = { strong: ['widgetly'], core: ['widgetly', 'server sent events', 'story'], terms: ['build', 'attributes', 'css transitions', 'ajax'] };
   assert.equal(text.topicalRelevance('How I build furniture', site).onTopic, false);
   assert.ok(text.topicalRelevance('How I build furniture', site).relevance < 0.08);
   assert.ok(text.topicalRelevance('Widgetly 2.0 released', site).relevance >= 0.4);
   assert.equal(text.topicalRelevance('Animating with CSS transitions', site).onTopic, true);
   assert.equal(text.topicalRelevance('Build AJAX forms', site).onTopic, true);
+  // A single top keyword is still one word: a repo that only mentions "story" is not on topic.
+  assert.equal(text.topicalRelevance('china-dictatorship: news, story and music suggestions', site).onTopic, false);
   assert.ok(text.termCoverage('Best way to do image compression?', ['image compression', 'unrelated thing']) > 0.4);
 });
 

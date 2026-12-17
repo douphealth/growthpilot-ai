@@ -1,3 +1,4 @@
+import { BACKLINK_ENGINE_KINDS } from './discover.js';
 import crypto from 'node:crypto';
 import { q, now, parseJson, tx } from '../db.js';
 import { getSettings, isKilled } from '../settings.js';
@@ -119,6 +120,7 @@ export function createAction(contentId, { createdBy = 'user', cooldownDays = nul
   const o = c.opportunity_id ? q.get('SELECT * FROM opportunities WHERE id = ?', c.opportunity_id) : null;
   if (!o) throw permanent('Content has no opportunity');
   if (RETIRED[o.channel]) throw permanent(RETIRED[o.channel]);
+  if (o.channel === 'web' && BACKLINK_ENGINE_KINDS.has(o.kind)) throw permanent('Link prospecting is handled by backlink-command-center (it keeps the contact cooldown and opt-outs)');
   const hold = rulesHold(o);
   if (hold && /prohibit/.test(hold)) throw permanent(`Not prepared: ${hold}`);
   const settings = getSettings();
