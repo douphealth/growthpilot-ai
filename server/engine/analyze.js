@@ -40,12 +40,18 @@ function guessType(ex) {
   const s = ex.signals;
   if (s.article) return 'article';
   if (s.checkout) return 'ecommerce';
+  // An affiliate site is a content site, whatever forms its homepage carries.
+  if (s.affiliate && !s.appStore) return 'blog';
   if (s.pricing && s.signup) return 'saas';
   if (s.appStore) return 'app';
   if (s.github && /open[- ]source|github/i.test(ex.text.slice(0, 3000))) return 'open_source';
-  if (s.signup) return 'tool';
+  // A sign-up link alone is on shops and blogs too; it marks a tool only for a technical audience.
+  if (s.signup && isTechnicalText(ex)) return 'tool';
   return 'other';
 }
+
+const TECH_WORDS = /\b(api|sdk|developer|code|github|npm|python|javascript|cli|open[- ]source|framework|library)\b/i;
+const isTechnicalText = (ex) => TECH_WORDS.test(`${ex.title} ${ex.description} ${ex.text.slice(0, 4000)}`);
 
 /** Deterministic analysis used when no LLM is configured, and as the base the LLM result is merged onto. */
 export function heuristicAnalysis(ex, site) {
@@ -53,7 +59,7 @@ export function heuristicAnalysis(ex, site) {
   const name = (ex.siteName || ex.title.split(/\s[|–—-]\s/)[0] || '').replace(/^[^\p{L}\p{N}]+|[^\p{L}\p{N}]+$/gu, '').trim() || domainOf(site.url);
   const topics = keywords.filter((k) => !k.includes(' ')).slice(0, 6);
   const type = guessType(ex);
-  const technical = /\b(api|sdk|developer|code|github|npm|python|javascript|cli|open[- ]source|framework|library)\b/i.test(`${ex.title} ${ex.description} ${ex.text.slice(0, 4000)}`);
+  const technical = isTechnicalText(ex);
   return {
     name,
     summary: ex.description || ex.text.slice(0, 240),

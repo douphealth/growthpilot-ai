@@ -62,6 +62,9 @@ export function extractPage(html, url) {
   const blockText = main.text().replace(/[^\S\n]+/g, ' ').replace(/ ?\n[\s]*/g, '\n').trim().slice(0, 60000);
   const text = blockText.replace(/\n/g, ' ');
   const lower = html.toLowerCase();
+  // Product signals come from the words a visitor reads, not from markup: a newsletter form's
+  // class="signup" or a "Subscribe" button does not make a blog a paid product.
+  const visible = text.toLowerCase();
   return {
     url,
     title,
@@ -81,9 +84,10 @@ export function extractPage(html, url) {
     wordCount: text ? text.split(' ').length : 0,
     links: { internal, external, outboundDomains: [...outbound] },
     signals: {
-      pricing: /pricing|per month|\/mo\b|free trial|subscribe/.test(lower),
-      signup: /sign ?up|get started|create (an )?account|start free/.test(lower),
-      checkout: /add to cart|checkout|buy now/.test(lower),
+      // A recurring price (per month or year) or a free trial; the word "pricing" in prose is not one.
+      pricing: /per (month|year)|[$€£]\s?\d[\d.,]*\s?\/\s?(mo|month|yr|year)\b|free trial/.test(visible),
+      signup: /\bsign ?up\b|create (an |your )?account|start (for )?free|log ?in\b/.test(visible),
+      checkout: /add to cart|\bcheckout\b|buy now/.test(visible) || /"@type"\s*:\s*"product"[\s\S]{0,400}"offers"/.test(lower),
       affiliate: /amzn\.to|amazon\.[a-z.]+\/[^"]*[?&]tag=|affiliate (link|disclosure|commission)|as an amazon associate|rel="[^"]*\bsponsored\b/.test(lower),
       ads: /adsbygoogle|googlesyndication|mediavine|ezoic/.test(lower),
       newsletter: /newsletter|subscribe/.test(lower),
