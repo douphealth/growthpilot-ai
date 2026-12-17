@@ -1,3 +1,4 @@
+import { BACKLINK_ENGINE_KINDS } from './discover.js';
 import { q, now, parseJson, tx } from '../db.js';
 import { getSettings } from '../settings.js';
 import { topicalRelevance, logScale, clamp01 } from '../lib/text.js';
@@ -60,19 +61,26 @@ export function scoreOpportunity(o, ctx) {
     relevance = signals.relevancePrior;
     evidence.relevance = "prior (a channel in this site's channel list)";
   } else {
-    const rel = topicalRelevance(opportunityText(o), { core, terms });
+    const rel = topicalRelevance(opportunityText(o), { core, terms, strong: brand });
     relevance = rel.relevance;
-    evidence.relevance = rel.onTopic ? `matched ${rel.matched.slice(0, 5).join(', ')}` : rel.matched.length ? `only a generic term matched (${rel.matched[0]})` : 'no site term matched';
-    if (rel.onTopic && o.kind === 'discussion' && !topicalRelevance(o.title, { core, terms }).onTopic) {
-      relevance *= 0.5;
-      evidence.relevance += ' (in the text only, not the title)';
+    evidence.relevance = rel.onTopic ? `matched ${rel.matched.slice(0, 5).join(', ')}` : rel.matched.length ? `only one term matched (${rel.matched[0]})` : 'no site term matched';
+    if (rel.onTopic && o.kind === 'discussion' && !topicalRelevance(o.title, { core, terms, strong: brand }).onTopic) {
+      // A thread whose title is about something else is on topic only if its text names the
+      // brand or one of the site's full phrases; a few loose words in a long post are not enough.
+      if (rel.strong) {
+        relevance *= 0.5;
+        evidence.relevance += ' (in the text only, not the title)';
+      } else {
+        relevance = Math.min(relevance, 0.05);
+        evidence.relevance = `only loose words in the text matched (${rel.matched.slice(0, 3).join(', ')}), not the title`;
+      }
     }
     // A Search Console query the site already ranks for is proven relevance: judge the thread
     // against that query's own words as well, and keep whichever match is stronger.
     const sq = parseJson(o.details, {}).search_query;
     if (sq?.query) {
       const words = sq.query.split(/\s+/).filter((w) => w.length >= 3);
-      const qr = topicalRelevance(o.title || '', { core: [sq.query], terms: words });
+      const qr = topicalRelevance(o.title || '', { strong: [sq.query], terms: words });
       if (qr.onTopic && qr.relevance > relevance) {
         relevance = qr.relevance;
         evidence.relevance = `title matches your search query "${sq.query}" (${qr.matched.slice(0, 4).join(', ')})`;
@@ -170,7 +178,10 @@ export function scoreSite(siteId) {
     for (const { o, r, ev, priority } of ranked) {
       let status = o.status;
       let reason = o.status_reason;
-      if (o.status === 'new' && r.blocked) {
+      if (['new', 'blocked'].includes(o.status) && o.channel === 'web' && BACKLINK_ENGINE_KINDS.has(o.kind)) {
+        status = 'dismissed';
+        reason = 'Link prospecting is handled by backlink-command-center (it keeps the contact cooldown and opt-outs)';
+      } else if (o.status === 'new' && r.blocked) {
         status = 'blocked';
         reason = 'Compliance risk too high (platform rules restrict self-promotion)';
       } else if (o.status === 'new' && r.irrelevant) {

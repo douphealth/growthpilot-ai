@@ -162,22 +162,25 @@ export function termCoverage(text, terms) {
 
 /**
  * Topical relevance of `text` to a site. Coverage alone lets one generic word ("build") through,
- * so a result counts as on-topic only if it matches a core term (brand, top keywords), a full
- * multi-word phrase, or at least two distinct terms. Returns the matched terms as evidence.
+ * so a result counts as on-topic only if it matches a strong term (the brand, a Search Console
+ * query), a full multi-word phrase, or at least two distinct terms. A single word, even a top
+ * keyword ("story", "workflow"), is not enough on its own. `core` terms only raise the score of
+ * a result that is already on topic. Returns the matched terms as evidence.
  */
-export function topicalRelevance(text, { core = [], terms = [] }) {
+export function topicalRelevance(text, { core = [], terms = [], strong = [] }) {
   const hay = ` ${tokenize(text).join(' ')} `;
   const has = (t) => {
     const norm = tokenize(t).join(' ');
     return norm && hay.includes(` ${norm} `) ? norm : null;
   };
-  const all = [...new Set([...core, ...terms].map((t) => String(t || '').trim()).filter(Boolean))];
+  const all = [...new Set([...strong, ...core, ...terms].map((t) => String(t || '').trim()).filter(Boolean))];
   const matched = all.map(has).filter(Boolean);
-  const coreHit = core.some((t) => has(t));
+  const strongHit = strong.some((t) => has(t));
+  const coreHit = strongHit || core.some((t) => has(t));
   const phraseHit = matched.some((m) => m.includes(' '));
   const coverage = termCoverage(text, all);
-  const onTopic = coreHit || phraseHit || new Set(matched).size >= 2;
-  return { relevance: onTopic ? clamp01(Math.max(coverage * 2.5, coreHit ? 0.4 : 0.25)) : Math.min(coverage, 0.05), matched: [...new Set(matched)], onTopic };
+  const onTopic = strongHit || phraseHit || new Set(matched).size >= 2;
+  return { relevance: onTopic ? clamp01(Math.max(coverage * 2.5, coreHit ? 0.4 : 0.25)) : Math.min(coverage, 0.05), matched: [...new Set(matched)], onTopic, strong: strongHit || phraseHit };
 }
 
 const seg = new Intl.Segmenter('en', { granularity: 'grapheme' });
