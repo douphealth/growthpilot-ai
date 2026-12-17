@@ -1,5 +1,7 @@
 # GrowthPilot AI
 
+> **Retired (17 Dec 2026).** This repository is archived and no longer maintained. Its jobs are covered by the other portfolio engines: indexing by index-engine, AI visibility and on-page fixes by aeo-optimization, backlinks and outreach by backlink-command-center, Amazon earnings by amazon-optimization, and social distribution by the Social-Media pipeline. Its community-rules, pacing and claim checks were carried over to that pipeline as `scripts/growth_guards.py`. The code below still runs, but nothing depends on it.
+
 A self-hosted, approval-gated distribution engine. You submit a site; it reads its pages, finds the places where its audience already is, ranks them by expected value per hour of your time, drafts native content for each one, publishes through official APIs where that is allowed, prepares manual tasks where it is not, and then measures what actually happened. Autopilot repeats that loop at a pace you set (by default at most 2 touches a week per site).
 
 It does one job in the portfolio: off-site distribution. Indexing and IndexNow belong to index-engine, AI-visibility measurement to aeo-optimization, backlink prospecting and the link ledger to backlink-command-center, and Amazon earnings to amazon-optimization. GrowthPilot reads their reports as inputs instead of repeating their work.
